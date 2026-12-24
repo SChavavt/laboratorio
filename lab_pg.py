@@ -5309,6 +5309,21 @@ def get_aws_secret_value(key: str, default: Any = "") -> Any:
     return default
 
 
+def upload_was_lost(key: str, uploaded: Any) -> bool:
+    """Avisa y devuelve True si en pantalla sigue un archivo que el servidor ya no tiene.
+
+    Pasa al reconectarse después de un reinicio: el nombre se ve, pero el
+    selector devuelve menos archivos de los elegidos.
+    """
+
+    held = st.session_state.get(key)
+    lost = len(held) > len(uploaded or []) if isinstance(held, list) else bool(held) and uploaded is None
+    if lost:
+        st.error("No se guardó nada. El archivo se perdió al reconectarse la página; "
+                 "quítalo y vuelve a elegirlo.")
+    return lost
+
+
 def upload_order_files(folder: str, identifier: str, uploaded_files: list[Any]) -> list[str]:
     """Sube archivos del pedido a S3 y devuelve URLs públicas configuradas o S3 keys."""
 
@@ -5320,9 +5335,10 @@ def upload_order_files(folder: str, identifier: str, uploaded_files: list[Any]) 
     base_url = (f"https://{store.bucket}.s3.{get_aws_secret_value('aws_region')}.amazonaws.com/"
                 if use_public_urls else "")
     uploaded_locations: list[str] = []
-    for uploaded_file in uploaded_files:
+    for number, uploaded_file in enumerate(uploaded_files, start=1):
         original_name = PurePosixPath(uploaded_file.name).name
-        key = f"{folder}/{safe_identifier}/{timestamp}_{original_name}"
+        # El número separa dos archivos con el mismo nombre elegidos a la vez.
+        key = f"{folder}/{safe_identifier}/{timestamp}_{number}_{original_name}"
         store.client.put_object(
             Bucket=store.bucket,
             Key=key,
@@ -5652,7 +5668,9 @@ def render_estefano_shipping_tab(
     # Con la etapa en la clave, un segundo clic apunta a un formulario que ya no existe.
     form_id = f"{selected_id}_{current_status}"
     with st.form(f"estefano_form_{form_id}"):
-        uploaded_files = st.file_uploader("Subir archivos de planeación/STL", accept_multiple_files=True, disabled=not can_edit)
+        uploaded_files = st.file_uploader(
+            "Subir archivos de planeación/STL", accept_multiple_files=True, disabled=not can_edit,
+            key=f"estefano_archivos_{form_id}")
         file_url = st.text_input(
             "O pegar link de archivos",
             value=st.session_state.pop("estefano_forms_selected_url", ""),
@@ -5667,7 +5685,7 @@ def render_estefano_shipping_tab(
         )
         comment = st.text_area("Comentario técnico", disabled=not can_edit)
         submitted = st.form_submit_button("💾 Guardar cambio de planeación", disabled=not can_edit)
-    if submitted:
+    if submitted and not upload_was_lost(f"estefano_archivos_{form_id}", uploaded_files):
         problem = save_planning_change(
             selected_id, row, new_status=new_status, comment=comment, uploaded_files=uploaded_files,
             file_url=file_url, current_user=current_user)
@@ -5926,7 +5944,8 @@ def render_pagos_tab(current_user: str, selected_row: pd.Series | None = None) -
         st.warning(f"{selected_payment_status} no autoriza el pago ni el avance de STATUS.")
 
     if st.button("💾 Guardar estado del pago", disabled=not can_edit or not active_payment_required,
-                 key=f"pago_guardar_{selected_id}"):
+                 key=f"pago_guardar_{selected_id}") and not upload_was_lost(
+                     f"pago_comprobante_{selected_id}", comprobante_file):
         problem = save_payment(
             selected_id, row, payment_status=selected_payment_status, authorized_advance=authorize_advance,
             receipt_value=comprobante_url.strip(), receipt_file=comprobante_file,

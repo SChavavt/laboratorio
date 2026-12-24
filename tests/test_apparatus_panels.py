@@ -1,7 +1,7 @@
 """Paneles de la ficha y la pestaña de Vero: pago, planeación, lote de impresión y archivos."""
-import pandas as pd
 import pytest
 from botocore.exceptions import EndpointConnectionError
+from streamlit.runtime.memory_uploaded_file_manager import MemoryUploadedFileManager
 from streamlit.testing.v1 import AppTest
 
 import case_invoices
@@ -209,3 +209,34 @@ def test_a_started_panel_save_never_runs_in_the_page_thread(request, book, monke
     book.plan = {("write", ESTATUS): list(note), ("write", TIEMPOS): list(note)}
     press(at, label)
     assert len(names) >= 2 and set(names) == {"guardado"}
+
+
+# ==============================
+# Archivos elegidos
+# ==============================
+@pytest.mark.parametrize("function, file, label, folder", [
+    ("payment", RECEIPT, "Guardar estado del pago", "pagos/"),
+    ("planning", [PLAN, ("otro.stl", b"solid otro", "model/stl")], "Guardar cambio de planeación", "estefano/")])
+def test_a_file_lost_while_reconnecting_stops_the_save(request, book, storage, monkeypatch,  # noqa: F811
+                                                       function, file, label, folder):
+    """El servidor se reinició: el nombre sigue en pantalla, pero el archivo ya no existe."""
+    at = request.getfixturevalue(function)()
+    at.file_uploader[0].set_value(file)
+    book.calls.clear()
+    with monkeypatch.context() as restarted:
+        kept = MemoryUploadedFileManager.get_files
+        restarted.setattr(MemoryUploadedFileManager, "get_files", lambda *a, **k: kept(*a, **k)[1:])
+        press(at, label)
+    assert "El archivo se perdió al reconectarse la página" in errors(at)
+    assert not book.count("write", "append") and not storage.objects
+    at.file_uploader[0].set_value(file)
+    press(at, label)
+    assert not errors(at) and book.count("write") and all(key.startswith(folder) for key in storage.objects)
+    assert len(storage.objects) == (1 if function == "payment" else 2)
+
+
+def test_two_files_with_the_same_name_are_both_kept(planning, storage):
+    at = planning()
+    at.file_uploader[0].set_value([("arco.stl", b"superior", "model/stl"), ("arco.stl", b"inferior", "model/stl")])
+    press(at, "Guardar cambio de planeación")
+    assert sorted(storage.objects.values()) == [b"inferior", b"superior"]
