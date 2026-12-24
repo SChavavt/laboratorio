@@ -13,6 +13,7 @@ los números se recorren y una respuesta nueva podría heredar uno ya visto.
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import re
@@ -289,15 +290,16 @@ def new_response_numbers(display_df: pd.DataFrame, form_key: str) -> set[int]:
     }
 
 
-def table_widget_key(table_key: str) -> str:
-    """Key real de la tabla de respuestas; cambia cada vez que un aviso abre una.
+def table_widget_key(table_key: str, ids: Iterable[Any]) -> str:
+    """Key real de una tabla con filas marcables; cambia al abrir un aviso y con la lista.
 
-    Con una key nueva el navegador olvida la fila que tenía marcada: si no, la
-    reenvía en el siguiente rerun y vuelve a imponerse sobre el selector.
+    Con una key nueva el navegador olvida la fila que tenía marcada. La recuerda
+    por posición: si entra o sale un renglón, la misma marca señalaría otro.
     """
 
     version = st.session_state.get(TABLE_VERSIONS_KEY, {}).get(table_key, 0)
-    return f"{table_key}_{version}" if version else table_key
+    rows = hashlib.sha256("\n".join(map(str, ids)).encode()).hexdigest()[:8]
+    return f"{table_key}_{version}_{rows}"
 
 
 def remember_selection(selector_key: str, number: Any) -> None:
