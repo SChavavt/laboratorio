@@ -12,6 +12,7 @@ import hmac
 import html
 import io
 import json
+import logging
 import math
 import re
 import threading
@@ -38,7 +39,9 @@ from user_permissions import (APP_USERS, VIEW_AND_CREATE_USERS, can_change_statu
                               can_edit_orders, status_only)
 from grid_interactions import response_frame
 import dropdown_fields
-from google_access import is_google_sheets_rate_limit_error, limit_client, run_gsheets_request
+from google_access import (RowChanged, UnconfirmedWrite, google_error_kind, google_error_text,
+                           is_google_sheets_rate_limit_error, limit_client, literal_text, run_gsheets_request,
+                           write_row)
 from page_errors import show_load_error
 from text_cache import normalize_key
 from order_identifiers import identifier_resolver
@@ -2108,6 +2111,14 @@ def prepare_sheet_value(value: Any) -> str:
 # ==============================
 # Bitácora y escrituras
 # ==============================
+def save_error_text(exc: BaseException) -> str:
+    """Qué pasó, en palabras sencillas; el detalle técnico va al registro del servidor."""
+    if isinstance(exc, (RowChanged, UnconfirmedWrite, ValueError)):
+        return str(exc)
+    logging.getLogger("laboratorio").error("Falló un guardado de alineadores", exc_info=exc)
+    return google_error_text(exc) or f"Google Sheets no aceptó el cambio ({type(exc).__name__})."
+
+
 def get_next_log_id(values: list[list[str]]) -> int:
     if len(values) <= 1:
         return 1
@@ -2303,6 +2314,18 @@ def apply_status_style(
         pass
 
 
+def is_free_text(column: str) -> bool:
+    """Nombres, comentarios y campos sin tipo: lo escrito se guarda tal cual, nunca como fórmula."""
+    return not (column in {STATUS_COLUMN, PRODUCT_COLUMN, *NEW_ORDER_SELECT_COLUMNS, *DATE_COLUMNS}
+                or shipment_field_kind(column) or "FECHA" in column or "ADEUDO" in column)
+
+
+def is_quantity_range(column: str, value: str) -> bool:
+    """«1-7» en alineadores o templates, que Sheets tomaría por el 1 de julio."""
+    return (shipment_field_kind(column) in SHIPMENT_QUANTITY_KINDS
+            and re.fullmatch(r"\d+\s*-\s*\d+", value.strip()) is not None)
+
+
 @serialized_order_write
 def update_order_row(
     identifier: str,
@@ -2310,13 +2333,28 @@ def update_order_row(
     *,
     expected_values: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Actualiza celdas por número de orden con control de cambios concurrentes."""
+    """Actualiza celdas por número de orden con control de cambios concurrentes.
 
-    result = {"success": False, "updated_columns": [], "skipped_columns": [], "error": ""}
+    ``service_error`` dice que falló Google y no el pedido, así que un lote debe
+    detenerse; ``conflict``, que otra persona cambió el pedido. ``warning`` es un
+    aviso para la persona sobre un guardado que sí quedó.
+    """
+
+    result = {"success": False, "updated_columns": [], "skipped_columns": [], "error": "",
+              "warning": "", "service_error": False, "conflict": False}
+
+    def failed(exc: Exception) -> dict[str, Any]:
+        result.update(error=save_error_text(exc), service_error=bool(google_error_kind(exc)),
+                      conflict=isinstance(exc, RowChanged))
+        return result
+
     if not changes:
         return result
-    worksheet = get_worksheet(current_order_sheet())
-    values = run_gsheets_request(lambda: worksheet.get_all_values())
+    try:
+        worksheet = get_worksheet(current_order_sheet())
+        values = run_gsheets_request(lambda: worksheet.get_all_values())
+    except Exception as exc:
+        return failed(exc)
     if len(values) < ORDER_HEADER_ROW:
         result["error"] = f"No encontré la fila 2 de encabezados en {current_order_sheet()}."
         return result
@@ -2342,25 +2380,28 @@ def update_order_row(
         position = get_header_position(headers, column)
         actual = fresh_row[position - 1] if position and position <= len(fresh_row) else ""
         if not values_equivalent(column, expected, actual):
-            result["error"] = f"Otro usuario cambió {column}. Actualiza antes de guardar."
+            result.update(conflict=True, error=f"Otro usuario cambió {column}. Ya se muestra el dato nuevo: "
+                                               "revísalo y vuelve a capturar tu cambio.")
             return result
 
     formula_totals = [column for column in changes if shipment_field_kind(column) == "total"]
     if formula_totals:
         # La app calcula los Totales de envíos; si la hoja ya los calcula con
         # fórmula, se conserva la fórmula en vez de escribir el número encima.
+        # Sin poder comprobarlo no se escribe nada: el número borraría la fórmula.
         try:
             formulas = run_gsheets_request(
                 lambda: worksheet.row_values(row_number, value_render_option="FORMULA")
             )
-        except Exception:
-            formulas = []
+        except Exception as exc:
+            return failed(exc)
         for column in formula_totals:
             position = get_header_position(headers, column)
             if position and position <= len(formulas) and str(formulas[position - 1] or "").startswith("="):
                 changes = {key: value for key, value in changes.items() if key != column}
 
-    updates: list[Cell] = []
+    cells: dict[int, str] = {}
+    ranges: dict[int, str] = {}
     for column, value in changes.items():
         if canonical_column_name(column) == LAST_EDIT_COLUMN:
             result["error"] = "La fecha de edición se registra automáticamente."
@@ -2369,27 +2410,51 @@ def update_order_row(
         if position is None:
             result["skipped_columns"].append(column)
             continue
-        updates.append(Cell(row_number, position, prepare_sheet_value(value)))
+        text = prepare_sheet_value(value)
+        if is_quantity_range(column, text):
+            ranges[position] = text
+        else:
+            cells[position] = literal_text(text) if is_free_text(column) else text
         result["updated_columns"].append(column)
     if result["skipped_columns"]:
         result["error"] = "Faltan columnas en la hoja: " + ", ".join(result["skipped_columns"])
         return result
-    if not updates:
+    if not cells and not ranges:
         result["error"] = "No encontré encabezados válidos para los cambios."
         return result
+
+    key = {id_position: identifier}
+    first_row = ORDER_HEADER_ROW + 1
+    header_cells: list[Cell] = []
+    activity_position, stamp = 0, ""
     try:
         if any(not values_equivalent(
             column, fresh_row[position - 1] if position <= len(fresh_row) else "", value
         ) for column, value in changes.items()
             if (position := get_header_position(headers, column)) is not None):
             headers, activity_position, header_cells = prepare_activity_column(worksheet, values)
-            updates.extend([*header_cells, Cell(row_number, activity_position, edit_timestamp(app_now()))])
-        run_gsheets_request(
-            lambda: worksheet.update_cells(updates, value_input_option="USER_ENTERED")
-        )
+            stamp = edit_timestamp(app_now())
+            cells[activity_position] = stamp
+        if cells:
+            row_number, result["warning"] = write_row(
+                worksheet, row_number, cells, key=key, values=values, first_row=first_row, header_cells=header_cells,
+                # El sello con microsegundos prueba que fue esta escritura y no la de otra persona.
+                was_saved=lambda row: not stamp or row[activity_position - 1:activity_position] == [stamp])
     except Exception as exc:
-        result["error"] = f"Google Sheets rechazó la actualización: {exc}"
-        return result
+        return failed(exc)
+    if ranges:
+        # Aparte y sin interpretar: teclear «1-7» en Sheets es una fecha. Una
+        # misma petición no puede llevar también fechas e importes.
+        try:
+            _, warning = write_row(
+                worksheet, row_number, ranges, key=key, values=values, first_row=first_row, option="RAW",
+                was_saved=lambda row: all(row[position - 1:position] == [text] for position, text in ranges.items()))
+            result["warning"] = result["warning"] or warning
+        except Exception as exc:
+            pending = ", ".join(f"{column}: {value}" for column, value in changes.items()
+                                if get_header_position(headers, column) in ranges)
+            result["warning"] = (f"Lo demás sí se guardó, pero falta capturar otra vez {pending}. "
+                                 f"{save_error_text(exc)}")
     if STATUS_COLUMN in changes:
         status_position = get_header_position(headers, STATUS_COLUMN)
         if status_position:
