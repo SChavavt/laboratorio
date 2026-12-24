@@ -109,6 +109,11 @@ valida este permiso antes de escribir, además de bloquear los controles.
    reemplazó una en Google Sheets por una copia con el mismo nombre.
    La hora de consulta es visible. Los filtros y las acciones quedan bloqueados
    mientras hay celdas pendientes, para no perder cambios sin guardarlos.
+6. Con cambios sin guardar (tabla activa, Pausados, Enviados o fichas) la app no
+   cambia de pestaña ni de vista: se queda donde estaba y dice a dónde regresar.
+   La campana de Forms hace lo mismo. **Cerrar sesión** avisa primero y ofrece
+   **Descartar cambios y cerrar sesión**. Un pedido nuevo a medio escribir se
+   conserva mientras se edita la tabla; su botón se activa al guardar o descartar.
 
 ## Orden de los casos por última edición
 

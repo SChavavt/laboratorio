@@ -278,3 +278,21 @@ with patch.multiple(app, render_general_workbench=lambda user: st.write("tabla")
     assert not at.exception
     assert f"Regresa a {align.GENERAL_TAB_LABEL}" in at.warning[0].value
     assert not any(tab.warning for tab in at.tabs)
+
+
+# ---------- Pedido nuevo a medias y fallas de lectura ----------
+
+def test_half_written_order_survives_editing_a_cell():
+    at = apparatus()
+    at.session_state["apparatus_new_order_expander"] = True
+    at.run()
+    patient = next(item for item in at.text_input if "NOMBRE PACIENTE" in item.label)
+    for typed in (lambda: patient.input("Paciente a medias"),
+                  lambda: edit(at, "workbench", "001", "NOMBRE DOCTOR", "Doctora corregida")):
+        typed()
+        at.session_state["apparatus_new_order_expander"] = True
+        at.run()
+    assert not at.exception
+    assert at.text_input(key=patient.key).value == "Paciente a medias"
+    save = next(item for item in at.button if "Guardar nuevo pedido" in item.label)
+    assert save.disabled and "antes de crear el pedido" in texts(at)

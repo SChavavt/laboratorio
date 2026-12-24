@@ -4216,7 +4216,8 @@ def render_warning_feedback(message_key: str, clear_button_key: str) -> None:
         rerun_active_tab()
 
 
-def render_nuevo_pedido_tab() -> None:
+def render_nuevo_pedido_tab(*, blocked: bool = False) -> None:
+    """Alta de un pedido. ``blocked`` apaga Guardar sin quitar el formulario ni lo ya escrito en él."""
     if "nuevo" not in USER_VISIBLE_TABS.get(get_current_user(), []):
         st.error("Tu usuario no tiene permiso para agregar pedidos.")
         return
@@ -4284,7 +4285,10 @@ def render_nuevo_pedido_tab() -> None:
             key=f"nuevo_pedido_comentarios_{form_version}",
         )
 
-        submitted = st.form_submit_button("💾 Guardar nuevo pedido")
+        submitted = st.form_submit_button("💾 Guardar nuevo pedido", disabled=blocked)
+        if blocked:
+            st.info("Guarda o descarta los cambios de las tablas antes de crear el pedido; "
+                    "lo que ya escribiste aquí se conserva.")
 
     if not submitted:
         return
@@ -7488,10 +7492,7 @@ def render_workbench(current_user: str) -> None:
         with st.expander("➕ Nuevo pedido", expanded=False,
                          key="apparatus_new_order_expander", on_change="rerun") as new_order:
             if new_order.open:
-                if pending:
-                    st.info("Guarda o descarta los cambios de la tabla antes de crear un pedido.")
-                else:
-                    render_nuevo_pedido_tab()
+                render_nuevo_pedido_tab(blocked=pending)
     signal = render_workbench_signal_cards(table, len(paused_table), pending)
     previous_signal = st.session_state.get("workbench_signal_filter_previous")
     if signal == "🚫 Confección en pausa" and previous_signal != "🚫 Confección en pausa":
