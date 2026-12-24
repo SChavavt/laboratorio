@@ -2981,6 +2981,17 @@ def display_workbench_df(
     return displayed
 
 
+def repeated_order_ids(frame: pd.DataFrame) -> list[str]:
+    if ID_COLUMN not in frame:
+        return []
+    return list(dict.fromkeys(frame.loc[frame[ID_COLUMN].duplicated(keep=False), ID_COLUMN]))
+
+
+def repeated_orders_text(identifiers: Iterable[str]) -> str:
+    return (f"Número de orden repetido en la hoja {current_order_sheet()}: {', '.join(identifiers)}. "
+            "No se puede cambiar desde la app hasta corregirlo en la hoja; los demás pedidos sí se guardan.")
+
+
 def grid_changes(
     original: pd.DataFrame,
     edited: pd.DataFrame,
@@ -3090,12 +3101,16 @@ def save_workbench_changes(
     """
     outcome = {} if outcome is None else outcome
     outcome.update(stopped=False, conflicts=[])
+    # Un folio repetido no se puede escribir, pero no detiene a los demás.
+    repeated = repeated_order_ids(baseline)
+    notes = [repeated_orders_text(repeated)] if repeated else []
+    baseline, edited = without_repeated_orders(baseline, edited)
     try:
         changes = grid_changes(baseline, edited, definitions)
     except ValueError as exc:
-        return [], [str(exc)]
+        return [], [*notes, str(exc)]
     if not changes:
-        return [], []
+        return [], notes
     # Filas cuya etapa se eligió desde «Ver todas las etapas…» (tabla o ficha).
     manual_targets = {clean_cell(key).strip(): value
                       for key, value in edited.attrs.get("manualStageTargets", {}).items()}
@@ -3110,10 +3125,8 @@ def save_workbench_changes(
 
     if not can_edit_orders(current_user) and (reactivate or not can_change_status_here(current_user)):
         return [], ["Tu usuario no tiene permiso para editar pedidos."]
-    if source[ID_COLUMN].duplicated().any():
-        return [], ["Hay números de orden duplicados; corrige la hoja antes de guardar."]
 
-    source_by_id = source.set_index(ID_COLUMN, drop=False)
+    source_by_id = without_repeated_orders(source, source)[0].set_index(ID_COLUMN, drop=False)
     saved: list[str] = []
     errors: list[str] = []
     # Prevalidar todo el lote antes del primer write evita aplicar sólo la parte válida.
@@ -3129,7 +3142,8 @@ def save_workbench_changes(
                     previous=source_by_id.loc[identifier].get(column, "")):
                     errors.append(f"{identifier}: valor no permitido para {column}.")
     if errors:
-        return [], errors
+        return [], [*notes, *errors]
+    errors = notes
     log_values: list[list[str]] | None = None
     log_problem = ""
     styles: list[tuple[int, int, str]] = []
@@ -3322,7 +3336,8 @@ def grid_configuration_parts(
         editable_columns = ({STATUS_COLUMN} & editable_columns
                             if status_only_here(current_user) and not reactivate else set())
     return {"stages": stages, "manual_stages": manual_stages, "selections": selections,
-            "multiple": multiple, "dates": dates, "palettes": palettes, "editable": editable_columns}
+            "multiple": multiple, "dates": dates, "palettes": palettes, "editable": editable_columns,
+            "duplicates": duplicates}
 
 
 def decorate_order_grid(options: dict, selections: dict, grid: pd.DataFrame, multiple) -> dict:
@@ -3358,6 +3373,8 @@ def build_grid_configuration(
         time_zone=APP_TIMEZONE_NAME,
         hidden_columns=hidden_columns,
         manual_stage_options=parts["manual_stages"],
+        row_editable={identifier: [] if identifier in parts["duplicates"] else sorted(parts["editable"])
+                      for identifier in source[ID_COLUMN]} if parts["duplicates"] else None,
     )
     return decorate_order_grid(options, parts["selections"], grid, parts["multiple"])
 
@@ -3768,10 +3785,10 @@ def discard_archive_changes(kind: str) -> None:
 def without_repeated_orders(
     baseline: pd.DataFrame, edited: pd.DataFrame
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Los folios repetidos se muestran en el archivo, pero no se pueden reactivar."""
-    if ID_COLUMN not in baseline or ID_COLUMN not in edited:
+    """Los folios repetidos se muestran, pero no se pueden cambiar desde la app."""
+    repeated = repeated_order_ids(baseline)
+    if not repeated or ID_COLUMN not in edited:
         return baseline, edited
-    repeated = set(baseline.loc[baseline[ID_COLUMN].duplicated(keep=False), ID_COLUMN])
     return (
         baseline[~baseline[ID_COLUMN].isin(repeated)],
         edited[~edited[ID_COLUMN].isin(repeated)],
@@ -3814,7 +3831,7 @@ def archive_change_count(definitions: dict[str, ProcessDefinition]) -> int:
 
 def pending_change_count(definitions: dict[str, ProcessDefinition]) -> int:
     """Suma la mesa, sus fichas y los archivos para proteger las ediciones al refrescar."""
-    return (editor_change_count("aligners", definitions) + archive_change_count(definitions)
+    return (editor_change_count("aligners", definitions, skip_repeated=True) + archive_change_count(definitions)
             + order_detail.pending_count(tracking_key("aligners")))
 
 
@@ -4679,9 +4696,12 @@ def render_active_orders(
     options = deepcopy(cached[1])
     form_pending = bool(order_detail.pending_count(tracking_key("aligners")))
     order_detail.lock_grid(options, form_pending)
+    if repeated := repeated_order_ids(grid):
+        st.warning(repeated_orders_text(repeated))
     edited = render_aligners_grid(grid, options, key)
+    baseline, changed = without_repeated_orders(grid, edited)
     try:
-        changes = grid_changes(grid, edited, definitions)
+        changes = grid_changes(baseline, changed, definitions)
     except ValueError as exc:
         st.error(str(exc))
         changes = []
@@ -4703,7 +4723,7 @@ def render_active_orders(
         ),
     ):
         saved, errors = save_workbench_changes(
-            filtered, grid, edited, current_user, definitions, select_catalog=catalog
+            filtered, baseline, changed, current_user, definitions, select_catalog=catalog
         )
         st.session_state[tracking_key("aligners_feedback")] = (saved, errors, "")
         rerun_active_tab()
@@ -4874,7 +4894,7 @@ def render_order_archive_body(
     prefix = f"aligners_{kind}"
     archive_pending = editor_change_count(prefix, definitions, skip_repeated=True) > 0
     other_kind = "sent" if kind == "paused" else "paused"
-    main_pending = (other_pending or editor_change_count("aligners", definitions) > 0
+    main_pending = (other_pending or editor_change_count("aligners", definitions, skip_repeated=True) > 0
                     or order_detail.pending_count(tracking_key("aligners")) > 0
                     or editor_change_count(f"aligners_{other_kind}", definitions, skip_repeated=True) > 0)
     if table.empty:
@@ -4934,6 +4954,8 @@ def render_order_archive_body(
 
     options = build_grid_configuration(grid, source_grid, definitions, reactivate=True, current_user=current_user)
     order_detail.lock_grid(options, main_pending)
+    if repeated := repeated_order_ids(grid):
+        st.warning(repeated_orders_text(repeated))
     edited = render_aligners_grid(grid, options, key)
     baseline, reactivated = without_repeated_orders(grid, edited)
     try:
@@ -5248,7 +5270,8 @@ def general_grid_options(
             stages[row_key] = (parts["stages"].get(identifier, [])
                                if STATUS_COLUMN in parts["editable"] else [])
             manual_stages[row_key] = parts["manual_stages"].get(identifier, [])
-            row_editable[row_key] = sorted(parts["editable"] & set(own))
+            row_editable[row_key] = ([] if identifier in parts["duplicates"]
+                                     else sorted(parts["editable"] & set(own)))
         for column, values in parts["selections"].items():
             selections[column] = list(dict.fromkeys([*selections.get(column, []), *values]))
         multiple |= set(parts["multiple"])
@@ -5291,9 +5314,9 @@ def split_general_changes(
         if not mask.any():
             continue
         own = [column for column in source["columns"] if column in grid.columns]
-        baseline = grid.loc[mask, own].reset_index(drop=True)
         part = edited.loc[edited[ORIGIN_COLUMN] == source["origin"]]
-        changed = part[own].reset_index(drop=True)
+        baseline, changed = without_repeated_orders(
+            grid.loc[mask, own].reset_index(drop=True), part[own].reset_index(drop=True))
         keys = dict(zip(part[GENERAL_ROW_KEY_COLUMN].astype(str), part[ID_COLUMN]))
         changed.attrs["manualStageTargets"] = {
             keys[row_key]: target for row_key, target in manual_targets.items() if row_key in keys
@@ -5484,6 +5507,10 @@ def render_general_orders(current_user: str, sources: list[dict[str, Any]], stor
             namespaces.append(tracking_key("aligners"))
     form_pending = any(order_detail.pending_count(namespace) for namespace in namespaces)
     order_detail.lock_grid(options, form_pending)
+    for source in sources:
+        if repeated := repeated_order_ids(grid.loc[grid[ORIGIN_COLUMN] == source["origin"]]):
+            with order_sheet_scope(source["sheet"]):
+                st.warning(repeated_orders_text(repeated))
     edited = render_aligners_grid(grid, options, key, id_column=GENERAL_ROW_KEY_COLUMN)
     batches, change_errors = split_general_changes(grid, edited, filtered, sources, definitions)
     for error in change_errors:
