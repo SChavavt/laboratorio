@@ -3670,7 +3670,8 @@ def _create_order(values: dict[str, Any], current_user: str,
     return identifier, [*unmeasured, row], log_values, notices
 
 
-def render_new_order(current_user: str, snapshot: dict[str, Any]) -> None:
+def render_new_order(current_user: str, snapshot: dict[str, Any], *, blocked: bool = False) -> None:
+    """Formulario de alta. Con ``blocked`` sigue a la vista: Streamlit olvida lo escrito en lo que no dibuja."""
     definitions = snapshot["definitions"]
     try:
         catalog = get_order_form_catalog()
@@ -3731,8 +3732,10 @@ def render_new_order(current_user: str, snapshot: dict[str, Any]) -> None:
                                                  step=100.0, format="%.2f", placeholder="Opcional")
         else:
             row["DETALLE COMENTARIOS"] = st.text_area("📝 DETALLE COMENTARIOS", height=80)
-        submitted = st.form_submit_button("💾 Guardar nueva orden")
-    if submitted:
+        submitted = st.form_submit_button("💾 Guardar nueva orden", disabled=blocked)
+        if blocked:
+            st.info("Guarda o descarta los cambios de la tabla antes de crear la orden. Lo que escribiste sigue aquí.")
+    if submitted and not blocked:
         try:
             identifier, warning = create_order(row, current_user, definitions, catalog=catalog)
         except Exception as exc:
@@ -4550,10 +4553,7 @@ def render_workbench(current_user: str) -> None:
     with st.expander("➕ Nueva orden", expanded=False,
                      key=tracking_key("aligners_new_expander"), on_change="rerun") as new_order:
         if new_order.open:
-            if pending_before_grid:
-                st.info("Guarda o descarta los cambios de la tabla antes de crear una orden.")
-            else:
-                render_new_order(current_user, snapshot)
+            render_new_order(current_user, snapshot, blocked=pending_before_grid)
 
     signal = render_metrics(table, interactive=True, disabled=pending_before_grid)
     st.caption(
@@ -5203,9 +5203,6 @@ def render_general_new_order(current_user: str, sources: list[dict[str, Any]], p
                      key=f"{GENERAL_KEY_PREFIX}new_expander", on_change="rerun") as new_order:
         if not new_order.open:
             return
-        if pending:
-            st.info("Guarda o descarta los cambios de la tabla antes de crear una orden.")
-            return
         origins = [source["origin"] for source in sources]
         origin = st.segmented_control(
             "¿A qué seguimiento pertenece la orden?",
@@ -5221,7 +5218,7 @@ def render_general_new_order(current_user: str, sources: list[dict[str, Any]], p
             return
         source = next(source for source in sources if source["origin"] == origin)
         with order_sheet_scope(source["sheet"]):
-            render_new_order(current_user, source["snapshot"])
+            render_new_order(current_user, source["snapshot"], blocked=pending > 0)
 
 
 def general_grid_change_count() -> int:

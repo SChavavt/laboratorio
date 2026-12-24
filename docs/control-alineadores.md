@@ -299,6 +299,8 @@ python -m pytest -q tests/test_workbench.py tests/test_alineadores_pg.py tests/t
   se leen de las tablas nativas de cada hoja, incluidas las opciones aún no usadas.
   Los colores individuales de chips no están expuestos por la API de Sheets:
   los indicadores visuales son de la app y no alteran los valores guardados.
+- Si la tabla tiene cambios sin guardar, el formulario conserva lo escrito y sólo se
+  apaga **Guardar nueva orden** hasta guardarlos o descartarlos.
 - El catálogo se lee al abrir el formulario por primera vez y se conserva durante
   la sesión. Actualizar datos vuelve a consultar las opciones de Sheets.
 - Cada seguimiento conserva su fotografía de datos y su editor por separado. Los

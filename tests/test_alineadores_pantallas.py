@@ -165,3 +165,36 @@ def test_a_form_that_fails_is_named_without_technical_text(monkeypatch):
     _, problems = app.load_forms_inbox_sources([{"key": "a", "label": "Forma A", "sheet_id": "x", "worksheet": ""}])
     assert problems == ["Forma A: no se pudieron leer sus respuestas. Google Sheets no contestó. "
                         "Espera unos segundos y vuelve a intentar."]
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_a_half_written_order_survives_editing_the_table(page, book, view):
+    def patient():
+        return next(item for item in at.text_input if "NOMBRE PACIENTE" in item.label)
+
+    def run(press=None):
+        # AppTest no recuerda que el desplegable está abierto.
+        table_state = at.session_state[editor_key(at)] if editor_key(at) in at.session_state else {}
+        if press:
+            button(at, press).click()
+        at.session_state["general_new_expander" if view == GENERAL else "aligners_new_expander"] = True
+        at.session_state["general_new_origin"] = TRACKING
+        at.session_state[editor_key(at)] = table_state
+        at.run()
+        assert not at.exception
+
+    at = page(view)
+    run()
+    patient().input("Paciente a medias")
+    run()
+    browser(at, {"001": {"NOMBRE DOCTOR": "Dra. Otra"}})
+    run()
+    run()  # La tabla ya tiene un cambio pendiente.
+    assert patient().value == "Paciente a medias"
+    assert button(at, "💾 Guardar nueva orden").disabled
+    assert any("Guarda o descarta" in item.value for item in at.info)
+
+    run(press="Guardar cambios")
+    assert book.column(MAIN, "NOMBRE DOCTOR", "001") == "Dra. Otra"
+    assert patient().value == "Paciente a medias"
+    assert not button(at, "💾 Guardar nueva orden").disabled
