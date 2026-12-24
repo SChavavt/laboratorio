@@ -303,8 +303,30 @@ python -m pytest -q tests/test_workbench.py tests/test_alineadores_pg.py tests/t
   la sesión. Actualizar datos vuelve a consultar las opciones de Sheets.
 - Cada seguimiento conserva su fotografía de datos y su editor por separado. Los
   cambios pendientes deben guardarse o descartarse antes de cambiar de pestaña.
-- Si la orden se guarda pero falla la bitácora, la app lo informa y permite reparar
-  la medición; no solicita volver a crear la orden.
+- Si la orden se guarda pero falla la bitácora, la app lo informa y permite iniciar
+  la medición desde la ficha; no solicita volver a crear la orden.
+- Si Google no contesta al guardar, la app busca el folio recién generado. Si no
+  puede saber si quedó, conserva lo capturado y el siguiente clic en **Guardar
+  nueva orden** busca primero esa orden, para no duplicarla.
+
+### Guardado de pedidos existentes
+
+- Antes de escribir se comprueba el folio y que nadie haya cambiado los mismos
+  datos. Si alguien mueve renglones en la hoja durante el guardado, el cambio se
+  corrige al pedido correcto y la app avisa cuáles dos conviene revisar.
+- En un lote, un pedido cambiado por otra persona se omite con su aviso y los
+  demás sí se guardan. Si falla Google, el lote se detiene y se nombran los
+  pedidos que no se intentaron, también los de otras hojas en Seguimiento General.
+- Los colores de STATUS de un lote se aplican juntos al final.
+- La bitácora se lee antes de cambiar una etapa. Si alguien quitó o cambió el
+  título de una de sus columnas obligatorias (ORDEN, STATUS, inicio o fin), la app
+  dice cuál falta y no cambia la etapa; los demás campos sí se pueden guardar.
+- Si otra persona cambió el pedido abierto en la ficha, se muestran sus datos
+  nuevos y se conserva lo capturado; se revisa y se pulsa Guardar otra vez.
+- **Historial y opciones avanzadas › Iniciar conteo de esta etapa desde ahora**
+  inicia o repara la medición. Comprueba antes que el pedido siga en esa etapa.
+- Comentarios y nombres se guardan tal como se escriben, aunque empiecen con `=`,
+  `+` o `-`; un rango de alineadores como `1-7` no se convierte en fecha.
 
 ### Formulario AERIS
 

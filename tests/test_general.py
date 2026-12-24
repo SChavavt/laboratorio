@@ -7,6 +7,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import alineadores_pg as app
+from libro_falso import api_error
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = Path(__file__).resolve().parent
@@ -251,6 +252,25 @@ def test_general_grid_saves_each_edit_in_its_own_sheet():
     assert len(sheets[app.SHEET_TIMES].values) == 1
     # El pedido enviado sale de la tabla de activos.
     assert at.session_state["grid_shown"][app.ORIGIN_COLUMN].tolist() == ["📋 Seguimiento"]
+
+
+def test_general_save_stops_when_google_fails_and_names_the_orders_of_every_sheet():
+    at = general_app()
+    at.session_state["grid_edits"] = {
+        "🏢 Polanco|001": {"NOMBRE PACIENTE": "Beto Corregido"},
+        "📋 Seguimiento|001": {"NOMBRE PACIENTE": "Ana Corregida"},
+    }
+    at.run()
+    orders = at.session_state["sheets"][app.SHEET_ORDERS]
+    read, failures = orders.get_all_values, [api_error(503)]
+    orders.get_all_values = lambda: (_ for _ in ()).throw(failures.pop()) if failures else read()
+    at.button(key="general_aligners_save").click().run()
+    assert not at.exception
+    messages = [item.value for item in at.error]
+    assert messages[0].startswith("Seguimiento · 001: Google Sheets no contestó")
+    assert messages[1].startswith("Polanco · No se intentó guardar: 001.")
+    assert [at.session_state["sheets"][name].values[2][4] for name in (app.SHEET_ORDERS, app.SHEET_POLANCO)] == [
+        "Ana", "Beto"]
 
 
 def test_pending_general_edits_lock_filters_and_can_be_discarded():

@@ -1068,6 +1068,7 @@ def test_save_accepts_manual_jump_and_logs_it(definitions, monkeypatch):
     monkeypatch.setattr(app, "update_order_row", lambda identifier, delta, **kwargs:
                         writes.append((identifier, delta)) or {"success": True, "error": ""})
     monkeypatch.setattr(app, "register_status_change", lambda **kwargs: logs.append(kwargs))
+    monkeypatch.setattr(app, "read_times_log", lambda: [app.TIMES_HEADERS])
     monkeypatch.setattr(app, "clear_sheet_data_cache", lambda: None)
     monkeypatch.setattr(app, "reset_workbench", lambda: None)
     source = pd.DataFrame([order()])
