@@ -1,12 +1,18 @@
-"""Un guardado empezado termina aunque la persona recargue, cierre o cambie de vista."""
+"""Un guardado empezado termina aunque la persona recargue, cierre, cambie de vista o Google pida esperar."""
 
 import contextvars
 import functools
 import threading
+import time
 
+import streamlit as st
 from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
 
+from google_access import is_google_sheets_rate_limit_error
 
+
+# Segundos de espera entre intentos. Google cuenta por minuto: hay que pasar de uno.
+QUOTA_WAITS = (15, 20, 20, 20)
 _worker = threading.local()
 
 
@@ -43,3 +49,30 @@ def uninterrupted(function):
             raise outcome["error"]
         return outcome["value"]
     return run
+
+
+def wait_out_quota(attempt):
+    """Repite un paso de un guardado mientras Google sólo pida esperar por su límite por minuto.
+
+    ``attempt`` avisa con un 429 o con un resultado con ``quota``, y sólo si no
+    escribió nada; cada intento vuelve a leer y a comprobar el pedido. Se llama
+    SIN el candado de todos: puede esperar más de un minuto.
+    """
+    notice, started = None, time.monotonic()
+    try:
+        for seconds in (*QUOTA_WAITS, None):
+            # Un intento que ya esperó por su cuenta también gasta paciencia.
+            last = seconds is None or time.monotonic() - started > sum(QUOTA_WAITS)
+            try:
+                result = attempt()
+                if last or not (isinstance(result, dict) and result.get("quota")):
+                    return result
+            except Exception as exc:
+                if last or not is_google_sheets_rate_limit_error(exc):
+                    raise
+            notice = notice or st.empty()
+            notice.info("⏳ Google pidió esperar un momento; el guardado continúa solo.")
+            time.sleep(seconds)
+    finally:
+        if notice:
+            notice.empty()

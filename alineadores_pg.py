@@ -45,7 +45,7 @@ from google_access import (RowChanged, UnconfirmedWrite, confirmed_request, forg
                            google_error_text, is_google_sheets_rate_limit_error, limit_client, literal_text,
                            open_workbook, run_gsheets_request, write_row)
 from page_errors import show_load_error
-from save_guard import uninterrupted
+from save_guard import uninterrupted, wait_out_quota
 from text_cache import clean_column, normalize_key
 from order_identifiers import identifier_resolver
 from copy import deepcopy
@@ -2477,22 +2477,23 @@ def update_order_row(
     changes: dict[str, Any],
     *,
     expected_values: dict[str, Any] | None = None,
-    styles: list[tuple[int, int, str]] | None = None,
+    styles: dict[str, tuple[int, int, str]] | None = None,
 ) -> dict[str, Any]:
     """Actualiza celdas por número de orden con control de cambios concurrentes.
 
     ``service_error`` dice que falló Google y no el pedido, así que un lote debe
-    detenerse; ``conflict``, que otra persona cambió el pedido. ``warning`` es un
-    aviso para la persona sobre un guardado que sí quedó. Un lote pasa ``styles``
-    para juntar los colores y pintarlos al final con ``apply_status_style``.
+    detenerse; ``quota``, que Google sólo pidió esperar y no se escribió nada;
+    ``conflict``, que otra persona cambió el pedido. ``warning`` es un aviso para
+    la persona sobre un guardado que sí quedó. Un lote pasa ``styles`` ({folio:
+    celda y etapa}) para pintar los colores al final con ``apply_status_style``.
     """
 
     result = {"success": False, "updated_columns": [], "skipped_columns": [], "error": "",
-              "warning": "", "service_error": False, "conflict": False}
+              "warning": "", "service_error": False, "quota": False, "conflict": False}
 
     def failed(exc: Exception) -> dict[str, Any]:
         result.update(error=save_error_text(exc), service_error=bool(google_error_kind(exc)),
-                      conflict=isinstance(exc, RowChanged))
+                      quota=is_google_sheets_rate_limit_error(exc), conflict=isinstance(exc, RowChanged))
         return result
 
     if not changes:
@@ -2513,9 +2514,12 @@ def update_order_row(
 
     matches: list[tuple[int, list[str]]] = []
     for row_number, row in enumerate(values[ORDER_HEADER_ROW:], start=ORDER_HEADER_ROW + 1):
-        row_identifier = row[id_position - 1] if id_position <= len(row) else ""
-        if clean_cell(row_identifier).strip() == clean_cell(identifier).strip():
+        row_identifier = clean_cell(row[id_position - 1] if id_position <= len(row) else "").strip()
+        if row_identifier == clean_cell(identifier).strip():
             matches.append((row_number, row))
+        if styles and row_identifier in styles:
+            # Alguien pudo mover renglones durante el lote: el color sigue a su pedido.
+            styles[row_identifier] = (row_number, *styles[row_identifier][1:])
     if len(matches) != 1:
         result["error"] = (
             "El número de orden está duplicado." if len(matches) > 1 else "No encontré el pedido."
@@ -2609,7 +2613,7 @@ def update_order_row(
             if styles is None:
                 apply_status_style(current_order_sheet(), [painted])
             else:
-                styles.append(painted)
+                styles[clean_cell(identifier).strip()] = painted
     result["success"] = True
     return result
 
@@ -3130,7 +3134,7 @@ def save_workbench_changes(
         return [], errors
     log_values: list[list[str]] | None = None
     log_problem = ""
-    styles: list[tuple[int, int, str]] = []
+    styles: dict[str, tuple[int, int, str]] = {}
     for index, (identifier, delta) in enumerate(changes):
         row = source_by_id.loc[identifier]
         previous_status = canonical_status(
@@ -3144,7 +3148,7 @@ def save_workbench_changes(
             # Antes de cambiar la etapa: sin bitácora el pedido quedaría a medias.
             if not log_problem:
                 try:
-                    log_values = read_times_log()
+                    log_values = wait_out_quota(read_times_log)
                 except Exception as exc:
                     log_problem = save_error_text(exc)
                     outcome["stopped"] = bool(google_error_kind(exc))
@@ -3153,7 +3157,9 @@ def save_workbench_changes(
                 if outcome["stopped"]:
                     break
                 continue
-        result = update_order_row(identifier, delta, expected_values=expected, styles=styles)
+        # Si Google pide esperar, se sigue con este mismo pedido en vez de detener el lote.
+        result = wait_out_quota(
+            lambda: update_order_row(identifier, delta, expected_values=expected, styles=styles))
         if not result["success"]:
             errors.append(f"{identifier}: {result['error'] or 'no se pudo guardar'}")
             if result.get("conflict"):
@@ -3198,7 +3204,7 @@ def save_workbench_changes(
     if outcome["stopped"] and changes[index + 1:]:
         errors.append(not_tried_text(item for item, _ in changes[index + 1:]))
     if styles:
-        apply_status_style(current_order_sheet(), styles)
+        apply_status_style(current_order_sheet(), list(styles.values()))
     clear_sheet_data_cache()
     reset_workbench()
     return saved, errors

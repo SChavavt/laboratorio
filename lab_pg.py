@@ -16,11 +16,11 @@ import boto3
 import gspread
 import pandas as pd
 from google_access import (EXTRA_TIMEOUT, RowChanged, UnconfirmedWrite, confirmed_request, extra_request,
-                           forget_tabs, give_back, google_error_text, limit_client, open_workbook,
-                           run_gsheets_request, send_cells, write_row)
+                           forget_tabs, give_back, google_error_text, is_google_sheets_rate_limit_error,
+                           limit_client, open_workbook, run_gsheets_request, send_cells, write_row)
 from order_identifiers import identifier_resolver, matches_identifier
 from page_errors import show_load_error
-from save_guard import uninterrupted
+from save_guard import uninterrupted, wait_out_quota
 from text_cache import clean_column, normalize_key
 import streamlit as st
 import streamlit.components.v1 as components
@@ -1207,13 +1207,8 @@ def build_cell_style(background_hex: str, text_hex: str) -> dict[str, Any]:
     }
 
 
-def apply_estatus_row_styles(
-    worksheet: gspread.Worksheet,
-    headers: list[str],
-    row_number: int,
-    row_dict: dict[str, Any],
-) -> None:
-    """Aplica colores en ESTATUS APARATOS según el valor guardado."""
+def estatus_row_formats(headers: list[str], row_number: int, row_dict: dict[str, Any]) -> list[dict[str, Any]]:
+    """Colores de ESTATUS APARATOS que corresponden a los valores guardados en un renglón."""
 
     formats = []
     for column in STYLE_COLUMNS:
@@ -1233,6 +1228,18 @@ def apply_estatus_row_styles(
             }
         )
 
+    return formats
+
+
+def apply_estatus_row_styles(
+    worksheet: gspread.Worksheet,
+    headers: list[str],
+    row_number: int,
+    row_dict: dict[str, Any],
+) -> None:
+    """Aplica colores en ESTATUS APARATOS según el valor guardado."""
+
+    formats = estatus_row_formats(headers, row_number, row_dict)
     if not formats:
         return
     try:
@@ -1241,6 +1248,20 @@ def apply_estatus_row_styles(
     except Exception as exc:
         # El color es un adorno: nunca invalida datos que ya quedaron guardados.
         logging.getLogger("laboratorio").warning("No se pintó el renglón %s", row_number, exc_info=exc)
+
+
+def paint_order_batch(styles: dict[str, Any]) -> None:
+    """Pinta en una sola petición los pedidos que un lote dejó en ``styles`` (ver update_row_by_columna_1)."""
+
+    rows = styles.get("rows", {})
+    formats = [item for folio, changes in styles.get("changes", {}).items() if folio in rows
+               for item in estatus_row_formats(styles["headers"], rows[folio], changes)]
+    if not formats:
+        return
+    try:
+        run_gsheets_request(lambda: get_worksheet(SHEET_ESTATUS).batch_format(formats))
+    except Exception as exc:
+        logging.getLogger("laboratorio").warning("No se pintaron los pedidos del lote", exc_info=exc)
 
 
 
@@ -3304,7 +3325,8 @@ def save_error_text(exc: Exception) -> str:
 
 @serialized_order_write
 def update_row_by_columna_1(
-    identifier: str, changes: dict[str, Any], *, expected_values: dict[str, Any] | None = None
+    identifier: str, changes: dict[str, Any], *, expected_values: dict[str, Any] | None = None,
+    styles: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Actualiza solo las celdas modificadas de ESTATUS APARATOS por Columna 1.
 
@@ -3312,12 +3334,14 @@ def update_row_by_columna_1(
     ``protected_columns``): escribirlas rompería la fórmula de la hoja.
 
     ``error`` explica por qué no se guardó; ``service_error`` dice que el
-    problema es de Google y no de este pedido (un lote debe detenerse), y
-    ``warning`` avisa si hubo que corregir un renglón que alguien movió.
+    problema es de Google y no de este pedido (un lote debe detenerse);
+    ``quota``, que Google sólo pidió esperar y no se escribió nada, y
+    ``warning`` avisa si hubo que corregir un renglón que alguien movió. Un lote
+    pasa ``styles`` para juntar los colores y pintarlos con ``paint_order_batch``.
     """
 
     result = {"success": False, "updated_columns": [], "skipped_columns": [],
-              "protected_columns": [], "error": "", "service_error": False, "warning": ""}
+              "protected_columns": [], "error": "", "service_error": False, "quota": False, "warning": ""}
     if not changes:
         return result
 
@@ -3326,7 +3350,8 @@ def update_row_by_columna_1(
         values = run_gsheets_request(lambda: worksheet.get_all_values())
     except Exception as exc:
         result["skipped_columns"] = list(changes)
-        result.update(error=f"No se guardó nada. {save_error_text(exc)}", service_error=True)
+        result.update(error=f"No se guardó nada. {save_error_text(exc)}", service_error=True,
+                      quota=is_google_sheets_rate_limit_error(exc))
         return result
     if not values:
         result["skipped_columns"] = list(changes)
@@ -3408,10 +3433,19 @@ def update_row_by_columna_1(
     except Exception as exc:
         result["skipped_columns"] = [*result["updated_columns"], *result["skipped_columns"]]
         result["updated_columns"] = []
-        result.update(error=save_error_text(exc), service_error=not isinstance(exc, RowChanged))
+        result.update(error=save_error_text(exc), service_error=not isinstance(exc, RowChanged),
+                      quota=is_google_sheets_rate_limit_error(exc))
         return result
 
-    apply_estatus_row_styles(worksheet, headers, target_row_number, canonical_changes)
+    if styles is None:
+        apply_estatus_row_styles(worksheet, headers, target_row_number, canonical_changes)
+    else:
+        # Cada pedido relee la hoja: si alguien mueve renglones durante el lote,
+        # los colores van a donde está cada folio en la última lectura.
+        styles.setdefault("changes", {})[folio] = canonical_changes
+        styles.update(headers=headers, rows={
+            **{row_cell(row, id_position): number for number, row in enumerate(values[2:], start=3)},
+            folio: target_row_number})
     result["success"] = True
     return result
 
@@ -5170,19 +5204,22 @@ def advance_case_status(
     from_sent_archive: bool = False,
     manual_stage: bool = False,
     outcome: dict[str, Any] | None = None,
+    styles: dict[str, Any] | None = None,
 ) -> bool:
     """Actualiza STATUS en ESTATUS y registra cierre/apertura en TIEMPOS.
 
     Si no se guarda muestra el motivo en pantalla; quien guarda varios pedidos
     pasa ``outcome`` y lo recibe ahí (``error``, ``service_error`` si es una
-    falla de Google y ``warning``) para decirlo junto con los demás.
+    falla de Google, ``quota`` si además no se escribió nada y basta esperar, y
+    ``warning``) para decirlo junto con los demás. ``styles`` junta los colores
+    de un lote (ver update_row_by_columna_1).
     """
 
-    def not_saved(message: str, *, service_error: bool = False) -> bool:
+    def not_saved(message: str, *, service_error: bool = False, quota: bool = False) -> bool:
         if outcome is None:
             st.error(message)
         else:
-            outcome.update(error=message, service_error=service_error)
+            outcome.update(error=message, service_error=service_error, quota=quota)
         return False
 
     extra_changes = dict(extra_changes or {})
@@ -5237,11 +5274,12 @@ def advance_case_status(
         # Antes de tocar STATUS: si TIEMPOS_APARATOS no se puede leer, no queda nada a medias.
         tiempos_values = read_tiempos_values()
     except Exception as exc:
-        return not_saved(f"No se guardó nada. {save_error_text(exc)}", service_error=True)
-    result = update_row_by_columna_1(identifier, estatus_changes, expected_values=expected_values)
+        return not_saved(f"No se guardó nada. {save_error_text(exc)}", service_error=True,
+                         quota=is_google_sheets_rate_limit_error(exc))
+    result = update_row_by_columna_1(identifier, estatus_changes, expected_values=expected_values, styles=styles)
     if not result["success"]:
         return not_saved(result["error"] or "No se pudo actualizar STATUS.",
-                         service_error=result.get("service_error", False))
+                         service_error=result.get("service_error", False), quota=result.get("quota", False))
     if result.get("warning"):
         if outcome is None:
             add_status_change_note(result["warning"])
@@ -6691,20 +6729,24 @@ def validate_workbench_changes(
     return errors
 
 
-def save_order_batch(identifiers: list[str], save_one) -> tuple[list[str], list[str]]:
+def save_order_batch(
+    identifiers: list[str], save_one, *, styles: dict[str, Any] | None = None
+) -> tuple[list[str], list[str]]:
     """Guarda pedido por pedido y devuelve (folios guardados, avisos).
 
     ``save_one(folio)`` devuelve un resultado con ``error``, ``service_error`` y
     ``warning``. El rechazo de un pedido no detiene a los demás; una falla de
-    Google sí. Los avisos nombran lo que falló y lo que no se intentó, porque la
-    tabla se vuelve a leer y esos cambios ya no están en pantalla.
+    Google sí, salvo la cuota por minuto: se espera y se sigue con el mismo
+    pedido (ver wait_out_quota). Los avisos nombran lo que falló y lo que no se
+    intentó, porque la tabla se vuelve a leer y esos cambios ya no están en
+    pantalla. Lo que ``save_one`` deje en ``styles`` se pinta al final.
     """
 
     saved, errors = [], []
     try:
         for position, identifier in enumerate(identifiers, start=1):
             try:
-                outcome = save_one(identifier)
+                outcome = wait_out_quota(lambda: save_one(identifier))
             except Exception as exc:
                 outcome = {"error": save_error_text(exc), "service_error": True}
             if outcome.get("warning"):
@@ -6718,6 +6760,7 @@ def save_order_batch(identifiers: list[str], save_one) -> tuple[list[str], list[
                     errors.append(f"No se intentó guardar: {', '.join(pending)}. Repite el cambio en esos pedidos.")
                 break
     finally:
+        paint_order_batch(styles or {})
         clear_sheet_data_cache()
         reset_workbench()
     return saved, errors
@@ -6744,7 +6787,7 @@ def save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, current
         dropdown_fields.multiple_columns(select_catalog or {}, original))
     clear_sheet_data_cache()
     try:
-        fresh = canonical_workbench_df(read_sheet_df(SHEET_ESTATUS))
+        fresh = canonical_workbench_df(wait_out_quota(lambda: read_sheet_df(SHEET_ESTATUS)))
     except Exception as exc:
         return [], [f"No se guardó nada; tus cambios siguen en la tabla. {save_error_text(exc)}"]
     errors = validate_workbench_changes(original, fresh, changes, current_user, select_catalog=select_catalog,
@@ -6753,6 +6796,7 @@ def save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, current
     if errors:
         return [], errors
     deltas = dict(changes)
+    styles: dict[str, Any] = {}
 
     def save_one(identifier: str) -> dict[str, Any]:
         delta = deltas[identifier]
@@ -6775,12 +6819,12 @@ def save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, current
                                        from_sent_archive=reactivate,
                                        manual_stage=row_manual,
                                        extra_changes={key: value for key, value in delta.items() if key != STATUS_COLUMN},
-                                       expected_values=expected, outcome=outcome):
+                                       expected_values=expected, outcome=outcome, styles=styles):
                 outcome.setdefault("error", "no se pudo guardar el cambio de etapa.")
             return outcome
         # Se lee antes de escribir el aparato para no dejar su plazo a medias.
         tiempos_values = read_tiempos_values() if APARATO_COLUMN in delta else None
-        result = update_row_by_columna_1(identifier, delta, expected_values=expected)
+        result = update_row_by_columna_1(identifier, delta, expected_values=expected, styles=styles)
         if not result["success"]:
             return result
         if result["skipped_columns"]:
@@ -6795,7 +6839,7 @@ def save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, current
                         f"el aparato sí quedó guardado, pero faltó ajustar su plazo. {save_error_text(exc)}"}
         return result
 
-    return save_order_batch([identifier for identifier, _ in changes], save_one)
+    return save_order_batch([identifier for identifier, _ in changes], save_one, styles=styles)
 
 
 @uninterrupted
@@ -6810,9 +6854,10 @@ def pause_workbench_cases(
         return [], []
     clear_sheet_data_cache()
     try:
-        fresh = canonical_workbench_df(read_sheet_df(SHEET_ESTATUS))
+        fresh = canonical_workbench_df(wait_out_quota(lambda: read_sheet_df(SHEET_ESTATUS)))
     except Exception as exc:
         return [], [f"No se pausó ningún pedido. {save_error_text(exc)}"]
+    styles: dict[str, Any] = {}
 
     def pause_one(identifier: str) -> dict[str, Any]:
         before = original[original[ID_COLUMN] == identifier]
@@ -6831,11 +6876,12 @@ def pause_workbench_cases(
             comment="Confección en pausa desde la tabla de trabajo",
             expected_values={STATUS_COLUMN: row.get(STATUS_COLUMN, "")},
             outcome=outcome,
+            styles=styles,
         ):
             outcome.setdefault("error", "no se pudo poner en confección en pausa.")
         return outcome
 
-    return save_order_batch(identifiers, pause_one)
+    return save_order_batch(identifiers, pause_one, styles=styles)
 
 
 def reset_workbench() -> None:

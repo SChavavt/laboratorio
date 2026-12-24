@@ -572,16 +572,65 @@ def test_one_rejected_order_does_not_stop_the_others(book, save, change):
 
 @pytest.mark.parametrize("save, change", [(save_batch, STAGE), (save_batch, DOCTOR), (pause_batch, STAGE)])
 def test_google_failure_stops_the_batch_and_names_every_order(book, save, change):
-    book.plan["write", ESTATUS] = [None, *[api_error(429)] * 9]
+    book.plan["write", ESTATUS] = [None, *[api_error(429)] * 99]
     saved, errors = save(book, _001=change, _002=change, _003=change, _004=change)
     assert saved == ["001"]
     assert errors[0].startswith("002: ") and google_access.QUOTA_TEXT in errors[0]
     assert "No se intentó guardar: 003, 004" in errors[1] and len(errors) == 2
+    assert sum(book.waits) < 150
+
+
+@pytest.mark.parametrize("where", [("write", ESTATUS), ("read", ESTATUS), ("read", TIEMPOS)])
+@pytest.mark.parametrize("save", [save_batch, pause_batch])
+def test_batch_waits_for_the_quota_and_goes_on_with_the_same_order(book, monkeypatch, save, where):
+    app.ensure_tiempos_headers()
+    waits = []
+    monkeypatch.setattr(google_access.time, "sleep",
+                        lambda seconds: waits.append((seconds, order_activity._write_lock._is_owned())))
+    book.plan[where] = [None, None, *[api_error(429)] * 15]  # Más de lo que aguanta un solo guardado.
+    folios = ["001", "002", "003", "004"]
+    assert save(book, _001=STAGE, _002=STAGE, _003=STAGE, _004=STAGE) == (folios, [])
+    stages = {"EN PLANEACIÓN"} if save is save_batch else {app.PAUSED_STATUS}
+    assert {book.find(folio)["STATUS"] for folio in folios} == stages
+    assert all(len(open_stages(book, folio)) == 1 and set(open_stages(book, folio)) == stages for folio in folios)
+    # La espera larga nunca detiene los guardados de los demás.
+    assert max(seconds for seconds, _ in waits) >= 15 and all(seconds <= 4 for seconds, owned in waits if owned)
+
+
+def test_order_changed_while_waiting_for_the_quota_is_not_overwritten(book, monkeypatch):
+    def wait(seconds):
+        if seconds >= 15:
+            book.rows[ESTATUS][3][2] = "CANCELO"
+
+    monkeypatch.setattr(google_access.time, "sleep", wait)
+    book.plan["write", ESTATUS] = [None, *[api_error(429)] * 4]
+    saved, errors = save_batch(book, _001=STAGE, _002=STAGE, _003=STAGE)
+    assert saved == ["001", "003"] and "Otro usuario cambió STATUS" in errors[0] and len(errors) == 1
+    assert book.find("002")["STATUS"] == "CANCELO" and open_stages(book, "002") == ["REVISIÓN DE ARCHIVOS"]
+
+
+@pytest.mark.parametrize("save", [save_batch, pause_batch])
+def test_batch_paints_every_order_in_one_request(book, monkeypatch, save):
+    painted = []
+    real = Tab.batch_format
+    monkeypatch.setattr(Tab, "batch_format", lambda tab, formats: painted.extend(formats) or real(tab, formats))
+    # Alguien borra el primer renglón a medio lote: cada color sigue a su pedido.
+    book.plan["append", TIEMPOS] = [None, lambda _: book.rows[ESTATUS].pop(2)]
+    saved, errors = save(book, _002=STAGE, _003=STAGE, _004=STAGE)
+    assert (saved, errors) == (["002", "003", "004"], []) and book.count("colour") == 1
+    assert sorted(item["range"] for item in painted) == ["C3", "C4", "C5"]
+
+
+@pytest.mark.parametrize("failure", [api_error(429), api_error(503)])
+def test_colours_of_a_batch_never_fail_it(book, failure):
+    book.plan["colour", ESTATUS] = [failure] * 9
+    assert save_batch(book, _001=STAGE, _002=STAGE) == (["001", "002"], [])
+    assert sum(book.waits) <= 7
 
 
 @pytest.mark.parametrize("save", [save_batch, pause_batch])
 def test_batch_that_cannot_be_read_keeps_what_was_captured(book, save):
-    book.plan["read", ESTATUS] = [api_error(429)] * 9
+    book.plan["read", ESTATUS] = [api_error(429)] * 99
     app.st.session_state["workbench_snapshot"] = "tabla"
     saved, errors = save(book, _001=STAGE)
     assert not saved and google_access.QUOTA_TEXT in errors[0]

@@ -281,6 +281,49 @@ def test_batch_stops_when_google_fails_and_names_what_is_missing(book, sheet, sk
     assert "aligners_snapshot" not in app.st.session_state
 
 
+@pytest.mark.parametrize("op, sheet, skip", [("write", MAIN, 1), ("read", MAIN, 1), ("read", LOG, 0)])
+def test_batch_waits_for_the_quota_and_goes_on_with_the_same_order(book, monkeypatch, op, sheet, skip):
+    waits = []
+    monkeypatch.setattr(google_access.time, "sleep",
+                        lambda seconds: waits.append((seconds, order_activity._write_lock._is_owned())))
+    source = table()
+    edited = source.copy()
+    edited[app.STATUS_COLUMN] = SECOND
+    book.on(op, sheet, error=api_error(429), times=14, skip=skip)
+    assert app.save_workbench_changes(source, source, edited, "Jime", definitions()) == (ORDERS, [])
+    assert [open_stages(book, identifier) for identifier in ORDERS] == [[SECOND]] * 4
+    # La espera larga nunca detiene los guardados de los demás.
+    assert max(seconds for seconds, _ in waits) >= 15 and all(seconds <= 4 for seconds, owned in waits if owned)
+
+
+def test_batch_stops_when_the_quota_does_not_recover(book):
+    book.on("write", MAIN, error=api_error(429), times=99, skip=1)
+    saved, errors = save(book, stage(*ORDERS))
+    assert saved == ["001"] and errors[0] == f"002: {google_access.QUOTA_TEXT}"
+    assert errors[1].startswith("No se intentó guardar: 003, 004.")
+    assert open_stages(book, "002") == [FIRST] and book.count("color") == 1
+
+
+def test_order_changed_while_waiting_for_the_quota_is_not_overwritten(book, monkeypatch):
+    def wait(seconds):
+        if seconds >= 15:
+            book.tabs[MAIN][3][1] = THIRD
+
+    monkeypatch.setattr(google_access.time, "sleep", wait)
+    book.on("write", MAIN, error=api_error(429), times=4, skip=1)
+    saved, errors = save(book, stage(*ORDERS))
+    assert saved == ["001", "003", "004"] and len(errors) == 1 and "Otro usuario cambió STATUS" in errors[0]
+    assert book.column(MAIN, app.STATUS_COLUMN, "002") == THIRD
+
+
+def test_colours_follow_their_order_when_rows_move_during_a_batch(book, monkeypatch):
+    painted = []
+    monkeypatch.setattr(app, "apply_status_style", lambda sheet, cells: painted.extend(cells))
+    book.on("append", LOG, skip=1, do=lambda _: book.tabs[MAIN].pop(2))
+    assert save(book, stage("002", "003", "004")) == (["002", "003", "004"], [])
+    assert painted == [(row, 2, SECOND) for row in (3, 4, 5)]
+
+
 def test_two_stages_saved_at_once_get_their_own_log_number(book, monkeypatch):
     source, read = table(), app.read_times_log
     meet = threading.Barrier(2, timeout=5)
@@ -481,10 +524,6 @@ def test_order_is_saved_with_a_notice_when_a_log_title_is_missing(book):
 
 
 def test_timer_waits_without_holding_the_lock_everyone_shares(book, monkeypatch):
-    import threading
-
-    import order_activity
-
     free = []
 
     def try_locks():
