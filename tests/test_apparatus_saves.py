@@ -644,7 +644,8 @@ def page(book, monkeypatch):
                                        default_timeout=20).run()
 
 
-def test_table_reads_each_sheet_once_and_a_save_does_not_reload_the_processes(book, page):
+def test_table_reads_each_sheet_once_and_a_save_does_not_reload_the_processes(book, page, monkeypatch):
+    monkeypatch.setattr(app, "forget_worksheets", lambda: None)  # Aquí las pestañas no salen de la caché.
     at = page()
     assert not at.exception and sorted(book.calls) == [
         ("read", ESTATUS), ("read", app.SHEET_PROCESOS), ("read", TIEMPOS)]
