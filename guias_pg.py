@@ -550,6 +550,21 @@ def _guide_requests(sources: Mapping[str, pd.DataFrame], *, with_guide: bool) ->
     return _with_request_dates(pd.concat(frames, ignore_index=True)) if frames else None
 
 
+def split_guide_urls(cell: Any) -> list[str]:
+    """Guías de una celda de Adjuntos_Guia, en orden; la última es la vigente.
+
+    Se separa sólo donde empieza otro enlace, porque el nombre de un archivo puede
+    llevar coma, y se tolera una celda corregida a mano (saltos de línea, ";").
+    """
+
+    text = clean_cell(cell)
+    links = re.split(r"(?=https?://)", text, flags=re.IGNORECASE)
+    parts = links if len(links) > 1 else text.split(",")
+    urls = [url for url in (part.strip(" \t\r\n,;") for part in parts) if url]
+    # Un enlace repetido cuenta una vez, en su último lugar.
+    return list(dict.fromkeys(reversed(urls)))[::-1]
+
+
 def build_guides_dataset(sources: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
     """Solicitudes de guía a las que almacén ya les subió la guía en Adjuntos_Guia."""
 
@@ -557,7 +572,7 @@ def build_guides_dataset(sources: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
     if df is None:
         return pd.DataFrame(columns=GUIDE_COLUMNS)
     df["URLs_Guia"] = df["Adjuntos_Guia"]
-    df["Ultima_Guia"] = df["URLs_Guia"].map(lambda text: text.split(",")[-1].strip())
+    df["Ultima_Guia"] = df["URLs_Guia"].map(lambda text: (split_guide_urls(text) or [""])[-1])
     return df[GUIDE_COLUMNS].reset_index(drop=True)
 
 
@@ -1206,15 +1221,23 @@ def render_tab_guides_notice(guides: pd.DataFrame) -> None:
 
 
 def render_guide_link(row: pd.Series) -> None:
-    """Botón a la última guía cargada, como app_v."""
+    """Botón a la última guía cargada, como app_v; si hay más, todas en un expander."""
 
     section_title("📎 Guía cargada")
-    url = clean_cell(row.get("Ultima_Guia", ""))
-    if not url:
+    urls = split_guide_urls(row.get("URLs_Guia", ""))
+    if not urls:
         st.warning("⚠️ No se encontró una URL válida para la guía.")
         return
-    st.link_button(f"📄 {file_name_from_url(url)}", guide_browser_url(url),
-                   key=f"guides_link_{hashlib.sha256(url.encode()).hexdigest()[:10]}")
+
+    def link(url: str, number: str = "") -> None:
+        st.link_button(f"📄 {number}{file_name_from_url(url)}", guide_browser_url(url),
+                       key=f"guides_link_{number}{hashlib.sha256(url.encode()).hexdigest()[:10]}")
+
+    link(urls[-1])
+    if len(urls) > 1:
+        with st.expander(f"Ver todas las guías ({len(urls)})"):
+            for position, url in enumerate(urls, start=1):
+                link(url, f"{position}. ")
 
 
 def render_refresh_toolbar() -> None:

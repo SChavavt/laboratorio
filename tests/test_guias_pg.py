@@ -229,6 +229,25 @@ def test_dataset_keeps_only_guide_requests_that_already_have_a_guide():
     assert guides.guide_display_label(first) == "📋 PED-A – JUAN MEJIA – ARTTD JIMENA · 24/09/26"
 
 
+@pytest.mark.parametrize("cell, expected", [
+    ("https://b/g1.pdf, https://b/g2.pdf", ["https://b/g1.pdf", "https://b/g2.pdf"]),
+    ("https://b/g1.pdf, ", ["https://b/g1.pdf"]),
+    ("https://b/g1.pdf\nHTTPS://b/g2.pdf;https://b/g3.pdf",
+     ["https://b/g1.pdf", "HTTPS://b/g2.pdf", "https://b/g3.pdf"]),
+    ("https://b/Guia Lopez, Ana.pdf", ["https://b/Guia Lopez, Ana.pdf"]),
+    ("https://b/g1.pdf, https://b/g2.pdf, https://b/g1.pdf", ["https://b/g2.pdf", "https://b/g1.pdf"]),
+    ("guia1.pdf, guia2.pdf", ["guia1.pdf", "guia2.pdf"]),
+    (" , ", []),
+])
+def test_guide_cell_is_split_only_where_another_link_starts(cell, expected):
+    book = sources()
+    orders = book[guides.SHEET_PEDIDOS_OPERATIVOS]
+    orders.loc[orders["ID_Pedido"].eq("PED-A"), "Adjuntos_Guia"] = cell
+    row = guides.build_guides_dataset(book).set_index("ID_Pedido").loc["PED-A"]
+    assert row["Ultima_Guia"] == (expected[-1] if expected else "")
+    assert guides.split_guide_urls(row["URLs_Guia"]) == expected
+
+
 def test_notice_counts_recent_uncleared_guides_of_arttd_jimena():
     summary = guides.summarize_session_guides(guides.build_guides_dataset(sources()), now=NOW)
     assert summary["total"] == 1 and summary["clientes"] == ["JUAN MEJIA"]
@@ -747,6 +766,18 @@ def test_the_marked_request_stays_open_when_the_list_changes(book, monkeypatch):
     on_tab(at, guides.GUIDES_TAB_LOADED).selectbox(key="guides_selected_order").select_index(0).run()
     assert offered_guide(at) == "https://b/carla.pdf"
     assert mark(2) == "https://b/beto.pdf"
+
+
+def test_every_guide_of_a_request_can_be_opened(book):
+    book.current.add("PED-A", "2026-09-24 09:00:00", Adjuntos_Guia="https://b/caja1.pdf, https://b/caja2.pdf")
+    book.current.add("PED-B", "2026-09-24 08:00:00", Adjuntos_Guia="https://b/sola.pdf")
+    at = open_guides(guides.GUIDES_TAB_LOADED)
+    links = [(item.proto.label, item.proto.url) for item in at.get("link_button")]
+    assert links == [("📄 caja2.pdf", "https://b/caja2.pdf"),  # la última sigue siendo el botón principal
+                     ("📄 1. caja1.pdf", "https://b/caja1.pdf"), ("📄 2. caja2.pdf", "https://b/caja2.pdf")]
+    assert at.expander[1].label == "Ver todas las guías (2)"
+    on_tab(at, guides.GUIDES_TAB_LOADED).selectbox(key="guides_selected_order").select_index(1).run()
+    assert len(at.expander) == 1 and offered_guide(at) == "https://b/sola.pdf"
 
 
 def test_filters_without_requests_say_so(book):
