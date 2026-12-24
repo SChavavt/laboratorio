@@ -2062,8 +2062,11 @@ def login_user(username: str, password: str) -> bool:
 def logout_user() -> None:
     """Cierra sesión y limpia selección de usuario/pestaña."""
 
+    # Quien entre después en esta computadora no hereda borradores ni pedidos marcados.
     for namespace in ("apparatus", "aligners", "polanco_aligners", "aeris_aligners"):
         order_detail.clear_drafts(namespace)
+        order_detail.forget_selection(namespace)
+        st.session_state.pop(f"{namespace}_selected_ids", None)
 
     for key in [
         "authenticated_user",
@@ -2072,6 +2075,8 @@ def logout_user() -> None:
         "workbench_snapshot",
         "workbench_editor_key",
         "workbench_editor_baseline",
+        "workbench_selected_ids",
+        "general_selected",
         "aligners_snapshot",
         "aligners_editor_key",
         "aligners_editor_baseline",
@@ -2097,8 +2102,12 @@ def require_authenticated_user() -> str | None:
         st.sidebar.success(f"Sesión activa: {authenticated_user}")
         st.sidebar.caption("Este usuario queda recordado en el link de la app.")
         if st.sidebar.button("🚪 Cerrar sesión"):
-            logout_user()
-            st.rerun()
+            if not workspace_has_pending_edits(shown_workspace_view()):
+                logout_user()
+                st.rerun()
+            st.sidebar.warning("No se cerró la sesión porque había cambios sin guardar. Guárdalos y vuelve a "
+                               "pulsar Cerrar sesión, o sal sin guardarlos.")
+            st.sidebar.button("Descartar cambios y cerrar sesión", key="logout_discarding", on_click=logout_user)
         return authenticated_user
 
     configured_passwords = get_user_passwords()
@@ -7768,25 +7777,36 @@ LAB_WORKSPACE_URL_VALUES = {
 
 
 def persist_workspace_view() -> None:
-    """Conserva la sección elegida al recargar o compartir el enlace."""
+    """Conserva la sección elegida en el enlace, o regresa a la anterior si tiene cambios sin guardar.
+
+    Se revisa al elegir: editar una celda sólo vuelve a dibujar la pestaña, así
+    que el selector no se entera de lo pendiente ni de que ya se guardó.
+    """
 
     selected_view = normalize_workspace_view(
         st.session_state.get(LAB_WORKSPACE_STATE_KEY, LAB_VIEW_APPARATUS)
     )
+    previous_view = normalize_workspace_view(get_query_param_value("vista"))
+    if selected_view != previous_view and workspace_has_pending_edits(previous_view):
+        st.session_state[LAB_WORKSPACE_STATE_KEY] = selected_view = previous_view
+        st.session_state["lab_workspace_pending_notice"] = True
     st.query_params["vista"] = LAB_WORKSPACE_URL_VALUES[selected_view]
 
 
+def shown_workspace_view() -> str:
+    """Sólo lee la vista: current_workspace_view() la reescribe y su selector ya puede existir."""
+
+    return normalize_workspace_view(st.session_state.get(LAB_WORKSPACE_STATE_KEY, LAB_VIEW_APPARATUS))
+
+
 def workspace_has_pending_edits(selected_view: str) -> bool:
-    """Evita perder cambios de una tabla al cambiar de área."""
+    """¿Se perdería algo sin guardar al salir de esta área?"""
 
     if selected_view == LAB_VIEW_APPARATUS:
         return workbench_has_pending_edits()
-    if selected_view == LAB_VIEW_GUIDES:
-        return False
-
-    snapshot = st.session_state.get(alineadores_pg.tracking_key("aligners_snapshot")) or {}
-    definitions = snapshot.get("definitions") or {}
-    return alineadores_pg.pending_change_count(definitions) > 0
+    if selected_view == LAB_VIEW_ALIGNERS:
+        return alineadores_pg.workspace_pending_edits() > 0
+    return False
 
 
 def render_workspace_header() -> str:
@@ -7794,7 +7814,6 @@ def render_workspace_header() -> str:
 
     selected_view = current_workspace_view()
     details = LAB_WORKSPACE_DETAILS[selected_view]
-    has_pending_edits = workspace_has_pending_edits(selected_view)
     with st.container(key="lab_workspace_header"):
         copy_column, switch_column = st.columns(
             [1.4, 1.15], gap="large", vertical_alignment="center"
@@ -7818,7 +7837,6 @@ def render_workspace_header() -> str:
                 selection_mode="single",
                 required=True,
                 on_change=persist_workspace_view,
-                disabled=has_pending_edits,
                 label_visibility="collapsed",
                 width="stretch",
             ) or LAB_VIEW_APPARATUS
@@ -7828,10 +7846,10 @@ def render_workspace_header() -> str:
                 f'<strong>{details["badge"]}</strong></div>',
                 unsafe_allow_html=True,
             )
-            if has_pending_edits:
+            if st.session_state.pop("lab_workspace_pending_notice", False):
                 st.markdown(
-                    '<div class="lab-workspace-pending">Guarda o descarta los '
-                    'cambios de la tabla para cambiar de vista.</div>',
+                    '<div class="lab-workspace-pending" role="status">No se cambió de vista porque había cambios '
+                    'sin guardar. Guárdalos o descártalos; si ya pulsaste Guardar, espera unos segundos.</div>',
                     unsafe_allow_html=True,
                 )
     return selected_view
@@ -8176,9 +8194,7 @@ def forms_notice_sources(current_user: str) -> list[dict[str, Any]]:
 def forms_notice_blocker() -> str:
     """Abrir una respuesta cambia de vista: igual que el selector, no con cambios sin guardar."""
 
-    # Sólo lee la vista: current_workspace_view() la reescribe y aquí su selector ya existe.
-    view = normalize_workspace_view(st.session_state.get(LAB_WORKSPACE_STATE_KEY, LAB_VIEW_APPARATUS))
-    if workspace_has_pending_edits(view):
+    if workspace_has_pending_edits(shown_workspace_view()):
         return "Guarda o descarta los cambios pendientes antes de abrir la respuesta."
     return ""
 
@@ -8208,8 +8224,7 @@ def apply_forms_notice_navigation() -> None:
 def forms_notice_hidden() -> bool:
     """Modo pantalla del Tablero: es una TV, nadie toca los avisos ni hace falta leer Forms."""
 
-    view = normalize_workspace_view(st.session_state.get(LAB_WORKSPACE_STATE_KEY, LAB_VIEW_APPARATUS))
-    return view == LAB_VIEW_ALIGNERS and bool(st.session_state.get(alineadores_pg.BOARD_SCREEN_KEY))
+    return shown_workspace_view() == LAB_VIEW_ALIGNERS and bool(st.session_state.get(alineadores_pg.BOARD_SCREEN_KEY))
 
 
 def render_forms_notices(slot: Any, current_user: str) -> None:

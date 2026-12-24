@@ -3727,19 +3727,24 @@ def render_new_order(current_user: str, snapshot: dict[str, Any]) -> None:
         rerun_active_tab()
 
 
+def workspace_pending_edits() -> int:
+    """Todo lo que falta guardar en Alineadores: vista general, las tres hojas y sus fichas.
+
+    Lo usan las pestañas, el selector de vista, la campana de Forms y Cerrar sesión.
+    """
+    total = general_grid_change_count()
+    for _, sheet in GENERAL_ORIGINS:
+        with order_sheet_scope(sheet):
+            snapshot = st.session_state.get(tracking_key("aligners_snapshot")) or {}
+            total += pending_change_count(snapshot.get("definitions", {}))
+    return total
+
+
 def guard_tracking_tab_change(current_user: str) -> None:
     """Impide que Streamlit elimine el editor de una pestaña con cambios pendientes."""
     previous = st.session_state.get("aligners_active_tab", "📋 Seguimiento")
     key = f"aligners_primary_tabs_{current_user}"
-    # La vista general edita en las tres hojas; cada pestaña individual, sólo en la suya.
-    sheets = ([sheet for _, sheet in GENERAL_ORIGINS] if previous == GENERAL_TAB_LABEL
-              else [current_order_sheet()])
-    pending = previous == GENERAL_TAB_LABEL and general_grid_change_count() > 0
-    for sheet in sheets:
-        with order_sheet_scope(sheet):
-            snapshot = st.session_state.get(tracking_key("aligners_snapshot")) or {}
-            pending = pending or bool(pending_change_count(snapshot.get("definitions", {})))
-    if st.session_state.get(key) != previous and pending:
+    if st.session_state.get(key) != previous and workspace_pending_edits():
         st.session_state[key] = previous
         st.session_state["aligners_tab_warning"] = True
 

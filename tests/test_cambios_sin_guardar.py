@@ -176,3 +176,76 @@ def test_repeated_folio_in_paused_does_not_block_the_others():
     assert not at.exception
     assert sheet_row(at, "002")[app.STATUS_COLUMN] == "ORDEN RECIBIDA"
     assert sheet_row(at, "009")[app.STATUS_COLUMN] == app.PAUSED_STATUS
+
+
+# ---------- Cambiar de vista, de pestaña o de usuario ----------
+
+def choose_view(at, view):
+    at.segmented_control(key=app.LAB_WORKSPACE_STATE_KEY).set_value(view).run()
+
+
+@pytest.mark.parametrize("prefix,identifier", [("workbench", "001"), ("workbench_paused", "002")])
+def test_view_selector_returns_with_a_notice_and_opens_after_saving(prefix, identifier):
+    at = apparatus()
+    edit(at, prefix, identifier)
+    choose_view(at, app.LAB_VIEW_GUIDES)
+    assert not at.exception
+    assert at.session_state[app.LAB_WORKSPACE_STATE_KEY] == app.LAB_VIEW_APPARATUS
+    assert at.query_params["vista"] == ["aparatos"]
+    assert "No se cambió de vista" in texts(at) and "vista de guías" not in texts(at)
+    # El selector nunca se apaga: después de guardar seguía bloqueado hasta recargar la página.
+    assert not at.segmented_control(key=app.LAB_WORKSPACE_STATE_KEY).disabled
+    edit(at, prefix, identifier)
+    (at.button(key="save_paused_workbench") if prefix == "workbench_paused" else button(at, "Guardar cambios")).click().run()
+    assert "No se cambió de vista" not in texts(at)
+    choose_view(at, app.LAB_VIEW_GUIDES)
+    assert "vista de guías" in texts(at)
+
+
+ALIGNERS_GRIDS = {
+    "vista general": {align.GENERAL_EDITOR_KEY_STATE: "grid", align.GENERAL_EDITOR_BASELINE_STATE: "baseline"},
+    "Polanco": {"polanco_aligners_editor_key": "grid", "polanco_aligners_editor_baseline": "baseline"},
+    "ficha de AERIS": {"order_detail_drafts_aeris_aligners": {"001": {"baseline": {}, "changes": {"ADEUDO": "1"}}}},
+}
+
+
+@pytest.mark.parametrize("where", ALIGNERS_GRIDS)
+def test_aligners_edits_stop_the_view_the_bell_and_the_logout(monkeypatch, where):
+    baseline = align.pd.DataFrame([{align.GENERAL_ROW_KEY_COLUMN: "a", align.ID_COLUMN: "001", "ADEUDO": "500"}])
+    state = {key: baseline if value == "baseline" else value for key, value in ALIGNERS_GRIDS[where].items()}
+    state.update({"grid": {"rows": [{**baseline.iloc[0].to_dict(), "ADEUDO": "250"}]},
+                  app.LAB_WORKSPACE_STATE_KEY: app.LAB_VIEW_ALIGNERS})
+    query = {"vista": "alineadores"}
+    monkeypatch.setattr(app.st, "session_state", state)
+    monkeypatch.setattr(app.st, "query_params", query)
+    monkeypatch.setattr(app, "get_query_param_value", query.get)
+    assert app.workspace_has_pending_edits(app.LAB_VIEW_ALIGNERS)
+    assert app.forms_notice_blocker()
+    state[app.LAB_WORKSPACE_STATE_KEY] = app.LAB_VIEW_APPARATUS
+    app.persist_workspace_view()
+    assert state[app.LAB_WORKSPACE_STATE_KEY] == app.LAB_VIEW_ALIGNERS and query["vista"] == "alineadores"
+
+
+def test_logout_warns_first_and_leaves_nothing_to_the_next_user():
+    at = apparatus()
+    edit(at, "workbench", "001", "NOMBRE DOCTOR", "Doctora corregida")
+    next(item for item in at.sidebar.button if "Cerrar sesión" in item.label).click().run()
+    assert not at.exception
+    assert at.session_state["authenticated_user"] == "Jime"
+    assert any(PENDING in item.value for item in at.sidebar.warning)
+    at.session_state["workbench_selected_ids"] = ["001"]
+    at.session_state["order_detail_choice_apparatus"] = "001"
+    at.session_state["logged_out"] = True
+    edit(at, "workbench", "001", "NOMBRE DOCTOR", "Doctora corregida")
+    at.button(key="logout_discarding").click().run()
+    assert not at.exception
+    state = at.session_state.filtered_state
+    assert not state.get("authenticated_user")
+    assert "workbench_selected_ids" not in state and "order_detail_choice_apparatus" not in state
+
+
+def test_logout_without_changes_takes_one_press():
+    at = apparatus()
+    at.session_state["logged_out"] = True
+    next(item for item in at.sidebar.button if "Cerrar sesión" in item.label).click().run()
+    assert not at.session_state.filtered_state.get("authenticated_user")

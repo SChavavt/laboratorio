@@ -172,6 +172,12 @@ def note_selection(identifiers, namespace, active_id=None):
         st.session_state[f"order_detail_choice_{namespace}"] = active_id if active_id in added else added[-1]
 
 
+def forget_selection(namespace):
+    """Olvida las casillas marcadas y la ficha abierta."""
+    for kind in ("selection", "choice"):
+        st.session_state.pop(f"order_detail_{kind}_{namespace}", None)
+
+
 def common_stages(rows, options_for, status_column, normalize):
     """Intersección de transiciones, nunca la unión de permisos de las filas."""
     if rows.empty:
