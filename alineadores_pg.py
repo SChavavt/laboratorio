@@ -4713,9 +4713,15 @@ def build_general_table(sources: list[dict[str, Any]], key: str = "table") -> pd
         ]
         frames.append(frame)
     if not frames:
-        return pd.DataFrame()
+        # Sin pedidos activos, las tarjetas siguen contando sobre estas columnas.
+        return pd.DataFrame(columns=[ORIGIN_COLUMN, ID_COLUMN, STATUS_COLUMN, PRODUCT_COLUMN,
+                                     *COMPUTED_COLUMNS, GENERAL_ROW_KEY_COLUMN])
     # Cada hoja tiene columnas propias (AERIS no usa TIPO, Polanco lleva ADEUDO).
-    return pd.concat(frames, ignore_index=True, sort=False).fillna("")
+    table = pd.concat(frames, ignore_index=True, sort=False)
+    hours = [column for column in ("HORAS EN ETAPA", "PLAZO HORAS") if column in table]
+    # Las horas que faltan se quedan vacías: con "" la tabla mostraba 0.00.
+    table[hours] = table[hours].apply(pd.to_numeric, errors="coerce")
+    return table.fillna({column: "" for column in table if column not in hours})
 
 
 def show_general_feedback(sources: list[dict[str, Any]]) -> None:

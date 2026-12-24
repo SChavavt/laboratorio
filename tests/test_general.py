@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import alineadores_pg as app
@@ -98,6 +99,33 @@ def test_general_table_tells_origin_even_with_repeated_folios():
         ["🏢 Polanco", "001", "", "500"],
     ]
     assert table[app.GENERAL_ROW_KEY_COLUMN].is_unique
+
+
+@pytest.mark.parametrize("missing", [float("nan"), None])
+def test_general_table_leaves_unknown_hours_empty(missing):
+    sources = [
+        {"origin": origin, "snapshot": {"table": pd.DataFrame(
+            {app.ID_COLUMN: ["001", "002"], "HORAS EN ETAPA": [hours, missing], "PLAZO HORAS": [hours, missing],
+             "TIPO": ["ARTTDLAB", None]})}}
+        for origin, hours in (("📋 Seguimiento", 3.5), ("🏢 Polanco", missing))
+    ]
+    table = app.build_general_table(sources)
+    for column in ("HORAS EN ETAPA", "PLAZO HORAS"):
+        assert pd.api.types.is_float_dtype(table[column])
+        assert table[column].notna().tolist() == [True, False, False, False]
+    assert table["TIPO"].tolist() == ["ARTTDLAB", "", "ARTTDLAB", ""]
+
+
+def test_general_view_without_active_orders_still_shows_its_cards_and_the_archives():
+    at = general_app().run()
+    for name in (app.SHEET_ORDERS, app.SHEET_POLANCO):
+        del at.session_state["sheets"][name].values[2:]
+    app.read_order_values.clear()
+    for key in [key for key in at.session_state.filtered_state if key.endswith("aligners_snapshot")]:
+        del at.session_state[key]
+    at.run()
+    assert not at.exception
+    assert any("No hay pedidos activos" in item.value for item in at.info)
 
 
 def test_general_view_lists_every_sheet_and_opens_polanco_card():
