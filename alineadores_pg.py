@@ -2984,6 +2984,15 @@ def validate_delta(
     return errors
 
 
+def saved_order(identifier: str) -> pd.Series | None:
+    """El pedido como está en la hoja activa; None si no aparece exactamente una vez."""
+    orders = read_orders_df()
+    if orders.empty:
+        return None
+    matches = orders[orders[ID_COLUMN].astype(str).str.strip().eq(identifier)]
+    return matches.iloc[0] if len(matches) == 1 else None
+
+
 def not_tried_text(identifiers: Iterable[str]) -> str:
     return f"No se intentó guardar: {', '.join(identifiers)}. Vuelve a capturar esos cambios."
 
@@ -3124,6 +3133,7 @@ def save_workbench_changes(
     return saved, errors
 
 
+@uninterrupted
 def initialize_order_timer(
     row: pd.Series,
     current_user: str,
@@ -3133,6 +3143,15 @@ def initialize_order_timer(
         raise ValueError("Tu usuario no tiene permiso para reparar la medición de pedidos.")
     identifier = clean_cell(row.get(ID_COLUMN, "")).strip()
     status = canonical_status(row.get(STATUS_COLUMN, ""), configured_statuses(definitions))
+    # La ficha pudo quedarse abierta mientras otra persona avanzaba el pedido.
+    read_order_values.clear(current_order_sheet())
+    current = saved_order(identifier)
+    if current is None:
+        raise ValueError(f"{identifier} ya no aparece una sola vez en {current_order_sheet()}. "
+                         "Pulsa Actualizar datos y revisa el pedido.")
+    if status_key(current[STATUS_COLUMN]) != status_key(status):
+        raise ValueError(f"{identifier} ya no está en {status}: ahora está en {current[STATUS_COLUMN]}. "
+                         "Pulsa Actualizar datos y revisa el pedido antes de iniciar el conteo.")
     product = clean_cell(row.get(PRODUCT_COLUMN, "")).strip()
     register_status_change(
         identifier=identifier,
@@ -4129,6 +4148,42 @@ def render_case_search(current_user: str) -> None:
                        verify_case=verify_invoice_case, rerun=rerun_active_tab)
 
 
+def update_conflicted_draft(namespace: str, identifier: str, editable: Iterable[str]) -> bool:
+    """Tras un conflicto trae los datos nuevos a la ficha sin borrar lo capturado.
+
+    Deja en el borrador el aviso de qué cambió; False si el pedido ya no se puede comparar.
+    """
+    current = saved_order(identifier)
+    if current is None:
+        return False
+    draft = _order_draft(namespace, identifier)
+    baseline, changes = draft["baseline"], draft["changes"]
+    notes = []
+    for column in [item for item in baseline if item in current.index]:
+        value = current[column]
+        if values_equivalent(column, baseline[column], value):
+            continue
+        baseline[column] = value
+        shown = clean_cell(value).strip() or "vacío"
+        if column not in changes:
+            if column in editable:
+                notes.append(f"{column} ahora es «{shown}»")
+        elif values_equivalent(column, value, changes[column]):
+            changes.pop(column)
+            notes.append(f"{column} ya se había guardado como «{shown}»")
+        else:
+            notes.append(f"{column} ahora es «{shown}» y tú capturaste «{clean_cell(changes[column]) or 'vacío'}»")
+    plan, shipments = shipment_layout(current.index)
+    for block in [*([plan] if plan else []), *shipments]:
+        refresh_shipment_total(namespace, identifier, block)
+    if not notes:
+        return False
+    draft["notice"] = f"Otra persona cambió {identifier} mientras lo editabas: {'; '.join(notes)}. " + (
+        "Lo que capturaste sigue aquí y todavía no se guarda. Revísalo y pulsa otra vez Guardar este pedido, "
+        "o descarta tu edición." if changes else "No queda nada pendiente por guardar.")
+    return True
+
+
 def render_aligner_order_editor(row: pd.Series, current_user: str, definitions: dict) -> None:
     from aligners_grid import BUSINESS_ORDER
 
@@ -4152,6 +4207,10 @@ def render_aligner_order_editor(row: pd.Series, current_user: str, definitions: 
     if not view_only:
         fields = [column for column in fields if column not in in_shipments]
     identifier = str(row[ID_COLUMN])
+    draft = st.session_state.get(order_detail.draft_key(namespace), {}).get(identifier, {})
+    if draft.get("notice"):
+        # Se quita al guardar o descartar, que borran el borrador.
+        st.warning(draft["notice"] if draft["changes"] else draft.pop("notice"))
     case_type = invoice_case_type()
     status = clean_cell(row.get(STATUS_COLUMN, "")).strip()
     labels = {column: f"{icon} {column}" for column, icon in NEW_ORDER_FIELD_ICONS.items()}
@@ -4185,8 +4244,17 @@ def render_aligner_order_editor(row: pd.Series, current_user: str, definitions: 
                   .get("manual_targets", {}).get(STATUS_COLUMN))
         if target and delta.get(STATUS_COLUMN) == target:
             edited.attrs["manualStageTargets"] = {identifier: target}
+        outcome: dict[str, Any] = {}
         saved, errors = save_workbench_changes(source, source, edited, current_user, definitions,
-                                             select_catalog=catalog)
+                                             select_catalog=catalog, outcome=outcome)
+        if outcome.get("conflicts"):
+            try:
+                updated = update_conflicted_draft(namespace, identifier, aligners_editable_columns(row.index))
+            except Exception as exc:
+                updated = False
+                errors.append(save_error_text(exc))
+            if updated:
+                rerun_active_tab()
         if saved:
             order_detail.clear_drafts(namespace)
             st.session_state[tracking_key("aligners_selected_ids")] = list(dict.fromkeys(
@@ -4363,10 +4431,7 @@ def render_workbench(current_user: str) -> None:
             use_container_width=True,
             key=tracking_key("aligners_refresh"),
         ):
-            st.session_state.pop("aligners_form_catalogs", None)
-            read_order_form_catalogs.clear(configured_spreadsheet_id())
-            clear_sheet_data_cache()
-            reset_workbench()
+            refresh_general_sources([{"sheet": current_order_sheet()}])
             rerun_active_tab()
 
     feedback = st.session_state.pop(tracking_key("aligners_feedback"), None)
@@ -4988,6 +5053,9 @@ def refresh_general_sources(sources: list[dict[str, Any]]) -> None:
     read_order_form_catalogs.clear(configured_spreadsheet_id())
     for source in sources:
         with order_sheet_scope(source["sheet"]):
+            # Si alguien reemplazó la pestaña, la guardada en memoria apunta a la vieja.
+            for sheet_name in (current_order_sheet(), current_times_sheet()):
+                get_worksheet.clear(sheet_name)
             clear_sheet_data_cache()
             reset_workbench()
 

@@ -459,3 +459,91 @@ def test_timer_waits_without_holding_the_lock_everyone_shares(book, monkeypatch)
     identifier, warning = create(user="Juan")
     assert free == [True, True]
     assert "sí se guardó" in warning and "Pide a quien puede editar" in warning and "Google pidió esperar" in warning
+
+
+# ==============================
+# Iniciar conteo, ficha y Actualizar datos
+# ==============================
+def test_timer_starts_in_the_stage_shown_and_not_in_one_already_left(book):
+    row = table().iloc[1]
+    app.initialize_order_timer(row, "Jime", definitions())
+    assert open_stages(book, "002") == [FIRST]
+    before = [list(item) for item in book.tabs[LOG]]
+    book.tabs[MAIN][3][1] = SECOND
+    with pytest.raises(ValueError, match=f"002 ya no está en {FIRST}.*{SECOND}.*Actualizar datos"):
+        app.initialize_order_timer(row, "Jime", definitions())
+    book.tabs[MAIN].pop(3)
+    with pytest.raises(ValueError, match="002 ya no aparece una sola vez"):
+        app.initialize_order_timer(row, "Jime", definitions())
+    assert book.tabs[LOG] == before
+
+
+CARD = '''
+import sys
+sys.path[:0] = [{tests!r}, {root!r}]
+import streamlit as st
+import alineadores_pg as app
+import test_alineadores_guardar as prueba
+
+if "aligners_snapshot" not in st.session_state:
+    st.session_state["aligners_snapshot"] = prueba.table()
+app.render_aligner_order_editor(st.session_state["aligners_snapshot"].iloc[1], "Jime", prueba.definitions())
+'''
+PATIENT, DOCTOR = "NOMBRE PACIENTE", "NOMBRE DOCTOR"
+
+
+def field(at, column):
+    return next(item for item in [*at.text_input, *at.selectbox] if item.key.endswith("_" + column))
+
+
+@pytest.mark.parametrize("typed, other, notice, still_typed, final", [
+    # Otra persona avanzó la etapa: lo capturado en otro campo se conserva.
+    ({PATIENT: "Ana"}, {app.STATUS_COLUMN: SECOND}, [app.STATUS_COLUMN, SECOND, "Guardar este pedido"],
+     {PATIENT: "Ana"}, {PATIENT: "Ana", app.STATUS_COLUMN: SECOND}),
+    # El mismo campo: se ven los dos valores antes de decidir.
+    ({PATIENT: "Ana"}, {PATIENT: "Beatriz"}, [PATIENT, "Beatriz", "Ana"],
+     {PATIENT: "Ana"}, {PATIENT: "Ana"}),
+    # Alguien ya guardó lo mismo: ese campo deja de estar pendiente.
+    ({PATIENT: "Ana", DOCTOR: "Dra. Dos"}, {PATIENT: "Ana"}, [PATIENT],
+     {DOCTOR: "Dra. Dos"}, {PATIENT: "Ana", DOCTOR: "Dra. Dos"}),
+    ({PATIENT: "Ana"}, {PATIENT: "Ana"}, [PATIENT], {}, {}),
+    # La etapa elegida ya no sigue de la nueva: no se ofrece ese salto.
+    ({app.STATUS_COLUMN: SECOND, PATIENT: "Ana"}, {app.STATUS_COLUMN: THIRD}, [app.STATUS_COLUMN, THIRD],
+     {PATIENT: "Ana"}, {app.STATUS_COLUMN: THIRD, PATIENT: "Ana"}),
+])
+def test_card_keeps_what_was_typed_after_a_conflict(book, monkeypatch, typed, other, notice, still_typed, final):
+    from streamlit.testing.v1 import AppTest
+    monkeypatch.setattr(app.st, "session_state", PAGE_STATE)
+    monkeypatch.setattr(app, "get_order_form_catalog", dict)
+    at = AppTest.from_string(CARD.format(tests=str(Path(__file__).parent), root=str(Path(app.__file__).parent)),
+                             default_timeout=20).run()
+    assert not at.exception
+    for column, value in typed.items():
+        field(at, column).set_value(value).run()
+    for column, value in other.items():
+        book.tabs[MAIN][3][HEADERS.index(column)] = value
+    save_button = lambda: next(item for item in at.button if item.key.startswith("detail_save_"))
+    save_button().click().run()
+    assert not at.exception and not at.error
+    text = " ".join(item.value for item in at.warning)
+    assert "002" in text and all(piece in text for piece in notice)
+    assert at.session_state["order_detail_drafts_aligners"]["002"]["changes"] == still_typed
+    assert book.count("write") == 0
+
+    if not still_typed:
+        assert "nada pendiente" in text and save_button().disabled and not at.run().warning
+        return
+    save_button().click().run()
+    assert not at.exception and not at.error and not at.warning
+    assert {column: book.column(MAIN, column, "002") for column in final} == final
+
+
+def test_refresh_button_finds_the_tab_someone_replaced(book):
+    for name in (MAIN, LOG):
+        app.get_worksheet(name)
+        # Guardan la pestaña original como respaldo y siguen trabajando en la copia.
+        book.tabs = {(f"RESPALDO {name}" if title == name else title): rows for title, rows in book.tabs.items()}
+        book.tabs[name] = [list(row) for row in book.tabs[f"RESPALDO {name}"]]
+    app.refresh_general_sources([{"sheet": MAIN}])
+    assert [app.get_worksheet(name).id for name in (MAIN, LOG)] == [list(book.tabs).index(name) for name in (MAIN, LOG)]
+    assert create() == (new_folio(), "")
