@@ -201,7 +201,7 @@ activa de Seguimiento.
 - **Antigüedad:** días hábiles (lunes a viernes) desde `FECHA DE RECEPCIÓN`; si la
   celda está vacía se usa el primer registro del pedido en la bitácora.
 - Se actualiza solo cada 60 s (las lecturas de Sheets se comparten 30 s entre
-  todas las sesiones). Si Sheets falla, conserva la última lectura y lo avisa.
+  todas las sesiones, y todas sus hojas se piden en una sola lectura). Si Sheets falla, conserva la última lectura y lo avisa.
   **Actualizar** fuerza una lectura nueva. El selector permite ver ambas hojas o
   una sola.
 - **Modo pantalla** oculta menús, encabezado y pestañas, pinta el tablero a

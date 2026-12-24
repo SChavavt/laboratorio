@@ -60,11 +60,19 @@ class Google:
                 {"properties": {"title": title, "sheetId": number, "index": 0,
                                 "gridProperties": {"rowCount": 9, "columnCount": 9}}}
                 for title, (number, _) in tabs.items()]})
-        title = requests.utils.unquote(rest).removeprefix("values/").split("!")[0].strip("'")
+        if rest == "values:batchGet":
+            return Reply({"valueRanges": [self.values(tabs, name) for name in params["ranges"]]})
+        return Reply(self.values(tabs, requests.utils.unquote(rest).removeprefix("values/")))
+
+    @staticmethod
+    def values(tabs, name):
+        title = name.split("!")[0].strip("'")
         if title not in tabs:
             raise gspread.exceptions.APIError(Refusal({"error": {
                 "code": 400, "message": f"Unable to parse range: {title}", "status": "INVALID_ARGUMENT"}}))
-        return Reply({"range": f"'{title}'!A1:Z9", "majorDimension": "ROWS", "values": tabs[title][1]})
+        # Como Google: una pestaña vacía viene sin "values" y los renglones, sin sus celdas vacías del final.
+        rows = {"values": tabs[title][1]} if tabs[title][1] else {}
+        return {"range": f"'{title}'!A1:Z9", "majorDimension": "ROWS", **rows}
 
 
 @pytest.fixture
@@ -181,6 +189,46 @@ def test_forms_tab_finds_its_responses_sheet_only_once(google, module):
         assert len(module.read_forms_responses_df("f1", "Respuestas de formulario 1")) == 1
         module.read_forms_responses_df.clear()
     assert [kind for _, kind in google.calls].count("descripción") == 1
+
+
+def board_sheets(google):
+    tabs = google.books["ali"]
+    headers = [align.ID_COLUMN, align.STATUS_COLUMN, align.PRODUCT_COLUMN, "NOMBRE PACIENTE", "TIPO"]
+    for number, (orders, times) in enumerate(align.ORDER_TIME_SHEETS.items()):
+        tabs[orders] = (number, [["título"], headers, [f"00{number}", "EN PLANEACIÓN", "Graphy", "Ana"]])
+        tabs[times] = (number + 10, [align.TIMES_HEADERS, ["1", f"{number}", "Graphy"]])
+    return tabs
+
+
+def test_the_board_reads_all_its_tabs_at_once_with_the_same_result(google, monkeypatch):
+    shown = []
+    monkeypatch.setattr(align, "build_board_table", lambda sources, *_, **__: shown.append(sources))
+    monkeypatch.setattr(align, "board_week_activity", lambda *_, **__: {})
+    monkeypatch.setattr(align, "board_view_model", lambda *_, **__: None)
+    board_sheets(google)
+    for source_filter, tabs in ((align.BOARD_ALL_SOURCES, 7), ("Polanco", 3)):
+        clear()
+        one_by_one = align.read_board_sources(source_filter)
+        assert len(one_by_one) == (tabs - 1) / 2
+        clear()
+        google.calls.clear()
+        align.load_board_model(source_filter, screen=True)
+        assert google.calls == [("ali", "descripción"), ("ali", "values:batchGet")]
+        for (label, *frames), (same_label, *same_frames) in zip(one_by_one, shown.pop(), strict=True):
+            assert label == same_label
+            for frame, same in zip(frames, same_frames, strict=True):
+                align.pd.testing.assert_frame_equal(frame, same)
+        # Lo leído sirve a las otras vistas y al revés: nada se pide dos veces.
+        assert align.read_order_values(align.SHEET_POLANCO)[2][0] == "001"
+        align.load_board_model(source_filter, screen=True)
+        assert len(google.calls) == 2
+
+
+def test_the_board_skips_a_tab_that_does_not_exist(google):
+    del board_sheets(google)[align.SHEET_AERIS]
+    with align.read_tabs_together([align.SHEET_PROCESSES, *align.ORDER_TIME_SHEETS, *align.ORDER_TIME_SHEETS.values()]):
+        assert [label for label, _, _ in align.read_board_sources(align.BOARD_ALL_SOURCES)] == ["Alineadores", "Polanco"]
+    assert [kind for _, kind in google.calls].count("values:batchGet") == 1
 
 
 # --- La campana de Forms es un extra: nunca detiene a nadie ---

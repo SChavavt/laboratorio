@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Callable, Iterable, Iterator
 from zoneinfo import ZoneInfo
 
@@ -48,7 +49,7 @@ from copy import deepcopy
 from google.auth.transport.requests import AuthorizedSession
 from google.oauth2.service_account import Credentials
 from gspread.cell import Cell
-from gspread.utils import rowcol_to_a1
+from gspread.utils import absolute_range_name, fill_gaps, rowcol_to_a1
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_LEFT
 from reportlab.lib.pagesizes import letter
@@ -1218,19 +1219,63 @@ def normalize_rows(values: list[list[Any]], headers: list[str]) -> list[list[str
     ]
 
 
+# Pestañas que se piden juntas mientras dura read_tabs_together.
+_tabs_together: ContextVar[dict[str, Any] | None] = ContextVar("tabs_together", default=None)
+
+
+@contextmanager
+def read_tabs_together(sheet_names: Iterable[str]) -> Iterator[None]:
+    """La primera de estas pestañas que haga falta trae también las demás.
+
+    Para Google es una sola lectura del límite por minuto que comparten todos. Lo
+    que ya esté en caché no se vuelve a pedir, y lo leído queda ahí para las otras vistas.
+    """
+    token = _tabs_together.set({"names": list(sheet_names), "values": None})
+    try:
+        yield
+    finally:
+        _tabs_together.reset(token)
+
+
+def read_tab_values(sheet_name: str) -> list[list[str]]:
+    """Todos los valores de una pestaña."""
+    together = _tabs_together.get()
+    if together is None or sheet_name not in together["names"]:
+        return run_gsheets_request(lambda: get_worksheet(sheet_name).get_all_values())
+    if together["values"] is None:
+        together["values"] = _read_tabs(together["names"])
+    if sheet_name not in together["values"]:
+        raise gspread.WorksheetNotFound(sheet_name)
+    return together["values"][sheet_name]
+
+
+def _read_tabs(sheet_names: list[str]) -> dict[str, list[list[str]]]:
+    """Valores de varias pestañas en una lectura; las que no existen no vienen."""
+    ranges = {}
+    for name in sheet_names:
+        try:
+            ranges[name] = absolute_range_name(get_worksheet(name).title)
+        except gspread.WorksheetNotFound:
+            continue
+    if not ranges:
+        return {}
+    answer = run_gsheets_request(lambda: get_spreadsheet().values_batch_get(list(ranges.values())))
+    return {name: fill_gaps(item.get("values", [])) for name, item in zip(ranges, answer["valueRanges"])}
+
+
 @st.cache_data(ttl=30)
 def read_order_values(sheet_name: str = SHEET_ORDERS) -> list[list[str]]:
-    return run_gsheets_request(lambda: get_worksheet(sheet_name).get_all_values())
+    return read_tab_values(sheet_name)
 
 
 @st.cache_data(ttl=30)
 def read_process_values() -> list[list[str]]:
-    return run_gsheets_request(lambda: get_worksheet(SHEET_PROCESSES).get_all_values())
+    return read_tab_values(SHEET_PROCESSES)
 
 
 @st.cache_data(ttl=30)
 def read_times_values(sheet_name: str = SHEET_TIMES) -> list[list[str]]:
-    return run_gsheets_request(lambda: get_worksheet(sheet_name).get_all_values())
+    return read_tab_values(sheet_name)
 
 
 def clear_sheet_data_cache() -> None:
@@ -5585,8 +5630,10 @@ def read_board_sources(source_filter: str) -> list[tuple[str, pd.DataFrame, pd.D
 
 def load_board_model(source_filter: str, *, screen: bool) -> dict[str, Any]:
     now = app_now()
-    definitions = read_process_definitions()
-    sources = read_board_sources(source_filter)
+    tabs = [name for label, *sheets in BOARD_SOURCES if source_filter in (BOARD_ALL_SOURCES, label) for name in sheets]
+    with read_tabs_together([SHEET_PROCESSES, *tabs]):
+        definitions = read_process_definitions()
+        sources = read_board_sources(source_filter)
     return board_view_model(
         build_board_table(sources, definitions, now=now),
         definitions,
