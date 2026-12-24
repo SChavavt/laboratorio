@@ -311,6 +311,26 @@ console.log(JSON.stringify(writes));
     assert result == [['SELECCIONAR', True], ['SELECCIONAR', False], ['SELECCIONAR', True]]
 
 
+def test_apparatus_list_changes_nothing_until_chosen_and_keeps_unlisted_apparatus():
+    result = run_js(FAKE_DOM.replace('class Element {', '''class Element {
+ append(...children) { this.children.push(...children); }
+ querySelector(name) { return this.children.find(child => '.' + child.className === name); }
+ get dataset() { return this.data ||= {}; }''') + '''
+const Editor = eval('(' + data.editor + ')');
+const open = value => { const editor = new Editor(); editor.init({value, context: {apparatusOptions: ['MSE', 'TIGER', 'LEONE']},
+    stopEditing() {}}); return editor; };
+const press = (editor, name) => editor.options.find(button => button.dataset.option === name)
+    .listeners.click({preventDefault() {}});
+const looked = ['LEONE + APARATO ESPECIAL', 'LEONE + MSE', ''].map(value => open(value).getValue());
+const more = open('LEONE + APARATO ESPECIAL'); press(more, 'MSE');
+const less = open('LEONE + APARATO ESPECIAL'); press(less, 'APARATO ESPECIAL');
+console.log(JSON.stringify({looked, more: more.getValue(), less: less.getValue()}));
+''', editor=javascript(apparatus_grid.apparatus_editor()))
+    assert result['looked'] == ['LEONE + APARATO ESPECIAL', 'LEONE + MSE', '']
+    assert result['more'] == 'MSE + LEONE + APARATO ESPECIAL'
+    assert result['less'] == 'LEONE'
+
+
 def test_multiselect_editor_keeps_checked_options_until_apply_and_can_cancel():
     result = run_js(FAKE_DOM + '''
 const Editor = eval('(' + data.editor + ')');
