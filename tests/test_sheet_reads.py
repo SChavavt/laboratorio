@@ -169,8 +169,8 @@ def test_column_order_is_read_once_for_everybody_and_again_after_saving(google, 
     assert reads() == 1
 
     sheet = google.books["lab"][lab.SHEET_USER_PREFERENCES][1]
-    monkeypatch.setattr(gspread.Worksheet, "update_cells",
-                        lambda _, cells, **__: sheet[1].__setitem__(slice(None), [cell.value for cell in cells]))
+    monkeypatch.setattr(gspread.Spreadsheet, "values_update", lambda _, __, params, body:
+                        sheet[1].__setitem__(slice(1, None), body["values"][0][1:]))
     assert lab.save_user_column_order("Jime", ["APARATO", "STATUS"], columns)[0]
     assert lab.read_user_column_order("Jime", columns) == ["APARATO", "STATUS"]
 

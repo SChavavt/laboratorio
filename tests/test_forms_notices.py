@@ -349,8 +349,8 @@ def test_notice_state_sheet_upserts_one_row_per_user_and_merges(monkeypatch):
 
     app.save_forms_notice_states("Jime", {"td": {"base": "2026-10-01T00:00:00", "vistas": ["2026-10-03T09:00:00"]}})
     (row,) = sheet.updated
-    assert row[0][:2] == (4, 1) and row[0][2] == "Jime"
-    assert json.loads(row[1][2]) == {"td": {"base": "2026-10-02T12:52:50", "vistas": ["2026-10-03T09:00:00"]}}
+    assert row[0][:2] == (4, 2)
+    assert json.loads(row[0][2]) == {"td": {"base": "2026-10-02T12:52:50", "vistas": ["2026-10-03T09:00:00"]}}
 
     app.save_forms_notice_states("Lesly", {"aparatos": {"base": "", "vistas": []}})
     assert sheet.appended[0][:2] == ["Lesly", '{"aparatos": {"base": "", "vistas": []}}']

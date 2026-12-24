@@ -2845,9 +2845,9 @@ def save_user_column_order(current_user: str, order: list[str], available_column
         if row_number is None:
             run_gsheets_request(lambda: worksheet.append_row(payload, value_input_option="RAW"))
         else:
-            cells = [Cell(row_number, user_pos + 1, payload[0]), Cell(row_number, order_pos + 1, payload[1]),
-                     Cell(row_number, updated_pos + 1, payload[2])]
-            run_gsheets_request(lambda: worksheet.update_cells(cells, value_input_option="RAW"))
+            write_row(worksheet, row_number, {order_pos + 1: payload[1], updated_pos + 1: payload[2]},
+                      key={user_pos + 1: current_user}, values=values, first_row=2, option="RAW",
+                      was_saved=lambda row: row_cell(row, order_pos + 1) == payload[1])
         read_user_preferences_values.clear()
     except Exception as exc:
         return False, f"No se pudo guardar el orden. {save_error_text(exc)}"
@@ -2940,8 +2940,13 @@ def save_forms_notice_states(current_user: str, states: dict[str, dict[str, Any]
     if row_number is None:
         extra_request(lambda: worksheet.append_row(payload, value_input_option="RAW"))
     else:
-        cells = [Cell(row_number, column, value) for column, value in enumerate(payload, start=1)]
-        extra_request(lambda: worksheet.update_cells(cells, value_input_option="RAW"))
+        cells = {2: payload[1], 3: payload[2]}
+        landed = extra_request(lambda: send_cells(worksheet, [
+            Cell(row_number, 1, None), *(Cell(row_number, column, value) for column, value in cells.items())], "RAW"))
+        if landed and (other := landed(row_number, 1)) != current_user:
+            # Alguien movió renglones: se devuelve lo suyo a la otra persona; lo de esta
+            # se vuelve a guardar en el siguiente ciclo de la campana, sin detenerla ahora.
+            give_back(worksheet, row_number, cells, {1: other}, values, 2, current_user)
     read_forms_notice_rows.clear()
 
 

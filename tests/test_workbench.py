@@ -875,7 +875,7 @@ def test_column_order_is_normalized_and_persisted_per_user(monkeypatch):
     assert app.read_user_column_order("Jime", columns) == ["STATUS", "APARATO", "NOMBRE DOCTOR"]
     ok, _ = app.save_user_column_order("Jime", ["NOMBRE DOCTOR", "STATUS"], columns)
     assert ok
-    assert [cell.value for cell in updated][:2] == ["Jime", '["NOMBRE DOCTOR", "STATUS", "APARATO"]']
+    assert (updated[0].row, updated[0].col, updated[0].value) == (2, 2, '["NOMBRE DOCTOR", "STATUS", "APARATO"]')
 
 
 def test_passwords_are_loaded_only_from_secrets_for_allowed_users():

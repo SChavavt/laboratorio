@@ -16,6 +16,7 @@ import google_access
 import lab_pg as app
 import order_activity
 import save_guard
+import libro_falso
 from libro_falso import WatchedLock
 from order_activity import LAST_EDIT_COLUMN
 
@@ -793,3 +794,53 @@ def test_column_order_failure_is_told_in_plain_words(monkeypatch):
     monkeypatch.setattr(app, "get_user_preferences_worksheet", Preferences)
     ok, message = app.save_user_column_order("Jime", ["STATUS"], ["STATUS"])
     assert not ok and google_access.DOWN_TEXT in message
+
+
+# ==============================
+# Preferencias y campana: una fila por persona
+# ==============================
+@pytest.mark.parametrize("moved", ["delete", "insert", "gone"])
+@pytest.mark.parametrize("sheet", [app.SHEET_USER_PREFERENCES, app.SHEET_FORMS_NOTICES])
+def test_saving_what_i_prefer_never_replaces_the_row_of_someone_else(monkeypatch, sheet, moved):
+    """Alguien borra o inserta un renglón entre la lectura y la escritura."""
+    states = {"td": {"base": "2026-10-02T12:52:50", "vistas": []}}
+    preferences = sheet == app.SHEET_USER_PREFERENCES
+    others = {name: [name, f'["{name}"]' if preferences else app.forms_notices.dump_states(states), "2026/09/03 10:00"]
+              for name in ("Lesly", "Vero", "Paula")}
+    mine = ["Jime", '["STATUS", "APARATO"]' if preferences else "", "2026/09/03 10:00"]
+    headers = app.USER_PREFERENCE_HEADERS if preferences else app.FORMS_NOTICE_HEADERS
+    book = libro_falso.Book({sheet: [headers, others["Lesly"], mine, others["Vero"], others["Paula"]]})
+    monkeypatch.setattr(google_access.time, "sleep", lambda _: None)
+    monkeypatch.setattr(google_access, "_extras_resume_at", 0.0)
+    monkeypatch.setattr(app, "get_user_preferences_worksheet", lambda: book.worksheet(sheet))
+    monkeypatch.setattr(app, "get_forms_notices_worksheet", lambda: book.worksheet(sheet))
+    book.on("write", sheet, do={"delete": lambda rows: rows.pop(1), "insert": lambda rows: rows.insert(1, []),
+                                "gone": lambda rows: rows.__delitem__(slice(2, None))}[moved])
+
+    save = {True: lambda: app.save_user_column_order("Jime", ["APARATO", "STATUS"], ["STATUS", "APARATO"])[0],
+            False: lambda: app.save_forms_notice_states("Jime", states)}[preferences]
+    first = save()
+    rows = [[str(value) for value in row] for row in book.tabs[sheet][1:] if any(row)]
+    assert [row for row in rows if row[0] != "Jime"] == [
+        others[name] for name in others if name in [row[0] for row in rows]]
+    assert all(row[0] for row in rows)
+    # Lo propio queda en su fila: enseguida, o al volver a guardar (la campana lo hace sola).
+    if not (preferences and first):
+        save()
+    expected = '["APARATO", "STATUS"]' if preferences else app.forms_notices.dump_states(states)
+    assert [str(row[1]) for row in book.tabs[sheet] if row and row[0] == "Jime"] == [expected]
+
+
+def test_a_bell_without_answer_still_rests_after_saving(monkeypatch):
+    """Comprobar el renglón no agrega esperas a la campana ni la deja insistiendo."""
+    sheet, waits = app.SHEET_FORMS_NOTICES, []
+    book = libro_falso.Book({sheet: [app.FORMS_NOTICE_HEADERS, ["Jime", "", ""]]})
+    monkeypatch.setattr(google_access.time, "sleep", waits.append)
+    monkeypatch.setattr(google_access, "_extras_resume_at", 0.0)
+    monkeypatch.setattr(app, "get_forms_notices_worksheet", lambda: book.worksheet(sheet))
+    book.on("write", sheet, error=requests.exceptions.ReadTimeout("sin respuesta"))
+    with pytest.raises(requests.exceptions.ReadTimeout):
+        app.save_forms_notice_states("Jime", {"td": {"base": "", "vistas": []}})
+    with pytest.raises(google_access.ExtraPaused):
+        app.save_forms_notice_states("Jime", {"td": {"base": "", "vistas": []}})
+    assert not waits and book.calls == [("read", sheet), ("write", sheet)]
