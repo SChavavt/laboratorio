@@ -5541,7 +5541,7 @@ def render_estefano_forms_review(can_edit: bool) -> None:
     )
     if visible_details:
         cols = st.columns(2)
-        for idx, (column, value) in enumerate(visible_details[:12]):
+        for idx, (column, value) in enumerate(visible_details):
             icon = get_forms_field_icon(column)
             safe_column = html.escape(str(column))
             safe_value = html.escape(str(value))

@@ -30,11 +30,16 @@ def order_title(row) -> str:
     return "Pedido · " + (customer or patient or "Sin nombre de cliente")
 
 
+def plain_markdown(text):
+    """Un nombre con * _ [ ] o $ se muestra tal como está escrito, sin volverse formato."""
+    return re.sub(r"([\\`*_\[\]$~<>&#:])", r"\\\1", str(text))
+
+
 def render_header(namespace, title, chips, detail=""):
     """Título, etapa y semáforo en una sola línea; el resto de datos ya están en los campos."""
     st.html(HEADER_CSS)
     with st.container(horizontal=True, vertical_alignment="center", gap="small", key=f"order_head_{namespace}"):
-        st.subheader(title, anchor=False, width="content")
+        st.subheader(plain_markdown(title), anchor=False, width="content")
         badges = "".join(f'<span class="order-chip" style="background:{background};color:{foreground}">'
                          f'{html.escape(label)}</span>' for label, (background, foreground) in chips if label)
         if detail:
@@ -466,7 +471,8 @@ def render_editor(row, *, namespace, id_column, columns, catalog, labels,
                             disabled=blocked or not changed, use_container_width=True)
     discard.button("↩️ Descartar esta edición", key=f"detail_discard_{token}", disabled=not changed,
                    use_container_width=True, on_click=clear_drafts, args=(namespace,))
-    count.caption(f"{len(draft['changes'])} campos con cambios" if changed else "Sin cambios pendientes")
+    count.caption(f"{len(draft['changes'])} campos con cambios" if changed
+                  else "Sin cambios pendientes. Si acabas de escribir, pulsa Enter o toca fuera del cuadro.")
     if submitted:
         changes = {column: value for column, value in draft["changes"].items() if column not in readonly}
         for column in automatic_time_columns:

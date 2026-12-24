@@ -1990,7 +1990,7 @@ def render_forms_response_detail(source: dict[str, Any], selected_row: pd.Series
 
     if visible_details:
         cols = st.columns(2)
-        for idx, (column, value) in enumerate(visible_details[:12]):
+        for idx, (column, value) in enumerate(visible_details):
             icon = get_forms_field_icon(column)
             safe_column = html.escape(str(column))
             safe_value = html.escape(str(value))

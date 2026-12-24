@@ -510,7 +510,7 @@ def render_bell(
         st.caption("Toca **Ver** para abrir la pestaña de Forms con esa respuesta seleccionada.")
         for index, notice in enumerate(notices[:MAX_LISTED]):
             text_column, button_column = st.columns([5, 1], vertical_alignment="center")
-            text_column.markdown(html.escape(notice_text(notice)))
+            text_column.text(notice_text(notice))
             if button_column.button("Ver", key=f"forms_notices_open_{notice['form']}_{notice['key']}"):
                 blocked = can_navigate()
                 if blocked:

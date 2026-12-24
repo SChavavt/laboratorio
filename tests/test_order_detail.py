@@ -736,6 +736,21 @@ def test_what_the_browser_restores_after_a_restart_can_be_saved(column, suffix, 
     assert at.session_state['saved'][1] == {column: saved}
 
 
+def test_disabled_save_explains_how_to_finish_typing():
+    at = AppTest.from_string(RESTORED.format(root=ROOT)).run()
+    assert any('pulsa Enter o toca fuera del cuadro' in item.value for item in at.caption)
+
+
+def test_client_name_is_shown_as_written_in_the_card_title():
+    at = AppTest.from_string(f"""
+import sys
+sys.path.insert(0, {ROOT!r})
+import order_detail as detail
+detail.render_header('demo', detail.order_title({{'NOMBRE DOCTOR': 'Ana *VIP* [sucursal_2] $5'}}), [])
+""").run()
+    assert at.subheader[0].value == r'Pedido · Ana \*VIP\* \[sucursal\_2\] \$5'
+
+
 def test_compact_selection_opens_last_checked_order_and_retains_manual_choice():
     at = AppTest.from_string(APPARATUS_SCRIPT, default_timeout=15).run()
     key = at.session_state['workbench_editor_key']
