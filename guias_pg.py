@@ -27,7 +27,8 @@ import streamlit as st
 from google.oauth2.service_account import Credentials
 from google_access import google_error_kind, google_error_text, limit_client, literal_text, run_gsheets_request
 from streamlit.errors import StreamlitAPIException
-from guias_clientes import SavedAddress, build_client_directory, parse_datetime_series, saved_address_label
+from guias_clientes import (SavedAddress, build_client_directory, parse_datetime_series, saved_address_labels,
+                            unique_labels)
 from guias_lectura import UPLOAD_TYPES, Lectura, combinar_lecturas, leer_archivo, leer_texto, normalizar
 from page_errors import show_load_error
 from save_guard import uninterrupted
@@ -669,6 +670,24 @@ def guide_display_label(row: pd.Series) -> str:
     return f"📋 {row['Folio_O_ID']} – {row['Cliente']} – {row['Vendedor_Registro']}{when}"
 
 
+def guide_request_keys(guides: pd.DataFrame) -> list[str]:
+    """Identifica cada solicitud sin depender de su renglón ni del texto que se ve."""
+
+    ids = guides["ID_Pedido"].str.strip()
+    return unique_labels(ids.where(ids.ne(""), guides["Folio_O_ID"]), "::" + guides["Fuente"])
+
+
+def guide_display_labels(guides: pd.DataFrame) -> list[str]:
+    """Las que se verían iguales llevan además la hora y, si hace falta, el final del ID y la hoja."""
+
+    return unique_labels(
+        [guide_display_label(row) for _, row in guides.iterrows()],
+        guides["Hora_Registro_dt"].dt.strftime(" · %H:%M").fillna(""),
+        " · …" + guides["ID_Pedido"].str.strip().str[-6:],
+        " · " + guides["Fuente"].map(lambda source: SOURCE_LABELS.get(source, source)),
+    )
+
+
 def normalize_url(value: str) -> str:
     raw = clean_cell(value)
     parts = urlsplit(raw)
@@ -1032,9 +1051,10 @@ def _render_quick_fill_tools(version: int, directory: Sequence[SavedAddress] | N
                    "sube un archivo o captura la dirección a mano.")
     elif directory:
         entries = {entry.key: entry for entry in directory}
+        labels = dict(zip(entries, saved_address_labels(list(entries.values()))))
         st.selectbox(
             "🔎 Cliente anterior", list(entries), index=None, key=saved_client_key(version),
-            format_func=lambda key: saved_address_label(entries[key]),
+            format_func=labels.__getitem__,
             placeholder="Escribe el nombre del doctor o destinatario…",
             on_change=on_saved_client_selected, args=(version, entries),
             help="Clientes con solicitudes de guía o ventas con guía registradas. Cada solicitud que "
@@ -1288,30 +1308,35 @@ def render_loaded_tab(dataset: pd.DataFrame, pending: pd.DataFrame) -> None:
     date_mode = "range" if use_range else ("7d" if last_7 else "day")
     guides = apply_guides_filters(guides, vendor=vendor, date_mode=date_mode, start=start, end=end,
                                   day=day, today=today).reset_index(drop=True)
-    guides["display_label"] = guides.apply(guide_display_label, axis=1)
+    requests = guide_request_keys(guides)
 
     table = guides.assign(Fecha=guides["Fecha_Filtro_Referencia"].dt.strftime("%d/%m/%y").fillna(""))
     table["Fuente"] = table["Fuente"].map(lambda source: SOURCE_LABELS.get(source, source))
     table = table[list(TABLE_COLUMNS)].rename(columns=TABLE_COLUMNS)
-    event = st.dataframe(table, width="stretch", hide_index=True, key="guides_table",
+    # La tabla recuerda el número de renglón, no la solicitud: cuando la lista cambia
+    # empieza sin marca, para no abrir la guía de quien quedó en ese lugar.
+    list_id = hashlib.sha256("\n".join(requests).encode("utf-8")).hexdigest()[:10]
+    event = st.dataframe(table, width="stretch", hide_index=True, key=f"guides_table_{list_id}",
                          on_select="rerun", selection_mode="single-row")
     selected_rows = event.selection.rows
-    if selected_rows and 0 <= selected_rows[0] < len(guides):
-        label = guides.iloc[selected_rows[0]]["display_label"]
-        # Sólo sincroniza al cambiar de fila para que el selector se pueda mover después.
-        if st.session_state.get("guides_last_table_row") != label:
-            st.session_state["guides_selected_order"] = label
-            st.session_state["guides_last_table_row"] = label
+    marked = requests[selected_rows[0]] if selected_rows and 0 <= selected_rows[0] < len(requests) else None
+    # Sólo sincroniza al cambiar de fila para que el selector se pueda mover después.
+    if st.session_state.get("guides_last_table_row") != marked:
+        st.session_state["guides_last_table_row"] = marked
+        if marked is not None:
+            st.session_state["guides_selected_order"] = marked
 
     section_title("📥 Selecciona una solicitud para abrir su guía")
-    options = guides["display_label"].tolist()
-    if not options:
+    if not requests:
         st.info("No hay solicitudes con los filtros seleccionados.")
         return
-    if st.session_state.get("guides_selected_order") not in options:
-        st.session_state["guides_selected_order"] = options[0]
-    selected = st.selectbox("📋 Solicitud", options, key="guides_selected_order")
-    render_guide_link(guides[guides["display_label"] == selected].iloc[0])
+    # Se vuelve a escribir siempre: el navegador devuelve el texto de la opción, y ese
+    # texto cambia cuando llega otra solicitud que se vería igual.
+    current = st.session_state.get("guides_selected_order")
+    st.session_state["guides_selected_order"] = current if current in requests else requests[0]
+    labels = dict(zip(requests, guide_display_labels(guides)))
+    selected = st.selectbox("📋 Solicitud", requests, key="guides_selected_order", format_func=labels.__getitem__)
+    render_guide_link(guides.iloc[requests.index(selected)])
 
 
 @st.fragment(key="lab_guides_tab_content")

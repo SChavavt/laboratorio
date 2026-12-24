@@ -418,7 +418,7 @@ def test_loaded_tab_lists_the_guide_and_its_link():
     at.run()
     assert not at.exception
     assert at.selectbox(key="guides_filter_vendor").value == "ARTTD JIMENA"
-    assert at.selectbox(key="guides_selected_order").value == "📋 PED-A – JUAN MEJIA – ARTTD JIMENA · 24/09/26"
+    assert at.selectbox(key="guides_selected_order").options == ["📋 PED-A – JUAN MEJIA – ARTTD JIMENA · 24/09/26"]
     # La primera tabla es la de solicitudes en espera, dentro del expander.
     table = at.dataframe[1].value
     assert list(table.columns) == list(guides.TABLE_COLUMNS.values())
@@ -694,6 +694,78 @@ def test_looking_at_loaded_guides_keeps_the_half_written_request(book):
     assert not at.exception
     assert at.text_input(key="guides_calle_numero_0").value == ADDRESS["calle_numero"]
     assert at.text_area(key="guides_comentario_0").value == "Mandar con seguro"
+
+
+def offered_guide(at):
+    return at.get("link_button")[0].proto.url
+
+
+def test_two_equal_requests_open_each_one_its_own_guide(book):
+    same = {"Folio_Factura": "F777", "Cliente": "DOS CAJAS"}
+    book.current.add("PED-20260924-AAAA1111", "2026-09-24 09:00:00", Adjuntos_Guia="https://b/caja1.pdf", **same)
+    book.current.add("PED-20260924-BBBB2222", "2026-09-24 10:30:00", Adjuntos_Guia="https://b/caja2.pdf", **same)
+    book.current.add("PED-20260924-CCCC3333", "2026-09-24 10:30:40", Adjuntos_Guia="https://b/caja3.pdf", **same)
+    book.current.add("PED-OTRA", "2026-09-24 08:00:00", Adjuntos_Guia="https://b/otra.pdf", Folio_Factura="F1")
+    at = open_guides(guides.GUIDES_TAB_LOADED)
+    picker = at.selectbox(key="guides_selected_order")
+    label = "📋 F777 – DOS CAJAS – ARTTD JIMENA · 24/09/26"
+    assert picker.options == [f"{label} · 10:30 · …CC3333", f"{label} · 10:30 · …BB2222", f"{label} · 09:00",
+                              "📋 F1 – JUAN MEJIA – ARTTD JIMENA · 24/09/26"]
+    opened = []
+    for option in range(4):
+        on_tab(at, guides.GUIDES_TAB_LOADED).selectbox(key="guides_selected_order").select_index(option).run()
+        opened.append(offered_guide(at))
+    assert opened == ["https://b/caja3.pdf", "https://b/caja2.pdf", "https://b/caja1.pdf", "https://b/otra.pdf"]
+
+
+def test_the_marked_request_stays_open_when_the_list_changes(book, monkeypatch):
+    # AppTest no marca renglones: igual que el navegador, la marca es un número guardado en la key.
+    marks, drawn, dataframe = {}, [], guides.st.dataframe
+
+    def table(data, key=None, on_select="ignore", **kwargs):
+        dataframe(data, key=key, on_select=on_select, **kwargs)
+        drawn.append(key)
+        return SimpleNamespace(selection=SimpleNamespace(rows=marks.get(key, [])))
+
+    monkeypatch.setattr(guides.st, "dataframe", table)
+    book.current.add("PED-A", "2026-09-24 09:00:00", Cliente="ANA", Adjuntos_Guia="https://b/ana.pdf")
+    book.current.add("PED-B", "2026-09-24 08:00:00", Cliente="BETO", Adjuntos_Guia="https://b/beto.pdf")
+    at = open_guides(guides.GUIDES_TAB_LOADED)
+
+    def mark(*rows):
+        marks[drawn[-1]] = list(rows)
+        on_tab(at, guides.GUIDES_TAB_LOADED).run()
+        return offered_guide(at)
+
+    assert offered_guide(at) == "https://b/ana.pdf" and mark(1) == "https://b/beto.pdf"
+    # Llega otra guía, igual a la elegida y más reciente: todos bajan un renglón.
+    book.current.add("PED-C", "2026-09-24 11:00:00", Cliente="CARLA", Adjuntos_Guia="https://b/carla.pdf")
+    guides.st.cache_data.clear()
+    on_tab(at, guides.GUIDES_TAB_LOADED).run()
+    assert not at.exception and offered_guide(at) == "https://b/beto.pdf"
+    # El selector se mueve aparte y volver a marcar el mismo renglón sí lo trae de regreso.
+    on_tab(at, guides.GUIDES_TAB_LOADED).selectbox(key="guides_selected_order").select_index(0).run()
+    assert offered_guide(at) == "https://b/carla.pdf"
+    assert mark(2) == "https://b/beto.pdf"
+
+
+def test_filters_without_requests_say_so(book):
+    book.current.add("PED-A", "2026-09-10 09:00:00", Adjuntos_Guia="https://b/g1.pdf")
+    at = open_guides(guides.GUIDES_TAB_LOADED)  # sólo se ven los últimos 7 días
+    assert not at.exception and "No hay solicitudes con los filtros seleccionados." in screen_texts(at)
+
+
+def test_two_saved_addresses_that_only_change_in_the_postal_code_can_be_chosen(book):
+    wrong = guides.build_dhl_mexico_address_payload({**ADDRESS, "codigo_postal": "06001"})
+    right = guides.build_dhl_mexico_address_payload(ADDRESS)
+    book.current.add("PED-1", "2026-09-24 09:00:00", Direccion_Guia_Retorno=wrong)
+    book.current.add("PED-2", "2026-09-24 09:20:00", Direccion_Guia_Retorno=right)
+    at = open_guides()
+    picker = at.selectbox(key="guides_saved_client_0")
+    label = "JUAN MEJIA — Av. Reforma 10 · CDMX, CDMX — último envío 24/09/26"
+    assert picker.options == [f"{label} — C.P. 06000", f"{label} — C.P. 06001"]
+    picker.select_index(0).run()
+    assert at.text_input(key="guides_codigo_postal_0").value == "06000"
 
 
 CORREO_GUIA = """REMITENTE

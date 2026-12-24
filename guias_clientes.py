@@ -16,10 +16,11 @@ Nada de aquí usa Streamlit.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
-from typing import Mapping
+from typing import Iterable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -183,3 +184,29 @@ def saved_address_label(entry: SavedAddress) -> str:
     if entry.last_used:
         parts.append(f"último envío {entry.last_used:%d/%m/%y}")
     return " — ".join(part for part in parts if part)
+
+
+def unique_labels(labels: Iterable[str], *details: Iterable[str]) -> list[str]:
+    """Distingue las opciones que se verían iguales.
+
+    Streamlit reconoce la opción elegida por su texto: de dos iguales siempre se
+    abría la misma. Cada detalle se agrega sólo a las que sigan repetidas.
+    """
+
+    labels = list(labels)
+    for detail in details:
+        counts = Counter(labels)
+        labels = [label + extra if counts[label] > 1 else label for label, extra in zip(labels, detail)]
+    seen: Counter[str] = Counter()
+    for index, label in enumerate(labels):
+        seen[label] += 1
+        if seen[label] > 1:
+            labels[index] = f"{label} ({seen[label]})"
+    return labels
+
+
+def saved_address_labels(entries: Sequence[SavedAddress]) -> list[str]:
+    """Opciones del buscador; las que sólo cambian en el C.P. lo muestran."""
+
+    codes = [entry.address.get("codigo_postal") for entry in entries]
+    return unique_labels(map(saved_address_label, entries), [f" — C.P. {code}" if code else "" for code in codes])
