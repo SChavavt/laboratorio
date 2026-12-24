@@ -129,6 +129,35 @@ console.log(JSON.stringify({first, last, bytes: JSON.stringify(first).length}));
     assert edited.loc[1, 'notes'] == 'Otro'
 
 
+@pytest.mark.parametrize('id_column', ['Columna 1', 'No. Orden'])
+def test_only_edited_cells_travel_so_a_colleagues_changes_survive_a_restart(id_column):
+    import lab_pg as lab
+    # La app se reinicia con una edición pendiente: la pantalla sigue con los datos
+    # viejos, pero el servidor compara contra la hoja que otra persona ya corrigió.
+    old = {id_column: '001', 'STATUS': 'REVISIÓN DE ARCHIVOS', 'NOMBRE PACIENTE': 'Nombre mal escrito',
+           'NOMBRE DOCTOR': 'Doctora', 'DETALLE COMENTARIOS': ''}
+    payload = run_js('''
+const collect = eval('(' + data.collect + ')');
+const row = {...data.row};
+const api = {getGridOption: () => ({idColumn: data.id}), forEachNode: callback => callback({data: row}),
+             getColumnState: () => []};
+const edit = (field, value, extra = {}) => { Object.assign(row, {[field]: value}, extra); return collect({eventData: {
+    api, data: row, colDef: {field}, type: 'cellValueChanged', newValue: value}}); };
+edit('STATUS', 'PLANEACIÓN', {__manualStageTarget: 'PLANEACIÓN'});
+edit('NOMBRE DOCTOR', undefined);
+console.log(JSON.stringify(edit('DETALLE COMENTARIOS', 'Nota mía')));
+''', collect=javascript(interactions.COLLECT_ROWS), row=old, id=id_column)
+    assert payload['editedRows'] == [{id_column: '001', 'STATUS': 'PLANEACIÓN', '__manualStageTarget': 'PLANEACIÓN',
+                                      'NOMBRE DOCTOR': None, 'DETALLE COMENTARIOS': 'Nota mía'}]
+    fresh = pd.DataFrame([{**old, 'NOMBRE PACIENTE': 'Nombre corregido por otra persona'}])
+    edited = interactions.response_frame(fresh, payload, id_column)
+    assert edited.attrs['manualStageTargets'] == {'001': 'PLANEACIÓN'}
+    changes = (lab.workbench_changes(fresh, edited) if id_column == lab.ID_COLUMN
+               else align.grid_changes(fresh, edited, {}))
+    assert changes == [('001', {'STATUS': 'PLANEACIÓN', 'NOMBRE DOCTOR': '',
+                                 'DETALLE COMENTARIOS': 'Nota mía'})]
+
+
 FAKE_DOM = '''
 class Element {
  constructor(tag) { this.tag = tag; this.children = []; this.style = {}; this.listeners = {}; this.attrs = {}; this.value = ''; }

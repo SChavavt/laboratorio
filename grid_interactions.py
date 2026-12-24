@@ -19,7 +19,12 @@ COLLECT_ROWS = JsCode("""function(params) {
     const idColumn = api.getGridOption('context').idColumn;
     const state = api.__orderEvents || (api.__orderEvents = {edits: {}, sequence: 0});
     if (event.type === 'cellValueChanged' && event.colDef.field !== 'SELECCIONAR') {
-        state.edits[String(event.data[idColumn])] = {...event.data};
+        // Sólo viaja lo que la persona editó. Con la fila completa, si la sesión se
+        // reinicia, los datos viejos de esta pantalla pisarían los que otra persona guardó.
+        const id = String(event.data[idColumn]), field = event.colDef.field;
+        const edit = state.edits[id] || (state.edits[id] = {[idColumn]: event.data[idColumn]});
+        edit[field] = event.data[field] ?? null;
+        if (field === 'STATUS') edit.__manualStageTarget = event.data.__manualStageTarget ?? null;
     }
     const selectedIds = [];
     api.forEachNode(node => {
