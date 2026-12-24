@@ -45,7 +45,7 @@ from google_access import (RowChanged, UnconfirmedWrite, confirmed_request, forg
                            google_error_text, is_google_sheets_rate_limit_error, limit_client, literal_text,
                            open_workbook, run_gsheets_request, write_row)
 from page_errors import show_load_error
-from save_guard import uninterrupted, wait_out_quota
+from save_guard import one_press, uninterrupted, wait_out_quota
 from text_cache import clean_column, normalize_key
 from order_identifiers import identifier_resolver
 from copy import deepcopy
@@ -3106,7 +3106,9 @@ def save_workbench_changes(
 
     El conflicto de un pedido no detiene a los demás; una falla de Google sí, y
     se nombran los que no se intentaron. En ``outcome`` quedan ``stopped`` (falló
-    Google) y ``conflicts`` (folios que cambió otra persona).
+    Google) y ``conflicts`` (folios que cambió otra persona). El resultado queda
+    también como aviso pendiente: si la persona cambió de vista a medio guardado,
+    lo ve al volver a la tabla.
     """
     outcome = {} if outcome is None else outcome
     outcome.update(stopped=False, conflicts=[])
@@ -3117,9 +3119,22 @@ def save_workbench_changes(
     try:
         changes = grid_changes(baseline, edited, definitions)
     except ValueError as exc:
-        return [], [*notes, str(exc)]
-    if not changes:
-        return [], notes
+        changes, notes = [], [*notes, str(exc)]
+    saved, errors = [], notes
+    if changes:
+        saved, errors, details = one_press(tracking_key("aligners"), changes, lambda: _save_workbench_changes(
+            source, baseline, edited, changes, notes, current_user, definitions, reactivate, select_catalog))
+        outcome.update(details)
+    st.session_state[tracking_key("aligners_feedback")] = (saved, errors, "")
+    return saved, errors
+
+
+def _save_workbench_changes(
+    source: pd.DataFrame, baseline: pd.DataFrame, edited: pd.DataFrame, changes: list[tuple[str, dict[str, Any]]],
+    notes: list[str], current_user: str, definitions: dict[str, ProcessDefinition], reactivate: bool,
+    select_catalog: dict | None,
+) -> tuple[list[str], list[str], dict[str, Any]]:
+    outcome: dict[str, Any] = {"stopped": False, "conflicts": []}
     # Filas cuya etapa se eligió desde «Ver todas las etapas…» (tabla o ficha).
     manual_targets = {clean_cell(key).strip(): value
                       for key, value in edited.attrs.get("manualStageTargets", {}).items()}
@@ -3133,7 +3148,7 @@ def save_workbench_changes(
     order_detail.restore_catalog_values(changes, select_catalog, multiple)
 
     if not can_edit_orders(current_user) and (reactivate or not can_change_status_here(current_user)):
-        return [], ["Tu usuario no tiene permiso para editar pedidos."]
+        return [], ["Tu usuario no tiene permiso para editar pedidos."], outcome
 
     source_by_id = without_repeated_orders(source, source)[0].set_index(ID_COLUMN, drop=False)
     saved: list[str] = []
@@ -3151,7 +3166,7 @@ def save_workbench_changes(
                     previous=source_by_id.loc[identifier].get(column, "")):
                     errors.append(f"{identifier}: valor no permitido para {column}.")
     if errors:
-        return [], [*notes, *errors]
+        return [], [*notes, *errors], outcome
     errors = notes
     log_values: list[list[str]] | None = None
     log_problem = ""
@@ -3228,7 +3243,7 @@ def save_workbench_changes(
         apply_status_style(current_order_sheet(), list(styles.values()))
     clear_sheet_data_cache()
     reset_workbench()
-    return saved, errors
+    return saved, errors, outcome
 
 
 @uninterrupted
@@ -4395,6 +4410,8 @@ def render_aligner_order_editor(row: pd.Series, current_user: str, definitions: 
         outcome: dict[str, Any] = {}
         saved, errors = save_workbench_changes(source, source, edited, current_user, definitions,
                                              select_catalog=catalog, outcome=outcome)
+        if not saved:  # Se dice aquí, junto a lo capturado.
+            st.session_state.pop(tracking_key("aligners_feedback"), None)
         if outcome.get("conflicts"):
             try:
                 updated = update_conflicted_draft(namespace, identifier, aligners_editable_columns(row.index))
@@ -4434,6 +4451,7 @@ def render_status_only_change(row: pd.Series, current_user: str, definitions: di
         if saved:
             st.session_state[tracking_key("aligners_feedback")] = (saved, errors, f"{order_detail.order_title(row)} guardado.")
             rerun_active_tab()
+        st.session_state.pop(tracking_key("aligners_feedback"), None)  # Se dice aquí mismo.
         for error in errors:
             st.error(error)
 
@@ -4467,8 +4485,7 @@ def render_case_actions(
                          key=tracking_key("aligners_bulk_apply")):
                 edited = selected.copy()
                 edited[STATUS_COLUMN] = target
-                saved, errors = save_workbench_changes(selected, selected, edited, current_user, definitions)
-                st.session_state[tracking_key("aligners_feedback")] = (saved, errors, "")
+                save_workbench_changes(selected, selected, edited, current_user, definitions)
                 rerun_active_tab()
     row = order_detail.choose_order(detail_rows, namespace, ID_COLUMN)
     if row is None:
@@ -4767,10 +4784,7 @@ def render_active_orders(
             else None
         ),
     ):
-        saved, errors = save_workbench_changes(
-            filtered, baseline, changed, current_user, definitions, select_catalog=catalog
-        )
-        st.session_state[tracking_key("aligners_feedback")] = (saved, errors, "")
+        save_workbench_changes(filtered, baseline, changed, current_user, definitions, select_catalog=catalog)
         rerun_active_tab()
     if discard_column.button(
         "Descartar cambios",
@@ -5381,20 +5395,25 @@ def split_general_changes(
 @uninterrupted
 def save_general_changes(batches: list[dict[str, Any]], current_user: str) -> None:
     """Guarda cada origen en su hoja; si falla Google, nombra lo que faltó de las demás."""
+    one_press("aligners_general", [(batch["source"]["sheet"], batch["changes"]) for batch in batches],
+              lambda: _save_general_changes(batches, current_user))
+
+
+def _save_general_changes(batches: list[dict[str, Any]], current_user: str) -> None:
     stopped = False
     for batch in batches:
         source = batch["source"]
         with order_sheet_scope(source["sheet"]):
             if stopped:
                 saved, errors = [], [not_tried_text(identifier for identifier, _ in batch["changes"])]
+                st.session_state[tracking_key("aligners_feedback")] = (saved, errors, "")
             else:
                 outcome: dict[str, Any] = {}
-                saved, errors = save_workbench_changes(
+                save_workbench_changes(
                     batch["rows"], batch["baseline"], batch["edited"], current_user,
                     source["snapshot"]["definitions"], select_catalog=tracking_form_catalog(), outcome=outcome,
                 )
                 stopped = outcome.get("stopped", False)
-            st.session_state[tracking_key("aligners_feedback")] = (saved, errors, "")
     reset_general_grid()
 
 

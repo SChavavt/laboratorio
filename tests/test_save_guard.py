@@ -4,7 +4,7 @@ import threading
 import pytest
 from streamlit.testing.v1 import AppTest
 
-from save_guard import uninterrupted
+from save_guard import one_press, uninterrupted
 
 
 def test_without_a_page_it_is_the_same_call():
@@ -63,3 +63,30 @@ def test_errors_and_nested_saves_reach_the_caller():
 
     app = AppTest.from_function(script).run(timeout=10)
     assert app.markdown[0].value == "hecho" and app.error[0].value == "folio duplicado"
+
+
+def test_a_second_press_during_the_save_gets_the_first_result(monkeypatch):
+    """Otra página de la misma sesión, dibujada a medio guardado, ofrece el mismo botón."""
+    monkeypatch.setattr("save_guard.st.session_state", {})
+    started, finish, saves, results = threading.Event(), threading.Event(), [], []
+
+    def save():
+        saves.append(1)
+        started.set()
+        finish.wait(5)
+        return ["001"], []
+
+    def press(changes):
+        results.append(one_press("tabla", changes, save))
+
+    presses = [threading.Thread(target=press, args=([("001", {"STATUS": "ENVIADO"})],)) for _ in range(2)]
+    presses[0].start()
+    assert started.wait(5)
+    presses[1].start()
+    presses[1].join(.2)
+    assert presses[1].is_alive()
+    finish.set()
+    [thread.join(5) for thread in presses]
+    assert saves == [1] and results == [(["001"], [])] * 2
+    press([("001", {"STATUS": "ENVIADO"})])  # Ya terminó: es otro guardado y se vuelve a intentar.
+    assert len(saves) == 2

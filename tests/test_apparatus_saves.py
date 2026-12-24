@@ -569,14 +569,14 @@ def test_deleting_or_sorting_rows_never_revives_an_order(book, new_order, move):
 # ==============================
 # Guardar o pausar varios pedidos
 # ==============================
-def save_batch(book, **deltas):
+def save_batch(book, *, reactivate=False, **deltas):
     """Guarda desde la tabla {_folio: cambios}."""
     original = pd.DataFrame([book.find(folio[1:]) for folio in deltas])
     edited = original.copy()
     for position, changes in enumerate(deltas.values()):
         for column, value in changes.items():
             edited.loc[position, column] = value
-    return app.save_workbench_changes(original, edited, "Jime")
+    return app.save_workbench_changes(original, edited, "Jime", reactivate=reactivate)
 
 
 def pause_batch(book, **deltas):
@@ -713,6 +713,17 @@ def test_no_save_makes_everyone_wait_for_the_quota(book, monkeypatch, action, wh
     save()
     assert max(lock.held, default=0) <= 7
     assert lock.total <= 150  # Tampoco deja a la persona esperando sin fin.
+
+
+@pytest.mark.parametrize("action, notice", [("batch", "workbench_feedback"), ("pause", "workbench_feedback"),
+                                            ("survey", "workbench_sent_feedback")])
+def test_the_notice_waits_for_whoever_changed_view_during_the_save(book, action, notice):
+    if action == "survey":
+        book.rows[ESTATUS][2][2] = "PRODUCTO ENVIADO"
+        save_batch(book, reactivate=True, _001={"STATUS": "ENVÍO DE ENCUESTA"})
+    else:
+        (save_batch if action == "batch" else pause_batch)(book, _001=STAGE)
+    assert app.st.session_state[notice] == (["001"], [])
 
 
 @pytest.mark.parametrize("action", ["stage", "batch", "pause", "print"])

@@ -328,6 +328,7 @@ def test_colours_follow_their_order_when_rows_move_during_a_batch(book, monkeypa
 def test_two_stages_saved_at_once_get_their_own_log_number(book, monkeypatch):
     source, read = table(), app.read_times_log
     meet = threading.Barrier(2, timeout=5)
+    monkeypatch.setattr(app, "one_press", lambda key, changes, save: save())  # Cada persona tiene su sesión.
 
     def read_together():
         values = read()
@@ -378,6 +379,8 @@ def test_reloading_in_the_middle_never_leaves_a_save_half_way(book, monkeypatch,
                                 operation=operation, action=action)
     at = AppTest.from_string(script, default_timeout=20).run()
     assert not at.exception and at.session_state["terminado"] is False
+    if folios:  # Al volver a la tabla se dice qué se guardó.
+        assert at.session_state["aligners_feedback"][0]
     for identifier in folios or [new_folio()]:
         expected = SECOND if folios else FIRST
         assert book.column(MAIN, app.STATUS_COLUMN, identifier) == expected

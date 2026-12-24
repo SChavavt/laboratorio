@@ -23,7 +23,7 @@ from google_access import (EXTRA_TIMEOUT, RowChanged, UnconfirmedWrite, confirme
                            limit_client, open_workbook, run_gsheets_request, send_cells, write_row)
 from order_identifiers import identifier_resolver, matches_identifier
 from page_errors import show_load_error
-from save_guard import uninterrupted, wait_out_quota
+from save_guard import one_press, uninterrupted, wait_out_quota
 from text_cache import clean_column, normalize_key
 import streamlit as st
 import streamlit.components.v1 as components
@@ -2090,6 +2090,7 @@ def logout_user() -> None:
         order_detail.clear_drafts(namespace)
         order_detail.forget_selection(namespace)
         st.session_state.pop(f"{namespace}_selected_ids", None)
+        st.session_state.pop(f"{namespace}_feedback", None)
 
     for key in [
         "authenticated_user",
@@ -2103,7 +2104,9 @@ def logout_user() -> None:
         "aligners_snapshot",
         "aligners_editor_key",
         "aligners_editor_baseline",
-        "aligners_feedback",
+        "workbench_feedback",
+        "workbench_sent_feedback",
+        "workbench_save_errors",
         WORKBENCH_SIGNAL_FILTER_KEY,
         "aligners_signal_filter",
     ]:
@@ -6907,13 +6910,24 @@ def save_order_batch(
 def save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, current_user: str,
                            *, select_catalog: dict | None = None,
                            reactivate: bool = False, manual_stage: bool = False) -> tuple[list[str], list[str]]:
-    """Guarda por folio; ``reactivate`` permite editar etapas desde Enviados."""
+    """Guarda por folio; ``reactivate`` permite editar etapas desde Enviados.
+
+    El resultado queda también como aviso pendiente: si la persona cambió de
+    vista a medio guardado, lo ve al volver a la tabla.
+    """
     try:
         changes = workbench_changes(original, edited)
+        result = one_press("workbench", changes, lambda: _save_workbench_changes(
+            original, edited, changes, current_user, select_catalog, reactivate, manual_stage)) if changes else ([], [])
     except ValueError as exc:
-        return [], [str(exc)]
-    if not changes:
-        return [], []
+        result = [], [str(exc)]
+    st.session_state["workbench_sent_feedback" if reactivate else "workbench_feedback"] = result
+    return result
+
+
+def _save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, changes: list[tuple[str, dict[str, Any]]],
+                            current_user: str, select_catalog: dict | None, reactivate: bool,
+                            manual_stage: bool) -> tuple[list[str], list[str]]:
     if not can_edit_orders(current_user):
         return [], ["Tu usuario no tiene permiso para editar pedidos."]
     manual_targets = edited.attrs.get("manualStageTargets", {})
@@ -6984,9 +6998,18 @@ def pause_workbench_cases(
     selected_ids: Any, original: pd.DataFrame, current_user: str
 ) -> tuple[list[str], list[str]]:
     """Archiva en pausa una selección, comprobando antes la versión de la hoja."""
+    identifiers = list(dict.fromkeys(clean_cell(value).strip() for value in selected_ids if clean_cell(value).strip()))
+    result = one_press("workbench", (PAUSED_STATUS, identifiers),
+                       lambda: _pause_workbench_cases(identifiers, original, current_user))
+    st.session_state["workbench_feedback"] = result
+    return result
+
+
+def _pause_workbench_cases(
+    identifiers: list[str], original: pd.DataFrame, current_user: str
+) -> tuple[list[str], list[str]]:
     if not can_edit_orders(current_user):
         return [], ["Tu usuario no tiene permiso para pausar pedidos."]
-    identifiers = list(dict.fromkeys(clean_cell(value).strip() for value in selected_ids if clean_cell(value).strip()))
     if not identifiers:
         return [], []
     clear_sheet_data_cache()
@@ -7246,8 +7269,8 @@ def render_workbench_order_editor(row: pd.Series, current_user: str) -> None:
             st.session_state["workbench_selected_ids"] = list(dict.fromkeys(
                 [*st.session_state.get("workbench_selected_ids", []), *saved]))
             st.session_state["workbench_scroll_to_id"] = saved[0]
-            st.session_state["workbench_feedback"] = (saved, errors)
             rerun_active_tab()
+        st.session_state.pop("workbench_feedback", None)  # Se dice aquí, junto a lo capturado.
         for error in errors:
             st.error(error)
 
@@ -7274,8 +7297,7 @@ def render_workbench_case_actions(selected: pd.DataFrame, current_user: str, pen
             if st.button(f"Aplicar a {len(selected)} pedidos", disabled=not target, key="apparatus_bulk_apply"):
                 edited = selected.copy()
                 edited[STATUS_COLUMN] = target
-                saved, errors = save_workbench_changes(selected, edited, current_user)
-                st.session_state["workbench_feedback"] = (saved, errors)
+                save_workbench_changes(selected, edited, current_user)
                 rerun_active_tab()
     print_cases = selected[selected[STATUS_COLUMN].isin(USER_TAB_STATUSES["Lesly"])]
     if len(selected) > 1 and not form_pending and not print_cases.empty and user_can_edit_tab(current_user, "Lesly"):
@@ -7482,8 +7504,7 @@ def render_paused_workbench(
             disabled=not can_edit_orders(current_user) or not status_changes or bool(invalid) or other_pending,
             use_container_width=True,
         ):
-            saved, errors = save_workbench_changes(baseline, reactivated, current_user)
-            st.session_state["workbench_feedback"] = (saved, errors)
+            save_workbench_changes(baseline, reactivated, current_user)
             rerun_active_tab()
         discard_column.button(
             "Descartar cambios", key="discard_paused_workbench", disabled=not paused_pending,
@@ -7575,8 +7596,7 @@ def render_sent_workbench(table: pd.DataFrame, current_user: str) -> None:
             disabled=not changes or other_pending or not can_reactivate,
             use_container_width=True, key="workbench_sent_save",
         ):
-            saved, errors = save_workbench_changes(baseline, reactivated, current_user, reactivate=True)
-            st.session_state["workbench_sent_feedback"] = (saved, errors)
+            save_workbench_changes(baseline, reactivated, current_user, reactivate=True)
             rerun_active_tab()
         discard_column.button(
             "Descartar cambios", disabled=not changes and not sent_pending,
@@ -7806,10 +7826,10 @@ def render_workbench(current_user: str) -> None:
             changed_ids = [identifier for identifier, _ in changes]
             saved, errors = save_workbench_changes(baseline, corrected, current_user, select_catalog=catalog)
             if errors and not saved and "workbench_snapshot" in st.session_state:
+                st.session_state.pop("workbench_feedback", None)  # Se dice aquí, junto a la tabla.
                 for error in errors:
                     st.error(error)
             else:
-                st.session_state["workbench_feedback"] = (saved, errors)
                 # La tabla se reconstruye por completo al guardar (nueva clave
                 # de grilla); sin esto el scroll siempre vuelve al principio.
                 if changed_ids:
@@ -7835,8 +7855,7 @@ def render_workbench(current_user: str) -> None:
             use_container_width=True,
             help="Archiva temporalmente todos los pedidos marcados en la columna Abrir.",
         ):
-            saved, errors = pause_workbench_cases(selected_ids, filtered, current_user)
-            st.session_state["workbench_feedback"] = (saved, errors)
+            pause_workbench_cases(selected_ids, filtered, current_user)
             rerun_active_tab()
         count_col.caption(f"{len(changes) + order_detail.pending_count('apparatus')} pedidos con cambios pendientes")
         for error in st.session_state.get("workbench_save_errors", []):

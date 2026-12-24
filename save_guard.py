@@ -1,6 +1,7 @@
 """Un guardado empezado termina aunque la persona recargue, cierre, cambie de vista o Google pida esperar."""
 
 import contextvars
+import copy
 import functools
 import threading
 import time
@@ -49,6 +50,30 @@ def uninterrupted(function):
             raise outcome["error"]
         return outcome["value"]
     return run
+
+
+def one_press(key, changes, save):
+    """Guarda ``changes`` una sola vez aunque se pulse de nuevo antes de terminar.
+
+    Si se cambia de vista o regresa la señal a medio guardado, Streamlit dibuja
+    otra página con los datos de antes y el mismo botón. Ese segundo clic espera
+    y recibe el resultado del primero, en vez de decir que otra persona cambió
+    el pedido. Se llama dentro de ``uninterrupted``.
+    """
+    lock = st.session_state.setdefault(f"{key}_saving", threading.Lock())
+    pressed_again = not lock.acquire(blocking=False)
+    if pressed_again:
+        lock.acquire()
+    try:
+        saved_changes, result = st.session_state.get(f"{key}_last_save", (None, None))
+        if pressed_again and saved_changes == changes:
+            return result
+        changes = copy.deepcopy(changes)  # Guardar puede ajustar los valores.
+        result = save()
+        st.session_state[f"{key}_last_save"] = (changes, result)
+        return result
+    finally:
+        lock.release()
 
 
 def wait_out_quota(attempt):
