@@ -31,7 +31,8 @@ import forms_notices
 import order_detail
 from order_activity import (LAST_EDIT_COLUMN, ORDER_MODES, RECENT_FIRST, URGENT_FIRST,
                             ACTIVITY_ORDER_VERSION, edit_timestamp, initialize_recent_order,
-                            prepare_activity_column, recent_first, serialized_order_write, with_history_activity)
+                            latest_history_activity, prepare_activity_column, recent_first,
+                            serialized_order_write, with_history_activity)
 import case_invoices
 import case_search
 from user_permissions import (APP_USERS, VIEW_AND_CREATE_USERS, can_change_status, can_create_orders,
@@ -41,7 +42,7 @@ import dropdown_fields
 from google_access import (forget_tabs, is_google_sheets_rate_limit_error, limit_client, open_workbook,
                            run_gsheets_request)
 from page_errors import show_load_error
-from text_cache import normalize_key
+from text_cache import clean_column, normalize_key
 from order_identifiers import identifier_resolver
 from copy import deepcopy
 from google.auth.transport.requests import AuthorizedSession
@@ -2561,7 +2562,7 @@ def canonical_orders_df(
     result = result.loc[:, ~result.columns.duplicated()].copy()
     for column in result:
         if column != "_SHEET_ROW":
-            result[column] = result[column].map(clean_cell)
+            result[column] = clean_column(result[column], clean_cell)
     if ID_COLUMN in result:
         result[ID_COLUMN] = result[ID_COLUMN].str.strip()
     if STATUS_COLUMN in result:
@@ -2624,7 +2625,7 @@ def canonical_times_df(frame: pd.DataFrame, order_ids: Iterable[Any] = ()) -> pd
     result.columns = [canonical_column_name(column) for column in result.columns]
     result = result.loc[:, ~result.columns.duplicated()].copy()
     for column in result:
-        result[column] = result[column].map(clean_cell)
+        result[column] = clean_column(result[column], clean_cell)
     if ID_COLUMN in result:
         result[ID_COLUMN] = result[ID_COLUMN].map(identifier_resolver(order_ids))
     return result
@@ -2636,8 +2637,12 @@ def build_tracking_table(
     definitions: dict[str, ProcessDefinition],
     *,
     now: datetime | None = None,
+    latest: dict[str, pd.Timestamp] | None = None,
 ) -> pd.DataFrame:
-    """Une pedidos y bitácora sin inventar una fecha de inicio."""
+    """Une pedidos y bitácora sin inventar una fecha de inicio.
+
+    ``latest``: última actividad por folio, si ya se calculó.
+    """
 
     cases = active_orders(orders_df, definitions)
     if cases.empty:
@@ -2645,7 +2650,7 @@ def build_tracking_table(
             cases[column] = pd.Series(dtype="object")
         return cases
     logs = canonical_times_df(times_df, orders_df.get(ID_COLUMN, []))
-    cases = with_history_activity(cases, logs, ID_COLUMN, order_ids=orders_df.get(ID_COLUMN, []))
+    cases = with_history_activity(cases, logs, ID_COLUMN, order_ids=orders_df.get(ID_COLUMN, []), latest=latest)
     active_logs: dict[str, pd.DataFrame] = {}
     if {ID_COLUMN, "FECHA_FIN"}.issubset(logs.columns):
         open_logs = logs[logs["FECHA_FIN"].astype(str).str.strip().eq("")]
@@ -3495,21 +3500,24 @@ def get_snapshot(current_user: str) -> dict[str, Any]:
         definitions = read_process_definitions()
         orders = read_orders_df()
         times = read_times_df()
+        # La última actividad se calcula una vez y sirve a las tres tablas.
+        latest = latest_history_activity(times, ID_COLUMN, orders.get(ID_COLUMN, []))
         snapshot = {
             "user": current_user,
             "definitions": definitions,
             "orders": orders,
             "times": times,
-            "table": build_tracking_table(orders, times, definitions),
-            "sent": sent_orders(orders, definitions),
-            "paused": paused_orders(orders, definitions),
+            "table": build_tracking_table(orders, times, definitions, latest=latest),
+            "sent": with_history_activity(sent_orders(orders, definitions), times, ID_COLUMN, latest=latest),
+            "paused": with_history_activity(paused_orders(orders, definitions), times, ID_COLUMN, latest=latest),
             "at": app_now(),
+            "activity_order_version": ACTIVITY_ORDER_VERSION,
         }
         st.session_state[tracking_key("aligners_snapshot")] = snapshot
     if snapshot.get("activity_order_version") != ACTIVITY_ORDER_VERSION:
-        order_ids = snapshot["orders"].get(ID_COLUMN, [])
+        latest = latest_history_activity(snapshot["times"], ID_COLUMN, snapshot["orders"].get(ID_COLUMN, []))
         for key in ("table", "sent", "paused"):
-            snapshot[key] = with_history_activity(snapshot[key], snapshot["times"], ID_COLUMN, order_ids=order_ids)
+            snapshot[key] = with_history_activity(snapshot[key], snapshot["times"], ID_COLUMN, latest=latest)
         snapshot["activity_order_version"] = ACTIVITY_ORDER_VERSION
     return snapshot
 

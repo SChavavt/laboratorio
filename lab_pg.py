@@ -18,7 +18,7 @@ from google_access import (EXTRA_TIMEOUT, extra_request, forget_tabs, limit_clie
                            run_gsheets_request)
 from order_identifiers import identifier_resolver
 from page_errors import show_load_error
-from text_cache import normalize_key
+from text_cache import clean_column, normalize_key
 import streamlit as st
 import streamlit.components.v1 as components
 from connection_watchdog import install_connection_watchdog
@@ -33,7 +33,8 @@ import guias_pg
 import order_detail
 from order_activity import (LAST_EDIT_COLUMN, ORDER_MODES, RECENT_FIRST, URGENT_FIRST,
                             ACTIVITY_ORDER_VERSION, edit_timestamp, initialize_recent_order,
-                            prepare_activity_column, recent_first, serialized_order_write, with_history_activity)
+                            latest_history_activity, prepare_activity_column, recent_first,
+                            serialized_order_write, with_history_activity)
 from grid_interactions import response_frame
 import dropdown_fields
 from copy import deepcopy
@@ -1105,6 +1106,8 @@ def canonical_column_name(column: str) -> str:
 def values_equivalent_for_column(column: str, old_value: Any, new_value: Any) -> bool:
     """Compara valores editados sin marcar cambios falsos por formato visual de fecha."""
 
+    if isinstance(old_value, str) and old_value == new_value:
+        return True  # casi todas las celdas: el mismo texto no necesita interpretarse
     canonical_column = canonical_column_name(column)
     old_text = clean_display_value(clean_cell(old_value)).strip()
     new_text = clean_display_value(clean_cell(new_value)).strip()
@@ -5993,7 +5996,7 @@ def canonical_workbench_df(df: pd.DataFrame) -> pd.DataFrame:
     result.columns = [canonical_column_name(column) for column in result.columns]
     result = result.loc[:, ~result.columns.duplicated()].copy()
     for column in result.columns:
-        result[column] = result[column].map(clean_cell)
+        result[column] = clean_column(result[column], clean_cell)
     if ID_COLUMN in result:
         result[ID_COLUMN] = result[ID_COLUMN].str.strip()
     if APARATO_COLUMN in result:
@@ -6090,6 +6093,7 @@ def workbench_default_owner(current_user: str, owners: Any) -> str:
 def build_workbench_table(
     estatus_df: pd.DataFrame,
     tiempos_df: pd.DataFrame,
+    latest: dict[str, pd.Timestamp] | None = None,
     *,
     paused_only: bool = False,
 ) -> pd.DataFrame:
@@ -6097,12 +6101,13 @@ def build_workbench_table(
 
     Semáforo, horas, plazo, límite y agenda (siguiente etapa, próxima fecha y
     entrega estimada) salen del mismo inicio efectivo y de un solo "ahora".
+    ``latest``: última actividad por folio, si ya se calculó.
     """
     cases = paused_workbench_cases(estatus_df) if paused_only else active_workbench_cases(estatus_df)
     logs = canonical_workbench_df(tiempos_df)
     if ID_COLUMN in logs:
         logs[ID_COLUMN] = logs[ID_COLUMN].map(identifier_resolver(estatus_df.get(ID_COLUMN, [])))
-    cases = with_history_activity(cases, logs, ID_COLUMN, order_ids=estatus_df.get(ID_COLUMN, []))
+    cases = with_history_activity(cases, logs, ID_COLUMN, order_ids=estatus_df.get(ID_COLUMN, []), latest=latest)
     active_logs: dict[str, pd.DataFrame] = {}
     if {ID_COLUMN, "FECHA_FIN", STATUS_COLUMN}.issubset(logs.columns):
         active_logs = dict(tuple(logs[logs["FECHA_FIN"].str.strip().eq("")].groupby(ID_COLUMN)))
@@ -7120,21 +7125,25 @@ def render_workbench(current_user: str) -> None:
     ):
         estatus = read_sheet_df(SHEET_ESTATUS)
         tiempos = read_sheet_df(SHEET_TIEMPOS)
-        table = build_workbench_table(estatus, tiempos)
-        paused_table = build_workbench_table(estatus, tiempos, paused_only=True)
+        order_ids = estatus.get(ID_COLUMN, pd.Series(dtype=str)).tolist()
+        # Estos logs ya se resolvieron contra la hoja completa al leerla;
+        # volver a resolver sólo contra activos podría unir folios ambiguos.
+        latest = latest_history_activity(tiempos, ID_COLUMN, order_ids, resolve_legacy=False)
+        table = build_workbench_table(estatus, tiempos, latest)
+        paused_table = build_workbench_table(estatus, tiempos, latest, paused_only=True)
         snapshot = {"user": current_user, "table": table, "paused_table": paused_table,
-                    "sent_table": sent_workbench_cases(estatus), "times": tiempos, "at": app_now(),
-                    "activity_order_ids": estatus.get(ID_COLUMN, pd.Series(dtype=str)).tolist(),
+                    "sent_table": with_history_activity(sent_workbench_cases(estatus), tiempos, ID_COLUMN,
+                                                        latest=latest),
+                    "times": tiempos, "at": app_now(), "activity_order_ids": order_ids,
+                    "activity_order_version": ACTIVITY_ORDER_VERSION,
                     "sent_statuses": WORKBENCH_SENT_STATUSES}
         st.session_state["workbench_snapshot"] = snapshot
     if snapshot.get("activity_order_version") != ACTIVITY_ORDER_VERSION:
         all_ids = snapshot.get("activity_order_ids", [value for key in ("table", "paused_table", "sent_table")
                                                     for value in snapshot[key].get(ID_COLUMN, [])])
+        latest = latest_history_activity(snapshot["times"], ID_COLUMN, all_ids, resolve_legacy=False)
         for key in ("table", "paused_table", "sent_table"):
-            # Estos logs ya se resolvieron contra la hoja completa al leerla;
-            # volver a resolver sólo contra activos podría unir folios ambiguos.
-            snapshot[key] = with_history_activity(snapshot[key], snapshot["times"], ID_COLUMN,
-                                                  order_ids=all_ids, resolve_legacy=False)
+            snapshot[key] = with_history_activity(snapshot[key], snapshot["times"], ID_COLUMN, latest=latest)
         snapshot["activity_order_version"] = ACTIVITY_ORDER_VERSION
     table = snapshot["table"]
     paused_table = snapshot.get("paused_table", table.iloc[0:0])
