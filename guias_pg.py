@@ -58,6 +58,7 @@ GUIDES_PENDING_LABEL = "⏳ En espera de guía"
 # Dónde se ven las solicitudes en espera: un expander dentro de Guías cargadas.
 GUIDES_PENDING_LOCATION = f"{GUIDES_TAB_LOADED} › {GUIDES_PENDING_LABEL}"
 GUIDES_REFRESH_TOKEN_KEY = "guides_refresh_token"
+GUIDES_HISTORY_TOKEN_KEY = "guides_history_token"
 
 # app_v agrega estas columnas a data_pedidos si faltan antes de registrar.
 REQUIRED_ORDER_HEADERS = [
@@ -437,21 +438,41 @@ def values_to_dataframe(values: Sequence[Sequence[Any]]) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=headers)
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def read_guides_sources(refresh_token: float | None = None) -> dict[str, pd.DataFrame]:
-    """Lee las hojas donde viven las solicitudes, sólo con las columnas útiles."""
+def _read_sheet(sheet_name: str) -> pd.DataFrame:
+    """Una hoja de solicitudes, sólo con las columnas útiles."""
 
+    try:
+        worksheet = get_worksheet(sheet_name)
+    except gspread.exceptions.WorksheetNotFound:
+        return pd.DataFrame()
+    df = values_to_dataframe(run_gsheets_request(worksheet.get_all_values))
+    return df[[column for column in SOURCE_COLUMNS if column in df.columns]].copy()
+
+
+# Cada hoja se guarda aparte: registrar sólo cambia data_pedidos, y el histórico es
+# mucho más grande para volver a bajarlo cada vez.
+@st.cache_data(ttl=60, show_spinner=False)
+def read_current_sheet(refresh_token: float | None = None) -> pd.DataFrame:
     _ = refresh_token
-    sources: dict[str, pd.DataFrame] = {}
-    for sheet_name in (SHEET_PEDIDOS_HISTORICOS, SHEET_PEDIDOS_OPERATIVOS):
-        try:
-            worksheet = get_worksheet(sheet_name)
-        except gspread.exceptions.WorksheetNotFound:
-            sources[sheet_name] = pd.DataFrame()
-            continue
-        df = values_to_dataframe(run_gsheets_request(worksheet.get_all_values))
-        sources[sheet_name] = df[[column for column in SOURCE_COLUMNS if column in df.columns]].copy()
-    return sources
+    return _read_sheet(SHEET_PEDIDOS_OPERATIVOS)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def read_history_sheet(refresh_token: float | None = None) -> pd.DataFrame:
+    _ = refresh_token
+    return _read_sheet(SHEET_PEDIDOS_HISTORICOS)
+
+
+def read_guides_sources(
+    refresh_tokens: tuple[float | None, float | None] = (None, None),
+) -> dict[str, pd.DataFrame]:
+    """Las hojas donde viven las solicitudes; un token distinto relee la suya."""
+
+    current_token, history_token = refresh_tokens
+    return {
+        SHEET_PEDIDOS_HISTORICOS: read_history_sheet(history_token),
+        SHEET_PEDIDOS_OPERATIVOS: read_current_sheet(current_token),
+    }
 
 
 def _with_columns(df: pd.DataFrame | None, columns: Sequence[str]) -> pd.DataFrame:
@@ -744,14 +765,16 @@ def section_title(text: str) -> None:
     st.markdown(f'<div class="guides-section-title">{text}</div>', unsafe_allow_html=True)
 
 
-def current_refresh_token() -> float | None:
-    return st.session_state.get(GUIDES_REFRESH_TOKEN_KEY)
+def current_refresh_tokens() -> tuple[float | None, float | None]:
+    """(data_pedidos, datos_pedidos): registrar renueva la primera; Actualizar guías, las dos."""
+
+    return st.session_state.get(GUIDES_REFRESH_TOKEN_KEY), st.session_state.get(GUIDES_HISTORY_TOKEN_KEY)
 
 
 def load_guides_datasets() -> tuple[pd.DataFrame, pd.DataFrame]:
     """(solicitudes con guía cargada, solicitudes en espera del último mes) de una sola lectura."""
 
-    sources = read_guides_sources(current_refresh_token())
+    sources = read_guides_sources(current_refresh_tokens())
     return build_guides_dataset(sources), recent_guides(build_pending_dataset(sources))
 
 
@@ -940,15 +963,17 @@ def render_autofill_note(version: int) -> None:
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def cached_client_directory(refresh_token: float | None = None) -> list[SavedAddress]:
+def cached_client_directory(
+    refresh_tokens: tuple[float | None, float | None] = (None, None),
+) -> list[SavedAddress]:
     """Se arma una vez por lectura de las hojas, no en cada clic de la pestaña."""
 
-    return build_client_directory(read_guides_sources(refresh_token))
+    return build_client_directory(read_guides_sources(refresh_tokens))
 
 
 def load_client_directory() -> list[SavedAddress]:
     try:
-        return cached_client_directory(current_refresh_token())
+        return cached_client_directory(current_refresh_tokens())
     except Exception:
         return []  # sin buscador, la solicitud se captura a mano como siempre
 
@@ -1078,7 +1103,7 @@ def render_request_tab(current_user: str = "Admin") -> None:
     st.session_state["guides_request_celebrate"] = True
     st.session_state.pop(autofill_note_key(version), None)
     st.session_state["guides_form_version"] = version + 1
-    # Relee las hojas para que la nueva solicitud ya aparezca en En espera.
+    # Relee data_pedidos para que la nueva solicitud ya aparezca en En espera.
     st.session_state[GUIDES_REFRESH_TOKEN_KEY] = time.time()
     rerun_active_tab()
 
@@ -1088,8 +1113,9 @@ def refresh_guides() -> None:
     if time.time() - last < GUIDES_REFRESH_COOLDOWN_SECONDS:
         st.session_state["guides_refresh_wait"] = True
         return
-    st.session_state["guides_last_refresh"] = time.time()
-    st.session_state[GUIDES_REFRESH_TOKEN_KEY] = time.time()
+    now = time.time()
+    st.session_state["guides_last_refresh"] = now
+    st.session_state[GUIDES_REFRESH_TOKEN_KEY] = st.session_state[GUIDES_HISTORY_TOKEN_KEY] = now
 
 
 def render_tab_guides_notice(guides: pd.DataFrame) -> None:

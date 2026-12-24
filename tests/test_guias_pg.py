@@ -2,6 +2,7 @@
 from datetime import date, datetime
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -449,6 +450,96 @@ def test_retry_of_same_request_reuses_the_order_id(monkeypatch):
     assert guides.submission_identity_for({**request, "comentario": "otro"}) != first
 
 
+# ---------------------------------------------------------------------------
+# La vista completa contra un libro en memoria
+# ---------------------------------------------------------------------------
+GUIA = "📋 Solicitudes de Guía"
+BOOK_HEADERS = [*ORDER_HEADERS, *(name for name in guides.REQUIRED_ORDER_HEADERS if name not in ORDER_HEADERS)]
+
+
+class BookSheet:
+    """Hoja en memoria; ``failures`` son las respuestas de las siguientes lecturas completas."""
+
+    def __init__(self):
+        self.values, self.reads, self.failures = [BOOK_HEADERS], 0, []
+
+    def add(self, pedido, hora="2026-09-24 09:00:00", **cells):
+        row = {"ID_Pedido": pedido, "Hora_Registro": hora, "Tipo_Envio": GUIA, "Cliente": "JUAN MEJIA",
+               "Vendedor_Registro": "ARTTD JIMENA", "id_vendedor": "ARTTDJIM01", **cells}
+        self.values = [*self.values, [row.get(name, "") for name in BOOK_HEADERS]]
+
+    def rows(self):
+        return [dict(zip(BOOK_HEADERS, row)) for row in self.values[1:]]
+
+    def get_all_values(self):
+        self.reads += 1
+        if self.failures:
+            raise self.failures.pop(0)
+        return [list(row) for row in self.values]
+
+    def row_values(self, number):
+        return list(self.values[number - 1])
+
+    def col_values(self, number):
+        return [row[number - 1] for row in self.values]
+
+    def append_row(self, values, **_):
+        self.values = [*self.values, list(values)]
+        return {"updates": {"updatedRange": f"'data_pedidos'!A{len(self.values)}:T{len(self.values)}"}}
+
+
+@pytest.fixture
+def book(monkeypatch):
+    sheets = {guides.SHEET_PEDIDOS_OPERATIVOS: BookSheet(), guides.SHEET_PEDIDOS_HISTORICOS: BookSheet()}
+    monkeypatch.setattr(guides, "get_worksheet", sheets.__getitem__)
+    monkeypatch.setattr(guides, "app_now", lambda: NOW)
+    monkeypatch.setattr(guides, "guide_browser_url", lambda url: url)
+    guides.st.cache_data.clear()
+    yield SimpleNamespace(current=sheets[guides.SHEET_PEDIDOS_OPERATIVOS],
+                          history=sheets[guides.SHEET_PEDIDOS_HISTORICOS])
+    guides.st.cache_data.clear()
+
+
+def open_guides(tab=None):
+    from streamlit.testing.v1 import AppTest
+
+    at = AppTest.from_string(f"""
+import sys
+sys.path.insert(0, {ROOT!r})
+import guias_pg as guides
+guides.render_embedded_workspace("Jime")
+""", default_timeout=15)
+    return on_tab(at, tab).run()
+
+
+def on_tab(at, tab):
+    """AppTest no recuerda la pestaña abierta: hay que decirla antes de cada ejecución."""
+    if tab:
+        at.session_state["guides_primary_tabs_Jime"] = tab
+    return at
+
+
+def button(at, label):
+    return next(item for item in at.button if item.label == label)
+
+
+def test_registering_rereads_only_the_sheet_it_changed(book):
+    at = open_guides()
+    assert (book.current.reads, book.history.reads) == (1, 1)
+    fill_address(at)
+    at.button(key="guides_submit_0").click().run()
+    assert not at.exception and len(book.current.rows()) == 1
+    assert any("Tienes 1 solicitud(es) en espera" in item.value for item in at.info)
+    assert (book.current.reads, book.history.reads) == (2, 1)
+
+    # El botón sí renueva las dos: el histórico también lo corrigen a mano.
+    book.history.add("PED-VIEJO", Adjuntos_Guia="https://b/g.pdf")
+    on_tab(at, guides.GUIDES_TAB_LOADED).run()
+    button(on_tab(at, guides.GUIDES_TAB_LOADED), "🔄 Actualizar guías").click().run()
+    assert (book.current.reads, book.history.reads) == (3, 2)
+    assert at.dataframe[1].value["Folio / ID"].tolist() == ["PED-VIEJO"]
+
+
 CORREO_GUIA = """REMITENTE
 JUAN MEJIA
 Acapulco 36,
@@ -537,8 +628,6 @@ def test_pasted_email_fills_the_recipient_and_replaces_another_client():
 
 
 def test_reading_files_fills_folio_and_address(monkeypatch):
-    from types import SimpleNamespace
-
     from pdf_prueba import factura_pdf
 
     # AppTest no sube archivos: se prueba el botón con la función que llama.
