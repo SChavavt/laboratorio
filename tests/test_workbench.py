@@ -645,7 +645,7 @@ def test_repeated_sent_folios_do_not_block_other_reactivations(monkeypatch):
     })
     assert app.workbench_sent_pending_count() == 1
     assert app.workbench_pending_count() == 1
-    app.discard_sent_workbench_changes()
+    app.forget_workbench_edits("workbench_sent")
     assert app.workbench_pending_count() == 0
 
 

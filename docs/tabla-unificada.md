@@ -389,8 +389,12 @@ la próxima fecha y la entrega estimada junto al semáforo.
   el pedido vuelve a la tabla principal. `TIEMPOS_APARATOS` registra el cambio
   como actualización del histórico o reactivación, según corresponda. Admin,
   Jime y Lesly pueden cambiar las etapas; Vero sólo consulta el histórico.
-- Mientras haya etapas elegidas sin guardar en Enviados no se puede actualizar
-  datos, filtrar ni guardar la tabla principal; lo mismo al revés.
+- Mientras haya etapas elegidas sin guardar en Enviados o Confección en pausa no
+  se puede actualizar datos, filtrar ni guardar la tabla principal; lo mismo al
+  revés. Cada tabla tiene su propio **Descartar cambios**, que no toca las otras.
+- Un folio repetido en `ESTATUS APARATOS` no detiene a los demás pedidos: un aviso
+  dice cuál es y que lo cambiado en esos renglones no se guarda. Se corrige en
+  Google Sheets y se pulsa **Actualizar datos**.
 - Se omiten folios reservados que no tienen datos de un pedido.
 - Todos ven la tabla activa; sus permisos existentes controlan las escrituras.
 - Los pagos y la impresión se capturan con sus acciones, no editando sus fechas

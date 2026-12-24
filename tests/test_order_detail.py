@@ -346,10 +346,7 @@ def test_manual_stage_does_not_save_over_pending_archive_edits(monkeypatch, arch
     field(at, 'STATUS').select(detail.MORE_STAGES).run()
     next(item for item in at.selectbox if item.label == 'Etapa del flujo').select('ORDEN RECIBIDA').run()
     assert not button(at, '💾 Guardar este pedido').disabled
-    if archive == 'sent':
-        monkeypatch.setattr(lab, 'workbench_sent_pending_count', lambda: 1)
-    else:
-        at.session_state['workbench_paused_pending'] = True
+    monkeypatch.setattr(lab, f'workbench_{archive}_pending_count', lambda: 1)
     at.run()
     assert not at.exception
     assert button(at, '💾 Guardar este pedido').disabled
@@ -432,10 +429,7 @@ def test_grid_manual_change_waits_for_archive_edits(monkeypatch, archive):
     key = at.session_state['workbench_editor_key']
     at.session_state[key] = {'editedRows': [{'Columna 1': '001', 'STATUS': 'ORDEN RECIBIDA',
                                            '__manualStageTarget': 'ORDEN RECIBIDA'}], 'selectedIds': ['001']}
-    if archive == 'sent':
-        monkeypatch.setattr(lab, 'workbench_sent_pending_count', lambda: 1)
-    else:
-        at.session_state['workbench_paused_pending'] = True
+    monkeypatch.setattr(lab, f'workbench_{archive}_pending_count', lambda: 1)
     at.run()
     assert not at.exception
     assert button(at, 'Guardar cambios').disabled
