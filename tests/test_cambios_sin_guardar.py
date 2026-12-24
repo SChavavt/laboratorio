@@ -249,3 +249,32 @@ def test_logout_without_changes_takes_one_press():
     at.session_state["logged_out"] = True
     next(item for item in at.sidebar.button if "Cerrar sesión" in item.label).click().run()
     assert not at.session_state.filtered_state.get("authenticated_user")
+
+
+def test_tab_notice_is_above_the_tabs_and_says_where_to_return():
+    at = apparatus()
+    edit(at, "workbench", "001", "NOMBRE DOCTOR", "Doctora corregida")
+    at.session_state["lab_primary_tabs_Jime"] = app.case_search.TAB_LABEL
+    at.session_state["workbench_tab_warning"] = "📋 Seguimiento"
+    at.run()
+    notice = next(item.value for item in at.warning if PENDING in item.value)
+    assert "Regresa a 📋 Seguimiento" in notice
+    # Dentro de la pestaña empujaría la tabla y el navegador la volvería a montar sin lo editado.
+    assert not any(PENDING in item.value for tab in at.tabs for item in tab.warning)
+
+
+def test_aligners_tab_notice_is_above_the_tabs_and_says_where_to_return():
+    at = AppTest.from_string(f'''
+import sys
+sys.path.insert(0, {str(ROOT)!r})
+import alineadores_pg as app
+import streamlit as st
+from unittest.mock import patch
+st.session_state.setdefault("aligners_tab_warning", app.GENERAL_TAB_LABEL)
+with patch.multiple(app, render_general_workbench=lambda user: st.write("tabla"), render_board=lambda user: None,
+                    render_workbench=lambda user: st.write("tabla"), ensure_times_headers=lambda: None):
+    app.render_app_tabs("Jime")
+''').run()
+    assert not at.exception
+    assert f"Regresa a {align.GENERAL_TAB_LABEL}" in at.warning[0].value
+    assert not any(tab.warning for tab in at.tabs)

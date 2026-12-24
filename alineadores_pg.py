@@ -3746,7 +3746,7 @@ def guard_tracking_tab_change(current_user: str) -> None:
     key = f"aligners_primary_tabs_{current_user}"
     if st.session_state.get(key) != previous and workspace_pending_edits():
         st.session_state[key] = previous
-        st.session_state["aligners_tab_warning"] = True
+        st.session_state["aligners_tab_warning"] = previous
 
 
 def reset_workbench() -> None:
@@ -6157,6 +6157,12 @@ def render_app_tabs(current_user: str) -> None:
             previous = GENERAL_TAB_LABEL
         if previous != current:
             st.session_state[key] = previous
+    # Arriba y fuera de las pestañas: el navegador se queda en la que se pulsó, y un
+    # aviso que empuja la tabla la vuelve a montar y le hace olvidar lo editado.
+    with st.container():
+        if warned := st.session_state.pop("aligners_tab_warning", ""):
+            st.warning(f"Tienes cambios sin guardar. Regresa a {warned} y guárdalos o descártalos "
+                       "antes de cambiar de pestaña.")
     tabs = st.tabs(
         labels,
         key=f"aligners_primary_tabs_{current_user}",
@@ -6172,8 +6178,6 @@ def render_app_tabs(current_user: str) -> None:
                 TRACKING_TAB_SHEETS.get(label, SHEET_ORDERS)
             )
             if label in TRACKING_TAB_SHEETS:
-                if st.session_state.pop("aligners_tab_warning", False):
-                    st.warning("Guarda o descarta los cambios antes de cambiar de pestaña.")
                 try:
                     ensure_times_headers()
                     render_workbench(current_user)
@@ -6181,8 +6185,6 @@ def render_app_tabs(current_user: str) -> None:
                     st.error(f"No se encontró la hoja {current_order_sheet()} en Control ALINEADORES. "
                              "Revisa su nombre y recarga la página después de agregarla.")
             elif label == GENERAL_TAB_LABEL:
-                if st.session_state.pop("aligners_tab_warning", False):
-                    st.warning("Guarda o descarta los cambios antes de cambiar de pestaña.")
                 render_general_workbench(current_user)
             elif label == "🚨 Alertas y pausas":
                 render_alerts(current_user)

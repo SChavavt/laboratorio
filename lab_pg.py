@@ -7718,13 +7718,19 @@ def guard_workbench_tab_change(current_user: str) -> None:
     key = f"lab_primary_tabs_{current_user}"
     if st.session_state.get(key) != previous and workbench_has_pending_edits():
         st.session_state[key] = previous
-        st.session_state["workbench_tab_warning"] = True
+        st.session_state["workbench_tab_warning"] = previous
 
 
 @st.fragment(key="lab_active_tab_content")
 def render_workbench_tabs(current_user: str) -> None:
     """Ejecuta únicamente el contenido de la pestaña visible."""
     labels = workbench_tab_options(current_user)
+    # Arriba y fuera de las pestañas: el navegador se queda en la que se pulsó, y un
+    # aviso que empuja la tabla la vuelve a montar y le hace olvidar lo editado.
+    with st.container():
+        if warned := st.session_state.pop("workbench_tab_warning", ""):
+            st.warning(f"Tienes cambios sin guardar. Regresa a {warned} y guárdalos o descártalos "
+                       "antes de cambiar de pestaña.")
     tabs = st.tabs(
         labels,
         key=f"lab_primary_tabs_{current_user}",
@@ -7735,8 +7741,6 @@ def render_workbench_tabs(current_user: str) -> None:
             continue
         with tab:
             st.session_state["workbench_active_tab"] = label
-            if st.session_state.pop("workbench_tab_warning", False):
-                st.warning("Guarda o descarta los cambios antes de cambiar de pestaña.")
             if label == "📋 Seguimiento":
                 render_workbench(current_user)
             else:
