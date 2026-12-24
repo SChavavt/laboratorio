@@ -405,6 +405,10 @@ la próxima fecha y la entrega estimada junto al semáforo.
   vieja se avisa qué columna cambió, en vez de regresar la etapa.
 - Si Google falla a la mitad, el lote se detiene. El aviso dice qué se guardó,
   qué falló y qué **no se intentó guardar**; esos cambios se capturan otra vez.
+- Si Google sólo pide esperar porque hubo demasiadas consultas en un minuto, el
+  lote no se detiene: lo dice en pantalla, espera sin bloquear a los demás,
+  vuelve a revisar el pedido y continúa con él. Si tras poco más de un minuto
+  sigue igual, se detiene como con cualquier otra falla.
 - Si alguien borra, inserta u ordena renglones en Sheets mientras se guarda, la
   app busca el folio, corrige el renglón y avisa cuáles pedidos conviene revisar.
 - `TIEMPOS_APARATOS` se lee antes de cambiar la etapa. Si no se puede leer, o le
@@ -416,8 +420,8 @@ la próxima fecha y la entrega estimada junto al semáforo.
   etapa falla su registro de tiempo, la app lo dice: no captures otra vez la
   etapa, el tiempo vuelve a contarse en la siguiente.
 - Recargar o cambiar de vista no corta un guardado que ya empezó.
-- El color de la celda es sólo un adorno: si Google no lo aplica, el dato quedó
-  guardado igual.
+- Los colores de un lote se aplican juntos al final. Son sólo un adorno: si Google
+  no los aplica, los datos quedaron guardados igual.
 
 ### Pedido nuevo
 
@@ -431,6 +435,8 @@ la próxima fecha y la entrega estimada junto al semáforo.
   PARA ENTREGA` los incluya (su rango termina en un renglón fijo).
 - Si Google no contesta y no se sabe si quedó, vuelve a pulsar **Guardar nuevo
   pedido** sin cambiar los datos: primero se busca ese pedido y no se duplica.
+- Si la página se recarga a medio guardado y se vuelve a enviar el mismo
+  formulario, la app espera al primero y no crea otro pedido.
 
 ## Validación
 
