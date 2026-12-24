@@ -296,3 +296,19 @@ def test_half_written_order_survives_editing_a_cell():
     assert at.text_input(key=patient.key).value == "Paciente a medias"
     save = next(item for item in at.button if "Guardar nuevo pedido" in item.label)
     assert save.disabled and "antes de crear el pedido" in texts(at)
+
+
+def test_failed_read_after_a_save_says_what_was_saved_and_retries_in_place():
+    at = apparatus()
+    del at.session_state["workbench_snapshot"]
+    at.session_state["workbench_feedback"] = (["001"], ["003: otro usuario cambió la etapa."])
+    at.session_state["google_down"] = True
+    at.run()
+    assert not at.exception
+    assert any("001" in item.value for item in at.success)
+    assert any("003" in item.value for item in at.error)
+    assert any("No se pudo cargar" in item.value and "Google Sheets" in item.value for item in at.error)
+    at.session_state["google_down"] = False
+    next(item for item in at.button if "Reintentar" in item.label).click().run()
+    assert not at.exception
+    assert button(at, "Guardar cambios") and not any("No se pudo cargar" in item.value for item in at.error)

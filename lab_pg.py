@@ -5437,11 +5437,7 @@ def render_estefano_forms_review(can_edit: bool) -> None:
             forms_config["worksheet"],
         )
     except Exception as exc:
-        st.error(
-            "No pude leer el Google Sheet de respuestas. Verifica que el correo del "
-            "service account/API tenga acceso al archivo."
-        )
-        st.exception(exc)
+        show_load_error(exc, "las respuestas de Google Forms", source="la hoja de respuestas del formulario")
         return
 
     review_df = build_forms_review_df(forms_df)
@@ -7714,6 +7710,21 @@ def render_workbench_auxiliary(label: str, current_user: str) -> None:
         render_procesos_tab()
 
 
+def show_unseen_save_results() -> None:
+    """Si falla la lectura que sigue a un guardado, dice qué sí quedó para que nadie lo repita.
+
+    No los consume: el aviso normal sale con la tabla cuando se puede volver a leer.
+    """
+    if message := st.session_state.get("nuevo_pedido_success_message"):
+        st.success(message)
+    for key in ("workbench_feedback", "workbench_sent_feedback"):
+        saved, errors = st.session_state.get(key, ([], []))
+        if saved:
+            st.success("Sí se guardó: " + ", ".join(saved))
+        for error in errors:
+            st.error(error)
+
+
 def guard_workbench_tab_change(current_user: str) -> None:
     previous = st.session_state.get("workbench_active_tab", "📋 Seguimiento")
     key = f"lab_primary_tabs_{current_user}"
@@ -7742,10 +7753,15 @@ def render_workbench_tabs(current_user: str) -> None:
             continue
         with tab:
             st.session_state["workbench_active_tab"] = label
-            if label == "📋 Seguimiento":
-                render_workbench(current_user)
-            else:
-                render_workbench_auxiliary(label, current_user)
+            # Aquí y no sólo en main(): los clics de una pestaña no pasan por ahí.
+            try:
+                if label == "📋 Seguimiento":
+                    render_workbench(current_user)
+                else:
+                    render_workbench_auxiliary(label, current_user)
+            except Exception as exc:
+                show_unseen_save_results()
+                show_load_error(exc, f"la pestaña {label}", source="CONTROL APARATOS")
         break
 
 
