@@ -1,4 +1,5 @@
 """Pantallas de Alineadores completas: tablas, avisos y formularios sobre un libro en memoria."""
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -194,6 +195,34 @@ def test_each_tab_draws_and_saves_inside_its_own_sheet(page, book, monkeypatch, 
     assert seen == [app.TRACKING_TAB_SHEETS[label]]
 
 
+def test_what_is_typed_in_the_card_while_it_saves_stays_pending(page, book, monkeypatch):
+    at = page(TRACKING)
+    browser(at, selected=["001"])
+    at.run()
+    patient = next(item for item in at.text_input if item.key.startswith("order_field_") and "PACIENTE" in item.key)
+    patient.input("Ana").run()
+    drafts, rerun = [], app.rerun_active_tab
+    monkeypatch.setattr(app, "rerun_active_tab", lambda: drafts.append(
+        deepcopy(at.session_state["order_detail_drafts_aligners"])) or rerun())
+    button(at, "💾 Guardar este pedido").click().run()
+    assert book.column(MAIN, "NOMBRE PACIENTE", "001") == "Ana"
+    # El navegador entrega lo escrito a medio guardado antes de volver a dibujar: el borrador debe estar.
+    draft = drafts[0]["001"]
+    assert draft["baseline"]["NOMBRE PACIENTE"] == "Ana" and not draft["changes"]
+
+
+def test_a_new_order_google_did_not_confirm_gets_one_instruction(page, book, monkeypatch):
+    monkeypatch.setattr(app, "save_new_order", lambda *_, **__: (_ for _ in ()).throw(api_error(503)))
+    at = page(TRACKING)
+    at.session_state["aligners_new_expander"] = True
+    at.run()
+    button(at, "💾 Guardar nueva orden").click()
+    at.session_state["aligners_new_expander"] = True
+    at.run()
+    assert "No se pudo confirmar el guardado" in at.error[0].value
+    assert not any("verifica la orden" in item.value for item in at.info)
+
+
 @pytest.mark.parametrize("view", VIEWS)
 def test_the_table_returns_to_the_column_being_captured(page, book, monkeypatch, view):
     columns = []
@@ -207,6 +236,16 @@ def test_the_table_returns_to_the_column_being_captured(page, book, monkeypatch,
     press_save(at)
     assert book.column(MAIN, "DETALLE COMENTARIOS", "001") == "Listo"
     assert [column for column in columns if column] == ["DETALLE COMENTARIOS"]
+
+
+def test_discarding_with_something_chosen_in_paused_draws_a_clean_table(page, book):
+    at = page(TRACKING)
+    before = editor_key(at)
+    # Así lo deja discard_active_changes cuando no puede volver a leer la hoja.
+    del at.session_state["aligners_editor_key"], at.session_state["aligners_editor_baseline"]
+    at.session_state["aligners_table_revision"] = 1
+    at.run()
+    assert editor_key(at) != before  # Con la misma clave el navegador conservaría lo descartado.
 
 
 def test_a_form_that_fails_is_named_without_technical_text(monkeypatch):

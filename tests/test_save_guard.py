@@ -1,4 +1,5 @@
 """El guardado termina completo aunque Streamlit detenga la página."""
+import json
 import threading
 
 import pytest
@@ -124,8 +125,8 @@ def test_the_page_is_blocked_only_while_it_saves():
 
     app = AppTest.from_function(script).run(timeout=10)
     assert not app.exception
-    assert app.json[0].value.count("bloqueada") == 2
-    assert [word for word in ("bloqueada", "guarda", "libre") * 2] == __import__("json").loads(app.json[0].value)
+    assert json.loads(app.json[0].value) == ["bloqueada", "guarda", "libre"] * 2
+    assert not save_guard._running  # Nadie se queda esperando un guardado que ya acabó.
 
 
 def test_the_last_cell_typed_on_a_phone_is_part_of_the_save(monkeypatch):

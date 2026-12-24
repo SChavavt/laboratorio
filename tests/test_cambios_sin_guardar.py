@@ -1,5 +1,6 @@
 """Lo que falta guardar nunca se pierde en silencio: tablas, pestañas, vistas, campana y sesión."""
 import sys
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -145,6 +146,65 @@ def test_discarding_a_card_keeps_what_was_chosen_in_paused():
     at.run()
     assert not at.button(key="save_paused_workbench").disabled
     assert sheet_row(at, "001")["NOMBRE DOCTOR"] != "Doctora corregida"
+
+
+def open_card(at, identifier):
+    rows = at.session_state["workbench_editor_baseline"].to_dict("records")
+    at.session_state[at.session_state["workbench_editor_key"]] = {
+        "rows": [{**row, "SELECCIONAR": row[app.ID_COLUMN] == identifier} for row in rows]}
+    at.run()
+
+
+def doctor(at):
+    return next(item for item in at.text_input if "DOCTOR" in item.label.upper())
+
+
+def test_discarding_a_card_shows_what_another_person_saved():
+    at = apparatus()
+    open_card(at, "001")
+    doctor(at).input("Doctora mía").run()
+    sheet_row(at, "001")["NOMBRE DOCTOR"] = "Doctora de otra persona"
+    button(at, "↩️ Descartar esta edición").click().run()
+    open_card(at, "001")
+    assert not at.exception and doctor(at).value == "Doctora de otra persona"
+
+
+def test_what_is_typed_in_the_apparatus_card_while_it_saves_stays_pending(monkeypatch):
+    at = apparatus()
+    open_card(at, "001")
+    doctor(at).input("Doctora corregida").run()
+    drafts, rerun = [], app.rerun_active_tab
+    monkeypatch.setattr(app, "rerun_active_tab", lambda: drafts.append(
+        deepcopy(app.st.session_state.get("order_detail_drafts_apparatus"))) or rerun())
+    button(at, "💾 Guardar este pedido").click().run()
+    assert not at.exception and sheet_row(at, "001")["NOMBRE DOCTOR"] == "Doctora corregida"
+    # El navegador entrega lo escrito a medio guardado antes de volver a dibujar: el borrador debe estar.
+    draft = drafts[0]["001"]
+    assert draft["baseline"]["NOMBRE DOCTOR"] == "Doctora corregida" and not draft["changes"]
+
+
+def test_the_last_cell_arrives_after_the_press_and_the_table_returns_to_it(monkeypatch):
+    """En el celular la celda se cierra al tocar Guardar: llega en la corrida siguiente."""
+    at = apparatus()
+    edit(at, "workbench", "001", "NOMBRE DOCTOR", "Doctora corregida")
+    at.run()
+    draw, scrolled = app.render_grid, []
+
+    def last_cell_arrives(grid, options, key):
+        edited, order = draw(grid, options, key)
+        scrolled.append(options["context"]["scrollToColumn"])
+        if app.st.session_state.get("workbench_save_pressed"):
+            edited.loc[edited[app.ID_COLUMN] == "003", "NOMBRE PACIENTE"] = "Última celda"
+            edited.attrs["lastColumn"] = "NOMBRE PACIENTE"
+        return edited, order
+
+    monkeypatch.setattr(app, "render_grid", last_cell_arrives)
+    edit(at, "workbench", "001", "NOMBRE DOCTOR", "Doctora corregida")
+    button(at, "Guardar cambios").click().run()
+    assert not at.exception
+    assert sheet_row(at, "001")["NOMBRE DOCTOR"] == "Doctora corregida"
+    assert sheet_row(at, "003")["NOMBRE PACIENTE"] == "Última celda"
+    assert [column for column in scrolled if column] == ["NOMBRE PACIENTE"]  # Regresa a ella una vez.
 
 
 def test_discarding_aligners_keeps_what_was_chosen_in_paused(monkeypatch):

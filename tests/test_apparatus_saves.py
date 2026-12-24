@@ -387,12 +387,20 @@ def test_the_same_order_never_ends_with_two_open_times(book):
     assert open_stages(book, "002") == ["PULIDO (EN CONFECCIÓN)"]
 
 
-def test_a_comment_whose_column_was_renamed_is_told_although_the_stage_was_saved(book):
+@pytest.mark.parametrize("batch", [True, False])
+def test_a_comment_whose_column_was_renamed_is_told_although_the_stage_was_saved(book, batch):
     original = pd.DataFrame([book.find("002")])
     edited = original.assign(**{"STATUS": "EN PLANEACIÓN", "DETALLE COMENTARIOS": "Falta STL"})
-    book.plan["read", ESTATUS] = [lambda rows: rows[1].__setitem__(5, "NOTAS")]  # Después de abrir la tabla.
-    saved, errors = app.save_workbench_changes(original, edited, "Jime")
-    assert saved == ["002"] and book.find("002")["STATUS"] == "EN PLANEACIÓN"
+    errors = []
+    rename = lambda rows: rows[1].__setitem__(5, "NOTAS")
+    if batch:
+        book.plan["read", ESTATUS] = [rename]  # Entre la revisión del lote y su guardado.
+        saved, errors = app.save_workbench_changes(original, edited, "Jime")
+        assert saved == ["002"]
+    else:
+        rename(book.rows[ESTATUS])
+        assert advance(book, "002", "EN PLANEACIÓN", extra_changes={"DETALLE COMENTARIOS": "Falta STL"})
+    assert book.find("002")["STATUS"] == "EN PLANEACIÓN"
     notes = " ".join([*errors, *app.st.session_state.get("status_change_notes", [])])
     assert "No se guardó DETALLE COMENTARIOS" in notes
 
@@ -638,11 +646,14 @@ def test_order_erased_that_cannot_be_returned_is_named(book, new_order):
     assert all(f"Ya no encuentro {folio}" in at.success[0].value for folio in lost)
 
 
-def test_an_order_google_applies_late_never_erases_the_next_one(book):
+@pytest.mark.parametrize("gap", [False, True])
+def test_an_order_google_applies_late_never_erases_the_next_one(book, gap):
+    if gap:
+        book.rows[ESTATUS].insert(4, [""] * len(HEADERS))
     late = []
 
     def hold(rows):
-        late.append(len(rows) + 1)
+        late.append(5 if gap else len(rows) + 1)
         raise requests.exceptions.ReadTimeout("Google no contestó a tiempo")
 
     values = {column: "" for column in app.NEW_ORDER_ESTATUS_FIELDS} | {"APARATO": "MSE", "STATUS": "ORDEN RECIBIDA"}
