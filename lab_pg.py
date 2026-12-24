@@ -10,6 +10,7 @@ from collections import Counter
 from functools import lru_cache
 from pathlib import PurePosixPath
 from datetime import date, datetime, timedelta
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 from typing import Any
 
@@ -8278,6 +8279,46 @@ def render_forms_notices(slot: Any, current_user: str) -> None:
         )
 
 
+def render_new_session_notice() -> None:
+    """Avisa en la página abierta que lo que no se había guardado se perdió.
+
+    Si el servidor se reinicia, o tras más de dos minutos sin conexión, la página
+    vuelve sola pero con una sesión nueva, y Streamlit no lo dice. El navegador
+    recuerda la clave de su sesión y nota el cambio. En la TV no hay quien lo lea.
+    """
+    session = st.session_state.setdefault("lab_page_session", uuid4().hex)
+    show = "false" if forms_notice_hidden() else "true"
+    components.html(
+        """<script>
+        (function () {
+          var page = window.parent, doc = page.document, session = "@@SESSION@@", before = page.__labSession;
+          page.__labSession = session;
+          if (!before || before === session || !@@SHOW@@) return;
+          var old = doc.getElementById("lab-new-session");
+          if (old) old.remove();
+          var box = doc.createElement("div"), text = doc.createElement("div"), close = doc.createElement("button");
+          box.id = "lab-new-session";
+          box.setAttribute("role", "alert");
+          box.style.cssText = "position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:999991;" +
+            "width:min(560px,calc(100vw - 24px));box-sizing:border-box;display:flex;gap:12px;align-items:center;" +
+            "padding:12px 14px;border-radius:12px;background:#FFF0C8;color:#6E4800;border:1px solid #DCA544;" +
+            "font:14px/1.4 sans-serif;box-shadow:0 10px 30px rgba(0,0,0,.25)";
+          text.textContent = "La app se reinició o estuvo varios minutos sin conexión. Lo que no habías guardado " +
+            "pudo borrarse: revísalo y vuelve a escribir lo que falte.";
+          close.type = "button";
+          close.textContent = "Entendido";
+          close.style.cssText = "flex:none;border:0;border-radius:8px;padding:10px 14px;font:inherit;" +
+            "font-weight:700;cursor:pointer;background:#6E4800;color:#FFF";
+          // Como atributo corre en la página, aunque este iframe ya no exista.
+          close.setAttribute("onclick", "this.parentNode.remove()");
+          box.append(text, close);
+          doc.body.appendChild(box);
+        })();
+        </script>""".replace("@@SESSION@@", session).replace("@@SHOW@@", show),
+        height=0,
+    )
+
+
 def render_selected_workspace(selected_view: str, current_user: str) -> None:
     """Carga solamente los datos y componentes del área visible."""
 
@@ -8310,6 +8351,7 @@ def main() -> None:
         notices_slot = st.container()
         render_selected_workspace(selected_view, current_user)
         render_forms_notices(notices_slot, current_user)
+        render_new_session_notice()
     except Exception as exc:
         view, source = {
             LAB_VIEW_ALIGNERS: ("la vista de alineadores", "Control ALINEADORES"),

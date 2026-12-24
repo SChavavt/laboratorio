@@ -314,6 +314,21 @@ def test_failed_read_after_a_save_says_what_was_saved_and_retries_in_place():
     assert button(at, "Guardar cambios") and not any("No se pudo cargar" in item.value for item in at.error)
 
 
+# ---------- La página vuelve con otra sesión ----------
+
+def test_page_is_told_when_it_comes_back_with_another_session(monkeypatch):
+    pages = []
+    monkeypatch.setattr(app.components, "html", lambda html, height: pages.append(html))
+    session = {}
+    for state in (session, session, {}, {"lab_page_session": "tv", app.LAB_WORKSPACE_STATE_KEY: app.LAB_VIEW_ALIGNERS,
+                                         align.BOARD_SCREEN_KEY: True}):
+        monkeypatch.setattr(app.st, "session_state", state)
+        app.render_new_session_notice()
+    same, again, other, screen = pages
+    assert same == again != other
+    assert "|| !true)" in other and "|| !false)" in screen
+
+
 def test_edits_the_browser_brings_back_after_a_restart_lock_the_refresh_at_once():
     at = apparatus()
     key = at.session_state["workbench_editor_key"]
