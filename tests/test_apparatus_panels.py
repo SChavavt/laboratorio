@@ -404,3 +404,33 @@ def test_batch_stops_when_google_fails_and_names_what_was_not_tried(book, batch,
     assert [text.split(" ")[0] for text in saved] == ["001"]
     assert problems[0].startswith("002: ") and google_access.QUOTA_TEXT in problems[0]
     assert "No se intentó guardar: 003" in problems[1] and len(problems) == 2
+
+
+@pytest.mark.parametrize("archive", ["sent", "paused", ""])
+@pytest.mark.parametrize("status, folios, action", [
+    ("ELABORACIÓN PLATINA", ["001", "002"], "Cambiar etapa de los seleccionados"),
+    ("ELABORACIÓN PLATINA", ["001", "002"], "Impresión y avance por lote"),
+    ("LISTO P/SINTERIZADO", ["002"], "Registrar impresión"),
+    ("EN PLANEACIÓN", ["002"], "Archivos de planeación y diseño"),
+    ("PAGO CONFECCIÓN", ["002"], "Registrar y autorizar pago")])
+def test_card_actions_wait_for_the_stages_chosen_in_the_archives(book, monkeypatch, archive, status,  # noqa: F811
+                                                                 folios, action):
+    """Todas vuelven a armar las tablas: borrarían lo elegido y sin guardar en Enviados o Pausados."""
+    monkeypatch.setattr(app.st, "session_state", PAGE_STATE)
+    monkeypatch.setattr(app, "get_workbench_form_catalog", lambda: {})
+    monkeypatch.setattr(app, "workbench_sent_pending_count", lambda: int(archive == "sent"))
+    for row in book.rows[ESTATUS][2:]:
+        row[2] = status
+    at = AppTest.from_string(f"""
+import sys
+sys.path.insert(0, {ROOT!r})
+import streamlit as st
+import lab_pg as app
+st.session_state["workbench_paused_pending"] = {archive == "paused"}
+table = app.build_workbench_table(app.read_sheet_df(app.SHEET_ESTATUS), app.read_sheet_df(app.SHEET_TIEMPOS))
+app.render_workbench_case_actions(table[table[app.ID_COLUMN].isin({folios!r})], "Jime", False)
+""", default_timeout=20).run()
+    assert not at.exception
+    offered = [button.label for button in at.button if not button.disabled] + [item.label for item in at.expander]
+    assert any(action in label for label in offered) == (not archive)
+    assert any("Guarda o descarta primero" in caption.value for caption in at.caption) == bool(archive)

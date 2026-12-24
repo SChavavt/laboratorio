@@ -400,12 +400,19 @@ la próxima fecha y la entrega estimada junto al semáforo.
   como actualización del histórico o reactivación, según corresponda. Admin,
   Jime y Lesly pueden cambiar las etapas; Vero sólo consulta el histórico.
 - Mientras haya etapas elegidas sin guardar en Enviados no se puede actualizar
-  datos, filtrar ni guardar la tabla principal; lo mismo al revés.
+  datos, filtrar ni guardar la tabla principal; lo mismo al revés. Tampoco se
+  ofrecen el cambio de etapa por lote, la impresión, la planeación ni el pago
+  mientras falte guardar en Enviados o Pausados: borrarían lo elegido.
 - Se omiten folios reservados que no tienen datos de un pedido.
 - Todos ven la tabla activa; sus permisos existentes controlan las escrituras.
 - Los pagos y la impresión se capturan con sus acciones, no editando sus fechas
   directamente en la cuadrícula. Se conservan autorización de anticipo,
   comprobantes, fechas automáticas, archivos S3 y bitácora de transiciones.
+  Pago, planeación, impresión y la pestaña de Vero sólo guardan si el pedido
+  sigue en la etapa que se ve (el pago, también con el mismo `PAGO`); si alguien
+  lo cambió, no se guarda ni se sube nada y se pide **Actualizar datos**.
+- Si la página se reconecta y el servidor ya no tiene el archivo elegido, el
+  guardado se detiene y pide quitarlo y volver a elegirlo.
 - Se vuelven a leer los datos antes de guardar y se actualizan sólo las celdas
   modificadas, identificadas por folio. Un conflicto encontrado antes de empezar
   rechaza todo el lote y los cambios siguen en la tabla: pulsa **Descartar

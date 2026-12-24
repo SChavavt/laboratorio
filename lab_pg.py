@@ -6990,6 +6990,11 @@ def workbench_sent_pending_count() -> int:
     return workbench_grid_pending_count("workbench_sent", skip_repeated=True)
 
 
+def workbench_archive_pending() -> bool:
+    """Hay etapas elegidas sin guardar en Enviados o Pausados; cualquier otro guardado las borraría."""
+    return workbench_sent_pending_count() > 0 or bool(st.session_state.get("workbench_paused_pending"))
+
+
 def workbench_has_pending_edits() -> bool:
     return workbench_pending_count() > 0
 
@@ -7072,7 +7077,7 @@ def workbench_schedule_chips(row: pd.Series) -> list[tuple[str, tuple[str, str]]
 
 def render_workbench_order_editor(row: pd.Series, current_user: str) -> None:
     view_only = not can_edit_orders(current_user)
-    archive_pending = workbench_sent_pending_count() > 0 or bool(st.session_state.get("workbench_paused_pending"))
+    archive_pending = workbench_archive_pending()
     if archive_pending:
         st.caption("Guarda o descarta primero los cambios pendientes en Enviados o Pausados.")
     catalog = dict(get_workbench_form_catalog())
@@ -7132,7 +7137,7 @@ def render_workbench_case_actions(selected: pd.DataFrame, current_user: str, pen
         return
     if len(selected) > 1:
         st.markdown(f"### Pedidos seleccionados · {len(selected)}")
-    form_pending = bool(order_detail.pending_count("apparatus"))
+    form_pending = bool(order_detail.pending_count("apparatus")) or workbench_archive_pending()
     if len(selected) > 1 and not form_pending and can_edit_orders(current_user):
         with st.expander("⚡ Cambiar etapa de los seleccionados", expanded=True):
             options = workbench_batch_stages(selected, current_user)
