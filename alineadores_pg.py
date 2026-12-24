@@ -816,20 +816,22 @@ def parse_time_limit_to_business_hours(value: Any) -> float | None:
 
 
 def add_business_time(start: datetime, configured_time: Any) -> tuple[str, str]:
+    """Momento en que ``business_hours_elapsed`` completa el plazo (rojo en el semáforo).
+
+    Lo que empieza en fin de semana cuenta desde el siguiente día hábil a las 00:00.
+    """
     maximum = parse_time_limit_to_business_hours(configured_time)
-    if maximum is None:
+    if maximum is None or not math.isfinite(maximum):
         return "", ""
-    current = start
-    if not is_business_day(current):
-        while not is_business_day(current):
-            current = datetime.combine(current.date() + timedelta(days=1), current.time())
-    remaining = maximum
-    while remaining > 0:
-        step = min(remaining, 1.0)
-        current += timedelta(hours=step)
+    current, remaining = start, timedelta(hours=maximum)
+    while True:
+        midnight = current.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
         if is_business_day(current):
-            remaining -= step
-    return current.strftime("%Y-%m-%d"), current.strftime("%H:%M:%S")
+            if remaining <= midnight - current:
+                current += remaining
+                return current.strftime("%Y-%m-%d"), current.strftime("%H:%M:%S")
+            remaining -= midnight - current
+        current = midnight
 
 
 def business_hours_elapsed(start: datetime, end: datetime) -> float:
@@ -2729,6 +2731,9 @@ def build_tracking_table(
                     ],
                 )
             ) or "—"
+            if start and maximum and not is_business_day(start):
+                # Los límites guardados de lo que empezó en fin de semana traían otra hora.
+                deadline = " ".join(add_business_time(start, f"{maximum:g} hrs"))
 
         computed.append(
             {

@@ -1255,40 +1255,23 @@ def add_business_time(start_datetime: datetime, time_text: Any) -> tuple[str, st
 
 
 def add_business_time_dt(start_datetime: datetime, time_text: Any) -> datetime | None:
-    """Igual que ``add_business_time`` pero devuelve el datetime (None sin plazo válido)."""
+    """Igual que ``add_business_time`` pero devuelve el datetime (None sin plazo válido).
 
-    if not time_text:
+    Da el momento en que ``business_hours_elapsed`` completa el plazo: lo que
+    empieza en fin de semana cuenta desde el siguiente día hábil a las 00:00.
+    """
+
+    hours = parse_time_limit_to_business_hours(time_text)
+    if hours is None or not math.isfinite(hours):
         return None
-
-    cleaned = normalize_text(clean_cell(time_text))
-    parts = cleaned.replace("<", " ").split()
-    if not parts:
-        return None
-    try:
-        amount = int(float(parts[0].replace(",", ".")))
-    except ValueError:
-        return None
-    unit = parts[1] if len(parts) > 1 else ""
-
-    current = start_datetime
-    if not is_business_day(current):
-        while not is_business_day(current):
-            current = datetime.combine(current.date() + timedelta(days=1), current.time())
-
-    if unit.startswith("DIA"):
-        added_days = 0
-        while added_days < amount:
-            current = current + timedelta(days=1)
-            if is_business_day(current):
-                added_days += 1
-    else:
-        remaining_hours = amount
-        while remaining_hours > 0:
-            current = current + timedelta(hours=1)
-            if is_business_day(current):
-                remaining_hours -= 1
-
-    return current
+    current, remaining = start_datetime, timedelta(hours=hours)
+    while True:
+        midnight = current.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        if is_business_day(current):
+            if remaining <= midnight - current:
+                return current + remaining
+            remaining -= midnight - current
+        current = midnight
 
 
 def business_hours_elapsed(start_datetime: datetime, now: datetime) -> float:
@@ -1860,10 +1843,9 @@ def next_date_label(timing: dict[str, Any], now: datetime) -> str:
         return f"Esperando pago desde {format_short_day(start)}" if start else "Esperando pago"
     if deadline is None:
         return "—"
-    # Un envío capturado sólo con el día vence a medianoche: basta mostrar el día.
-    shown = (format_short_day(deadline) if deadline.time() == datetime.min.time()
-             else format_short_datetime(deadline))
-    return f"{'Regresa Stefano' if role == 'planner' else 'Vence'}: {shown}"
+    # Con la hora también a medianoche: sólo con el día parecería que vence al final
+    # de ese día, cuando el semáforo ya está en rojo.
+    return f"{'Regresa Stefano' if role == 'planner' else 'Vence'}: {format_short_datetime(deadline)}"
 
 
 def estimated_delivery_label(
@@ -1907,6 +1889,9 @@ def estimated_delivery_label(
             doctor_pending = True
             continue
         cursor = add_business_time_dt(cursor, time_limit) or cursor
+    # Lo que termina el viernes a las 24:00 sale el siguiente día hábil.
+    while cursor.time() == datetime.min.time() and not is_business_day(cursor):
+        cursor += timedelta(days=1)
     return format_short_day(cursor) + (" (+ revisión doctor)" if doctor_pending else "")
 
 
@@ -6158,7 +6143,8 @@ def build_workbench_table(
         deadline = timing["deadline"]
         if timing["role"] == "doctor":
             stage_limit = "—"
-        elif deadline and (not stored_limit or start != timing["log_start"]):
+        elif deadline and (not stored_limit or start != timing["log_start"] or not is_business_day(start)):
+            # Los límites guardados de lo que empezó en fin de semana traían otra hora.
             stage_limit = deadline.strftime("%Y-%m-%d %H:%M:%S")
         else:
             stage_limit = stored_limit or "—"
