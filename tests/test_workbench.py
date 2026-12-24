@@ -1601,6 +1601,23 @@ def test_refresh_dynamic_process_catalog_adds_apparatus_and_clears_flow_caches(m
         app.apparatus_flow_catalog.cache_clear()
 
 
+def test_changing_only_a_stage_time_does_not_multiply_flow_variants(monkeypatch):
+    """Cada flujo de más duplica lo que la tabla manda al navegador en cada filtro."""
+    _clear_flow_caches()
+    before = app.apparatus_flow_catalog()
+    status, _ = app.get_single_process_flow("REVERSE")[1]
+    flow = [(name, "<99 hrs" if name == status else limit)
+            for name, limit in app.get_single_process_flow("REVERSE")]
+    monkeypatch.setattr(app, "PROCESS_CONFIG", {**app.PROCESS_CONFIG, "REVERSE": flow})
+    _clear_flow_caches()
+    try:
+        assert app.apparatus_flow_catalog() == before
+        assert app.get_time_limit("REVERSE", status) == "<99 hrs"
+    finally:
+        monkeypatch.undo()
+        _clear_flow_caches()
+
+
 def test_refresh_dynamic_process_catalog_keeps_static_config_when_sheet_fails(monkeypatch):
     original_config = dict(app.PROCESS_CONFIG)
     monkeypatch.setattr(app, "read_process_matrix_values", lambda: (_ for _ in ()).throw(RuntimeError("boom")))

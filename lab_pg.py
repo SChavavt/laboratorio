@@ -1423,14 +1423,15 @@ def apparatus_flow_catalog() -> tuple[dict[str, str], tuple[tuple[str, str], ...
 
     MSE y REVERSE comparten flujo, igual que TIGER, LEONE y DISTALIZADOR.
     Por eso basta calcular siete variantes de flujo en lugar de las 127
-    combinaciones nominales del catálogo.
+    combinaciones nominales del catálogo. Sólo cuentan las etapas: los tiempos
+    no cambian las opciones y cada flujo de más duplica el peso de la tabla.
     """
 
-    identities: list[tuple[tuple[str, str | None], ...]] = []
+    identities: list[tuple[str, ...]] = []
     representatives: list[str] = []
     flow_keys: dict[str, str] = {}
     for option in APARATO_OPTIONS:
-        identity = tuple(get_single_process_flow(option))
+        identity = tuple(status for status, _ in get_single_process_flow(option))
         if identity not in identities:
             identities.append(identity)
             representatives.append(option)
