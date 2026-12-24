@@ -29,6 +29,7 @@ from google_access import google_error_kind, google_error_text, limit_client, li
 from streamlit.errors import StreamlitAPIException
 from guias_clientes import SavedAddress, build_client_directory, parse_datetime_series, saved_address_label
 from guias_lectura import UPLOAD_TYPES, Lectura, combinar_lecturas, leer_archivo, leer_texto, normalizar
+from save_guard import uninterrupted
 from user_permissions import can_edit_orders
 
 SCOPE = [
@@ -426,8 +427,29 @@ def register_guide_request(request: Mapping[str, Any]) -> tuple[str, str]:
         fecha_entrega=request["fecha_entrega"],
     )
     append_row_with_confirmation(worksheet, values, pedido_id, headers.index("ID_Pedido"))
+    # Para todas las sesiones: quien recargó mientras se registraba la ve en espera.
+    read_current_sheet.clear()
     st.session_state.pop("guides_pending_identity", None)
     return cliente, pedido_id
+
+
+@uninterrupted
+def save_guide_request(request: Mapping[str, Any], version: int) -> None:
+    """Registra la solicitud y deja listos su aviso y un formulario vacío.
+
+    Todo junto, sin que Streamlit lo corte: si la persona abre otra pestaña o vista
+    mientras se registra, al volver ve que sí quedó y no la captura otra vez.
+    """
+
+    destinatario, pedido_id = register_guide_request(request)
+    st.session_state["guides_request_success"] = (
+        f"✅ Solicitud de guía registrada para {destinatario} (ID {pedido_id})."
+    )
+    st.session_state["guides_request_celebrate"] = True
+    st.session_state.pop(autofill_note_key(version), None)
+    st.session_state["guides_form_version"] = version + 1
+    # Relee data_pedidos para que la nueva solicitud ya aparezca en En espera.
+    st.session_state[GUIDES_REFRESH_TOKEN_KEY] = time.time()
 
 
 # ==============================
@@ -1103,7 +1125,7 @@ def render_request_tab(current_user: str = "Admin") -> None:
     request = {"folio_factura": folio, "comentario": comentario, "direccion": address, "fecha_entrega": today}
     try:
         with st.spinner("Registrando la solicitud de guía..."):
-            destinatario, pedido_id = register_guide_request(request)
+            save_guide_request(request, version)
     except Exception as exc:
         logging.getLogger("laboratorio").error("No se pudo registrar la solicitud de guía", exc_info=exc)
         st.error("❌ No se pudo confirmar que la solicitud de guía quedó registrada.\n\n"
@@ -1111,14 +1133,6 @@ def render_request_tab(current_user: str = "Admin") -> None:
         st.info("Lo que escribiste sigue aquí. Vuelve a presionar Registrar solicitud de guía sin "
                 "cambiar los datos: si ya había quedado registrada, no se duplica.")
         return
-    st.session_state["guides_request_success"] = (
-        f"✅ Solicitud de guía registrada para {destinatario} (ID {pedido_id})."
-    )
-    st.session_state["guides_request_celebrate"] = True
-    st.session_state.pop(autofill_note_key(version), None)
-    st.session_state["guides_form_version"] = version + 1
-    # Relee data_pedidos para que la nueva solicitud ya aparezca en En espera.
-    st.session_state[GUIDES_REFRESH_TOKEN_KEY] = time.time()
     rerun_active_tab()
 
 

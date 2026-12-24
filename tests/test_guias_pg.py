@@ -600,6 +600,36 @@ def test_registering_rereads_only_the_sheet_it_changed(book):
     assert at.dataframe[1].value["Folio / ID"].tolist() == ["PED-VIEJO"]
 
 
+def test_registered_request_is_seen_at_once_by_every_session(book, monkeypatch):
+    assert guides.read_guides_sources()[guides.SHEET_PEDIDOS_OPERATIVOS].empty
+    monkeypatch.setattr(guides.st, "session_state", {})
+    guides.register_guide_request({"folio_factura": "", "comentario": "", "direccion": ADDRESS,
+                                   "fecha_entrega": NOW.date()})
+    # Quien recargó la página o usa otra computadora lee sin la marca de esa sesión.
+    waiting = guides.build_pending_dataset(guides.read_guides_sources())
+    assert waiting["Cliente"].tolist() == ["JUAN MEJIA"]
+
+
+def test_leaving_the_view_while_registering_still_tells_that_it_was_saved(book):
+    from streamlit.runtime.scriptrunner import get_script_run_ctx
+    from streamlit.runtime.scriptrunner_utils.script_requests import RerunData
+
+    append = book.current.append_row
+
+    def append_and_leave(values, **kwargs):
+        # La persona pulsa otra cosa a la mitad: Streamlit pide volver a correr la página.
+        get_script_run_ctx().script_requests.request_rerun(RerunData())
+        return append(values, **kwargs)
+
+    book.current.append_row = append_and_leave
+    at = open_guides()
+    fill_address(at)
+    at.button(key="guides_submit_0").click().run()
+    assert not at.exception and len(book.current.rows()) == 1
+    assert any("Solicitud de guía registrada para JUAN MEJIA" in item.value for item in at.success)
+    assert at.text_input(key="guides_nombre_1").value == ""  # no queda lista para registrarse otra vez
+
+
 def test_failed_registration_is_explained_and_pressing_again_does_not_duplicate(book, monkeypatch):
     monkeypatch.setattr(guides.time, "sleep", lambda seconds: None)
     at = open_guides()
