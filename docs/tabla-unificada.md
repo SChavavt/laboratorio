@@ -445,7 +445,9 @@ la próxima fecha y la entrega estimada junto al semáforo.
 - Sheets no ofrece una transacción entre las dos hojas. Si después de guardar la
   etapa falla su registro de tiempo, la app lo dice: no captures otra vez la
   etapa, el tiempo vuelve a contarse en la siguiente.
-- Recargar o cambiar de vista no corta un guardado que ya empezó.
+- Recargar o cambiar de vista no corta un guardado que ya empezó. Si sólo cambiaste
+  de vista, el resultado aparece al volver a la tabla; pulsar otra vez **Guardar
+  cambios** mientras tanto no lo repite.
 - Los colores de un lote se aplican juntos al final. Son sólo un adorno: si Google
   no los aplica, los datos quedaron guardados igual.
 
