@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import alineadores_pg as align
 import lab_pg as app
+from grid_interactions import TABLES_KEY
 from test_workbench import case
 
 PENDING = "sin guardar"
@@ -218,6 +219,7 @@ def test_the_last_cell_arrives_after_the_press_and_the_table_returns_to_it(monke
     def last_cell_arrives(grid, options, key):
         edited, order = draw(grid, options, key)
         scrolled.append(options["context"]["scrollToColumn"])
+        assert options["context"]["table"].split("|")[1] == key  # Con otra clave empieza limpia.
         shown.append(repr(options))
         if app.st.session_state.get("workbench_save_pressed"):
             edited.loc[edited[app.ID_COLUMN] == "003", "NOMBRE PACIENTE"] = "Última celda"
@@ -365,13 +367,22 @@ def test_logout_warns_first_and_leaves_nothing_to_the_next_user():
     assert any(PENDING in item.value for item in at.sidebar.warning)
     at.session_state["workbench_selected_ids"] = ["001"]
     at.session_state["order_detail_choice_apparatus"] = "001"
+    at.session_state[TABLES_KEY] = "tablas de Jime"  # Con esta clave el navegador repone lo editado.
     at.session_state["logged_out"] = True
     edit(at, "workbench", "001", "NOMBRE DOCTOR", "Doctora corregida")
     at.button(key="logout_discarding").click().run()
     assert not at.exception
     state = at.session_state.filtered_state
     assert not state.get("authenticated_user")
-    assert "workbench_selected_ids" not in state and "order_detail_choice_apparatus" not in state
+    assert not {"workbench_selected_ids", "order_detail_choice_apparatus", TABLES_KEY} & set(state)
+
+
+def test_logout_of_aligners_alone_forgets_its_tables_too(monkeypatch):
+    state = {TABLES_KEY: "tablas de Jime"}
+    monkeypatch.setattr(align.st, "session_state", state)
+    monkeypatch.setattr(align, "clear_persisted_login_url", lambda: None)
+    align.logout_user()
+    assert TABLES_KEY not in state
 
 
 def test_the_logout_notice_goes_away_once_nothing_is_pending():

@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pandas as pd
 from st_aggrid import AgGrid, JsCode
-from grid_interactions import COLLECT_ROWS, LONG_TEXT_EDITOR, PIN_WHAT_FITS, configure_selection, response_frame
+from grid_interactions import (COLLECT_ROWS, LONG_TEXT_EDITOR, PIN_WHAT_FITS, SCROLL_BACK, configure_selection,
+                               response_frame)
 
 BUSINESS_ORDER = ["APARATO", "STATUS", "NOMBRE DOCTOR", "NOMBRE PACIENTE", "DETALLE COMENTARIOS"]
 # Ayuda de las fechas de Stefano que la app registra sola; la ficha (lab_pg) la reutiliza.
@@ -297,24 +298,8 @@ def build_grid_options(grid, *, editable, automatic, stage_options, select_optio
             observer.observe(document.body);
             setTimeout(relayout, 0);
             setTimeout(relayout, 250);
-
-            // Guardar cambios reconstruye la grilla entera (nueva clave), así
-            // que sin esto el scroll siempre regresa al principio. Se vuelve
-            // a intentar por si las filas aún no están dibujadas.
-            const scrollToId = params.context.scrollToId;
-            if (scrollToId) {
-                const scrollToRow = () => {
-                    let target = null;
-                    params.api.forEachNode(node => {
-                        if (!target && node.data && node.data['Columna 1'] === scrollToId) target = node;
-                    });
-                    if (target) params.api.ensureIndexVisible(target.rowIndex, 'middle');
-                    if (params.context.scrollToColumn) params.api.ensureColumnVisible(params.context.scrollToColumn, 'middle');
-                };
-                setTimeout(scrollToRow, 0);
-                setTimeout(scrollToRow, 250);
-            }
-        }"""),
+            SCROLL_BACK(params);
+        }""".replace("SCROLL_BACK", SCROLL_BACK)),
         "autoSizeStrategy": {"type": "fitCellContents", "skipHeader": False, "defaultMinWidth": 76},
         "suppressColumnVirtualisation": True, "enableBrowserTooltips": True,
         "singleClickEdit": True, "stopEditingWhenCellsLoseFocus": True,
@@ -325,7 +310,7 @@ def build_grid_options(grid, *, editable, automatic, stage_options, select_optio
 
 
 def render_grid(grid: pd.DataFrame, options: dict, key: str) -> tuple[pd.DataFrame, list[str]]:
-    configure_selection(options, grid, "Columna 1")
+    configure_selection(options, grid, "Columna 1", key)
     response = AgGrid(
         grid.copy(), gridOptions=options, key=key, height=min(680, max(270, 36 * (len(grid) + 1) + 24)),
         data_return_mode="CUSTOM", custom_jscode_for_grid_return=COLLECT_ROWS,

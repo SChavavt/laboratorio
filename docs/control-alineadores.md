@@ -351,8 +351,9 @@ python -m pytest -q tests/test_workbench.py tests/test_alineadores_pg.py tests/t
 - Mientras guarda, la página se bloquea y dice «Guardando… Espera a que termine».
 - No muevas, insertes ni borres columnas en Google Sheets mientras otros guardan: la
   app reconoce los renglones movidos por su número de orden, pero no las columnas.
-- Si Google falla antes de escribir, la app lo dice junto a **Guardar cambios** y la
-  tabla conserva lo capturado, también si la señal se cortó mientras tanto.
+- Si Google falla antes de escribir, o algún valor no está permitido, no se guarda
+  nada: la app lo dice junto a **Guardar cambios** hasta que se guarde o descarte, y
+  la tabla conserva lo capturado, también si la señal se cortó mientras tanto.
 - Si otra persona cambió el pedido abierto en la ficha, se muestran sus datos
   nuevos y se conserva lo capturado; se revisa y se pulsa Guardar otra vez.
 - **Historial y opciones avanzadas › Iniciar conteo de esta etapa desde ahora**

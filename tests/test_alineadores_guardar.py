@@ -351,14 +351,16 @@ def test_a_change_left_in_another_order_does_not_say_that_nothing_was_saved(book
     assert not outcome["untouched"] and not any("No se guardó nada" in error for error in errors)
 
 
-def test_someone_elses_change_is_shown_although_google_fails_afterwards(book):
+@pytest.mark.parametrize("sheet, skip, column", [(MAIN, 1, "NOMBRE PACIENTE"), (LOG, 0, app.STATUS_COLUMN)])
+def test_someone_elses_change_is_shown_although_google_fails_afterwards(book, sheet, skip, column):
     source = table()
+    edited = source.assign(**{"NOMBRE PACIENTE": "Ana"})
+    edited.loc[1:, column] = SECOND if column == app.STATUS_COLUMN else "Ana"
     app.st.session_state["aligners_snapshot"] = "tabla"
     book.tabs[MAIN][2][HEADERS.index("NOMBRE PACIENTE")] = "De otra persona"
-    book.on("read", MAIN, error=api_error(503), times=99, skip=1)
+    book.on("read", sheet, error=api_error(503), times=99, skip=skip)
     outcome = {}
-    _, errors = app.save_workbench_changes(
-        source, source, source.assign(**{"NOMBRE PACIENTE": "Ana"}), "Jime", definitions(), outcome=outcome)
+    _, errors = app.save_workbench_changes(source, source, edited, "Jime", definitions(), outcome=outcome)
     assert outcome["conflicts"] == ["001"] and errors[1].startswith("002: Google Sheets no contestó")
     # «Ya se muestra el dato nuevo» sólo es cierto si la tabla se vuelve a leer.
     assert not outcome["untouched"] and "aligners_snapshot" not in app.st.session_state
@@ -547,7 +549,8 @@ def test_new_order_uses_fewer_requests_and_keeps_date_and_amount_as_such(book):
     assert book.column(MAIN, "ADEUDO", new_folio()) == 1500.5
 
     book.on("write", MAIN, error=api_error(400))
-    assert create("Otro") == (new_folio(2), "")
+    identifier, warning = create("Otro")
+    assert identifier == new_folio(2) in warning and "quedaron como texto" in warning
     assert book.column(MAIN, "FECHA DE RECEPCIÓN", new_folio(2)) == app.app_today().isoformat()
 
 

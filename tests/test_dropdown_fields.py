@@ -20,7 +20,8 @@ def run_js(code, **values):
     node = shutil.which('node')
     if not node:
         pytest.skip('Node no está instalado')
-    result = subprocess.run([node, '-e', 'const data = ' + json.dumps(values) + ';\n' + code],
+    page = 'globalThis.window = {parent: {}};\n'
+    result = subprocess.run([node, '-e', page + 'const data = ' + json.dumps(values) + ';\n' + code],
                             capture_output=True, text=True, check=True)
     return json.loads(result.stdout)
 
@@ -127,6 +128,64 @@ console.log(JSON.stringify({first, last, bytes: JSON.stringify(first).length}));
     assert edited.loc[0, 'notes'] == 'Cambio local'
     assert edited.loc[1, 'SELECCIONAR'] and not edited.loc[0, 'SELECCIONAR']
     assert edited.loc[1, 'notes'] == 'Otro'
+
+
+def test_a_table_mounted_again_recovers_what_was_edited_and_a_new_one_starts_clean():
+    """Al volver la señal el navegador rehace la tabla: mostraba lo de antes y otra edición borraba la primera."""
+    result = run_js('''
+const [collect, restore] = data.codes.map(code => eval('(' + code + ')'));
+const mount = table => {
+    const rows = ['001', '002'].map(id => ({id, STATUS: 'Revisión', notes: 'Antes'}));
+    const context = {idColumn: 'id', table};
+    const nodes = rows.map(data => ({data, setDataValue(field, value) {
+        if (data[field] !== value) { data[field] = value; send(data, field, value); } }}));
+    const api = {getGridOption: () => context, forEachNode: callback => nodes.forEach(callback), getColumnState: () => []};
+    const send = (data, field, newValue) => { sent = collect({eventData: {
+        api, data, colDef: {field}, type: 'cellValueChanged', newValue}}); };
+    let sent = null;
+    restore({api, context});
+    return {rows, nodes, context, sent: () => sent};
+};
+const first = mount('a');
+Object.assign(first.nodes[0].data, {__manualStageTarget: 'Pago'});
+first.nodes[0].setDataValue('STATUS', 'Pago');
+const again = mount('a');
+again.nodes[1].setDataValue('notes', 'Nota');
+const both = structuredClone(again.sent()), other = mount('b').rows;
+again.context.table = 'c';  // La app se reinició con la tabla abierta.
+again.nodes[1].setDataValue('notes', 'Otra');
+console.log(JSON.stringify({before: first.sent(), again: both, rows: mount('a').rows, other,
+    restarted: again.sent(), after: mount('c').rows}));
+''', codes=[javascript(interactions.COLLECT_ROWS), javascript(interactions.RESTORE_EDITS)])
+    first = {'id': '001', 'STATUS': 'Pago', '__manualStageTarget': 'Pago'}
+    assert result['before']['editedRows'] == [first]
+    assert result['rows'][0] == {**first, 'notes': 'Antes'}
+    assert result['again']['editedRows'] == [first, {'id': '002', 'notes': 'Nota'}]
+    assert result['restarted']['editedRows'] == [first, {'id': '002', 'notes': 'Otra'}]
+    assert result['after'] == [{**first, 'notes': 'Antes'}, {'id': '002', 'STATUS': 'Revisión', 'notes': 'Otra'}]
+    assert result['other'] == [{'id': one, 'STATUS': 'Revisión', 'notes': 'Antes'} for one in ('001', '002')]
+
+
+def test_a_new_table_goes_back_to_the_saved_cell_only_once():
+    """Al volver de otra vista la persona ya estaba en otro lado: no se le mueve la tabla."""
+    moves = run_js('''
+const later = []; globalThis.setTimeout = (run, wait) => later.push([wait, run]);
+const back = eval('(' + data.back + ')'), moves = [];
+const mount = (table, extra) => {
+    const nodes = ['001', '002'].map((id, rowIndex) => ({data: {id}, rowIndex}));
+    const context = {idColumn: 'id', table, ...extra};
+    back({context, api: {getGridOption: () => context, forEachNode: callback => nodes.forEach(callback),
+        ensureIndexVisible: index => moves.push(index), ensureColumnVisible: column => moves.push(column)}});
+    later.splice(0).sort((a, b) => a[0] - b[0]).forEach(([, run]) => run());
+    return moves.splice(0);
+};
+const saved = {scrollToId: '002', scrollToColumn: 'notes'};
+console.log(JSON.stringify([mount('a', saved), mount('a', saved), mount('b', {}), mount('c', {scrollToColumn: 'notes'})]));
+''', back=interactions.SCROLL_BACK)
+    assert moves == [[1, 'notes', 1, 'notes'], [], [], ['notes', 'notes']]
+    for id_column, build in GRIDS:
+        options = build(pd.DataFrame([{'SELECCIONAR': False, id_column: '001'}]))
+        assert javascript(interactions.JsCode(interactions.SCROLL_BACK)) in javascript(options['onGridReady'])
 
 
 @pytest.mark.parametrize('id_column', ['Columna 1', 'No. Orden'])
@@ -423,17 +482,19 @@ const spec = {multiple: true, values, labels: Object.fromEntries(values.map(v =>
 let commits = 0;
 const params = {value: 'STLs, Foto, lateral', context: {dropdowns: {files: spec}}, colDef: {field: 'files'}, stopEditing: () => commits++};
 const editor = new Editor(); editor.init(params);
+let focused = 0; editor.gui.focus = () => focused++;
 editor.list.children[1].listeners.click();
 const added = editor.getValue();
 const beforeApply = commits;
 editor.gui.children[3].children[1].listeners.click();
 const chips = new Chips(); chips.init({...params, value: added});
 editor.gui.children[3].children[2].listeners.click();
-console.log(JSON.stringify({added, beforeApply, commits, cancelled: editor.getValue(),
+console.log(JSON.stringify({added, beforeApply, commits, focused: focused && editor.gui.tabIndex, cancelled: editor.getValue(),
  chips: chips.gui.children.map(c => ({label: c.textContent, color: c.style.backgroundColor}))}));
 ''', editor=javascript(dropdown.dropdown_js('editor')), renderer=javascript(dropdown.dropdown_js('renderer')))
     assert result['added'] == 'STLs, Foto, lateral, TOMO'
     assert result['beforeApply'] == 0
+    assert result['focused'] == -1  # Sin foco en el cuadro, Escape ya no cancelaba lo marcado.
     assert result['cancelled'] == 'STLs, Foto, lateral'
     assert [chip['label'] for chip in result['chips']] == ['📁 STLs', '📁 Foto, lateral', '📁 TOMO']
     assert all(chip['color'] == '#DBEAFE' for chip in result['chips'])

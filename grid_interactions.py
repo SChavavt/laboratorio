@@ -1,6 +1,7 @@
 """Eventos pequeños y selección explícita para las dos mesas de trabajo."""
 from functools import lru_cache
 from pathlib import Path
+from uuid import uuid4
 import time
 
 import pandas as pd
@@ -38,11 +39,45 @@ PIN_WHAT_FITS = JsCode("""function(params) {
 }""")
 
 
+# Lo editado sólo vive en el navegador, y éste puede volver a montar la tabla (un corte de señal,
+# otra vista). La página lo recuerda por tabla; guardar o descartar crea otra, que empieza limpia.
+# Si la app se reinicia, la tabla que sigue en pantalla cambia de nombre pero conserva lo suyo.
+TABLE_MEMORY = """(api => {
+    const tables = window.parent.labTables || (window.parent.labTables = {}), {table} = api.getGridOption('context');
+    return tables[table] = api.__orderEvents = api.__orderEvents || tables[table] || {edits: {}, sequence: 0};
+})"""
+TABLES_KEY = "lab_tables"  # Al cerrar sesión se olvida: quien entre después no hereda lo editado.
+
+RESTORE_EDITS = JsCode("""function(params) {
+    const edits = Object.assign({}, TABLE_MEMORY(params.api).edits), idColumn = params.context.idColumn, rows = [];
+    params.api.forEachNode(node => { if (node.data && edits[String(node.data[idColumn])]) rows.push(node); });
+    rows.forEach(node => {
+        const {__manualStageTarget: target, ...cells} = edits[String(node.data[idColumn])];
+        if (target) node.data.__manualStageTarget = target;
+        Object.keys(cells).forEach(field => { if (field !== idColumn) node.setDataValue(field, cells[field]); });
+    });
+}""".replace("TABLE_MEMORY", TABLE_MEMORY))
+
+# Guardar vuelve a crear la tabla: regresa, una sola vez, a la fila y la columna que se estaban
+# capturando. Se intenta dos veces por si las filas aún no están dibujadas.
+SCROLL_BACK = """(params => {
+    const {scrollToId: id, scrollToColumn: column, idColumn} = params.context, table = TABLE_MEMORY(params.api);
+    if (table.scrolled || !(id || column)) return;
+    setTimeout(() => { table.scrolled = true; }, 400);
+    [0, 250].forEach(wait => setTimeout(() => {
+        let row = null;
+        params.api.forEachNode(node => { if (!row && node.data && String(node.data[idColumn]) === id) row = node; });
+        if (row) params.api.ensureIndexVisible(row.rowIndex, 'middle');
+        if (column) params.api.ensureColumnVisible(column, 'middle');
+    }, wait));
+})""".replace("TABLE_MEMORY", TABLE_MEMORY)
+
+
 COLLECT_ROWS = JsCode("""function(params) {
     const event = params.eventData;
     const api = event.api;
     const idColumn = api.getGridOption('context').idColumn;
-    const state = api.__orderEvents || (api.__orderEvents = {edits: {}, sequence: 0});
+    const state = TABLE_MEMORY(api);
     if (event.type === 'cellValueChanged' && event.colDef.field !== 'SELECCIONAR') {
         // Sólo viaja lo que la persona editó. Con la fila completa, si la sesión se
         // reinicia, los datos viejos de esta pantalla pisarían los que otra persona guardó.
@@ -61,7 +96,7 @@ COLLECT_ROWS = JsCode("""function(params) {
     return {editedRows: Object.values(state.edits), selectedIds, activeId, lastColumn: state.lastColumn,
         sequence: ++state.sequence,
         columnOrder: api.getColumnState().map(column => column.colId).filter(Boolean)};
-}""")
+}""".replace("TABLE_MEMORY", TABLE_MEMORY))
 
 
 def pressed_with_last_cell(pressed, key, rerun):
@@ -102,8 +137,10 @@ def response_frame(grid, response, id_column):
     return edited.reindex(columns=grid.columns)
 
 
-def configure_selection(options, grid, id_column):
-    options["context"]["idColumn"] = id_column
+def configure_selection(options, grid, id_column, key=""):
+    table = f"{st.session_state.setdefault(TABLES_KEY, uuid4().hex)}|{key}"
+    options["context"].update(idColumn=id_column, table=table)
+    options["onFirstDataRendered"] = RESTORE_EDITS
     if id_column in grid and not grid[id_column].duplicated().any():
         options["getRowId"] = JsCode("function(p) { return String(p.data[p.context.idColumn]); }")
     # Los cuadros (comentarios, fecha, aparato, listas) flotan sobre la tabla: al tocar fuera

@@ -43,7 +43,7 @@ from order_activity import (UNCONFIRMED_ORDER_SECONDS, one_stage_at_a_time, unco
                             ACTIVITY_ORDER_VERSION, edit_timestamp, initialize_recent_order,
                             latest_history_activity, prepare_activity_column, recent_first, reserve_log_id,
                             serialized_order_write, with_history_activity)
-from grid_interactions import pressed_with_last_cell, response_frame
+from grid_interactions import TABLES_KEY, pressed_with_last_cell, response_frame
 import dropdown_fields
 from copy import deepcopy
 from workbench_grid import BUSINESS_ORDER, STEFANO_COLUMN_HELP, build_grid_options, render_grid
@@ -2112,6 +2112,7 @@ def logout_user() -> None:
         "workbench_save_errors",
         WORKBENCH_SIGNAL_FILTER_KEY,
         "aligners_signal_filter",
+        TABLES_KEY,
     ]:
         st.session_state.pop(key, None)
     clear_persisted_login_url()

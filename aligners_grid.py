@@ -7,7 +7,8 @@ import pandas as pd
 from st_aggrid import AgGrid, JsCode
 
 from workbench_grid import GRID_CSS, date_editor
-from grid_interactions import COLLECT_ROWS, LONG_TEXT_EDITOR, PIN_WHAT_FITS, configure_selection, response_frame
+from grid_interactions import (COLLECT_ROWS, LONG_TEXT_EDITOR, PIN_WHAT_FITS, SCROLL_BACK, configure_selection,
+                               response_frame)
 
 
 @lru_cache(maxsize=1)
@@ -283,11 +284,7 @@ def build_aligners_grid_options(
             "filter": False,
             "cellDataType": False,
         },
-        # Guardar vuelve a crear la tabla: regresa a la columna que se estaba capturando.
-        "onGridReady": JsCode("""function(params) {
-            const column = params.context.scrollToColumn;
-            if (column) [0, 250].forEach(wait => setTimeout(() => params.api.ensureColumnVisible(column, 'middle'), wait));
-        }"""),
+        "onGridReady": JsCode(f"function(params) {{ {SCROLL_BACK}(params); }}"),
         "onGridSizeChanged": PIN_WHAT_FITS,
         "onColumnResized": PIN_WHAT_FITS,
         "rowHeight": 36,
@@ -316,7 +313,7 @@ def build_aligners_grid_options(
 def render_aligners_grid(
     grid: pd.DataFrame, options: dict, key: str, id_column: str = "No. Orden"
 ) -> pd.DataFrame:
-    configure_selection(options, grid, id_column)
+    configure_selection(options, grid, id_column, key)
     response = AgGrid(
         grid.copy(),
         gridOptions=options,

@@ -180,6 +180,8 @@ def test_google_failing_before_writing_leaves_the_captured_cells_in_the_table(pa
     press_save(at)
     assert not at.exception and not at.error
     assert [book.column(MAIN, "NOMBRE PACIENTE", identifier) for identifier in ("001", "002")] == ["Ana", "Beto"]
+    at.run()
+    assert not at.error
 
 
 @pytest.mark.parametrize("view", VIEWS)
@@ -196,6 +198,51 @@ def test_the_page_that_returns_after_a_signal_cut_says_that_nothing_was_saved(pa
     main = [type(item).__name__ for item in at.main if type(item).__name__ in ("Error", "Button")]
     assert "Button" in main[:main.index("Error")]
     assert editor_key(at) == table and not button(at, "Guardar cambios").disabled
+    # Sigue ahí hasta guardar o descartar: la página que lo dibujó pudo ya no llegar al navegador.
+    at.run()
+    assert [item.value for item in at.error] == [message]
+    button(at, "Descartar cambios").click().run()
+    assert not at.exception and not at.error
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_a_value_that_is_not_allowed_keeps_what_was_captured_in_the_other_orders(page, book, view):
+    at = page(view)
+    browser(at, {"001": {"NOMBRE PACIENTE": "Ana"}, "002": {"FECHA DE RECEPCIÓN": "2026-02-31"}})
+    at.run()
+    table = editor_key(at)
+    press_save(at)
+    message, = [item.value for item in at.error]
+    assert "002: " in message and "lo que capturaste sigue aquí" in message
+    assert editor_key(at) == table and not button(at, "Guardar cambios").disabled and not book.count("write")
+
+
+def test_retry_waits_for_what_was_chosen_in_paused(page, book, monkeypatch):
+    book.on("read", app.SHEET_POLANCO, error=api_error(503), times=99)
+    at = page(GENERAL)
+    assert not button(at, "🔄 Reintentar").disabled
+    monkeypatch.setattr(app, "pending_change_count", lambda _: 1)
+    at.run()
+    assert button(at, "🔄 Reintentar").disabled  # Volver a dibujar las hojas borraba lo elegido.
+
+
+@pytest.mark.parametrize("view", VIEWS)
+@pytest.mark.parametrize("hidden", ["sin activos", "sin coincidencias"])
+def test_a_notice_is_shown_although_there_is_no_table_beside_it(page, book, monkeypatch, view, hidden):
+    if hidden == "sin activos":
+        for sheet in app.ORDER_TIME_SHEETS:
+            for row in book.tabs[sheet][2:]:
+                row[1] = app.PAUSED_STATUS
+    at = page(view)
+    if hidden == "sin coincidencias":
+        next(item for item in at.text_input if item.label == "Buscar pedido").input("Nadie").run()
+    # Un guardado de Caso en pausa que falló cuando no había señal; lo elegido ahí sigue pendiente.
+    monkeypatch.setattr(app, "pending_change_count", lambda _: 1)
+    at.session_state["aligners_feedback"] = ([], ["001: Google no contestó."], "")
+    at.run()
+    assert not at.exception and ["001: Google no contestó." in item.value for item in at.error] == [True]
+    at.run()
+    assert not at.error
 
 
 @pytest.mark.parametrize("view", VIEWS)
@@ -326,11 +373,13 @@ def test_a_new_order_google_did_not_confirm_gets_one_instruction(page, book, mon
 
 @pytest.mark.parametrize("view", VIEWS)
 def test_the_table_returns_to_the_column_being_captured(page, book, monkeypatch, view):
-    columns, shown = [], []
+    columns, rows, tables, shown = [], [], [], []
     draw = aligners_grid.AgGrid
     monkeypatch.setattr(aligners_grid, "AgGrid", lambda grid, **options: (
         columns.append(options["gridOptions"]["context"].get("scrollToColumn")),
-        shown.append(re.sub("0x[0-9a-f]+", "", repr(options))), draw(grid, **options))[2])
+        rows.append(options["gridOptions"]["context"].get("scrollToId")),
+        tables.append(options["gridOptions"]["context"]["table"].split("|")[1]),
+        shown.append(re.sub("0x[0-9a-f]+", "", repr(options))), draw(grid, **options))[-1])
     at = page(view)
     browser(at, {"001": {"DETALLE COMENTARIOS": "Listo"}})
     at.session_state[editor_key(at)]["lastColumn"] = "DETALLE COMENTARIOS"
@@ -338,6 +387,8 @@ def test_the_table_returns_to_the_column_being_captured(page, book, monkeypatch,
     press_save(at)
     assert book.column(MAIN, "DETALLE COMENTARIOS", "001") == "Listo"
     assert columns[-1] == "DETALLE COMENTARIOS" and not any(columns[:-1])
+    assert rows[-1] == next(iter(row_key(at, "001").values())) and not any(rows[:-1])
+    assert tables[-1] == editor_key(at) and tables[-1] not in tables[:-1]  # Empieza limpia.
     # Si las opciones cambian en la primera edición, el navegador rehace las columnas y cierra la celda abierta.
     browser(at, {"002": {"DETALLE COMENTARIOS": "Otro"}})
     at.run()
