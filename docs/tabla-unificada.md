@@ -104,7 +104,8 @@ valida este permiso antes de escribir, además de bloquear los controles.
    seleccionar varios pedidos de producción.
 4. Buscar casos y Recibidos de Forms tienen sus propias pestañas.
    Las etapas de los pedidos permanecen juntas en Seguimiento.
-5. **Actualizar datos** vuelve a leer los pedidos y calcular el semáforo.
+5. **Actualizar datos** vuelve a leer los pedidos, los procesos y las respuestas de
+   Forms, y calcula el semáforo.
    La hora de consulta es visible. Los filtros y las acciones quedan bloqueados
    mientras hay celdas pendientes, para no perder cambios sin guardarlos.
 
@@ -393,11 +394,41 @@ la próxima fecha y la entrega estimada junto al semáforo.
 - Los pagos y la impresión se capturan con sus acciones, no editando sus fechas
   directamente en la cuadrícula. Se conservan autorización de anticipo,
   comprobantes, fechas automáticas, archivos S3 y bitácora de transiciones.
-- Se vuelven a leer los datos antes de guardar. Los conflictos detectados se
-  rechazan, y se actualizan sólo las celdas modificadas, identificadas por folio.
-- Sheets no ofrece una transacción entre las dos hojas. Una falla de red puede
-  dejar parte de un lote guardado o el status guardado sin su bitácora; la app
-  informa el fallo y recarga para revisar antes de reintentar.
+- Se vuelven a leer los datos antes de guardar y se actualizan sólo las celdas
+  modificadas, identificadas por folio. Un conflicto encontrado antes de empezar
+  rechaza todo el lote y los cambios siguen en la tabla: pulsa **Descartar
+  cambios**, revisa el pedido y vuelve a capturarlo. Si otra persona cambia un
+  pedido cuando el lote ya empezó, sólo ese se rechaza y los demás se guardan.
+- Un pedido sólo avanza desde la etapa que se ve en pantalla. Con una pantalla
+  vieja se avisa qué columna cambió, en vez de regresar la etapa.
+- Si Google falla a la mitad, el lote se detiene. El aviso dice qué se guardó,
+  qué falló y qué **no se intentó guardar**; esos cambios se capturan otra vez.
+- Si alguien borra, inserta u ordena renglones en Sheets mientras se guarda, la
+  app busca el folio, corrige el renglón y avisa cuáles pedidos conviene revisar.
+- `TIEMPOS_APARATOS` se lee antes de cambiar la etapa. Si no se puede leer, o le
+  falta el título del folio, `STATUS`, inicio o fin, no se guarda nada y se dice
+  cuál título corregir. Al cambiar de etapa se cierran todos los tiempos abiertos
+  de ese pedido. `ENVÍO DE ENCUESTA` no abre otro tiempo: queda anotado con quién
+  y cuándo en el registro que se cierra.
+- Sheets no ofrece una transacción entre las dos hojas. Si después de guardar la
+  etapa falla su registro de tiempo, la app lo dice: no captures otra vez la
+  etapa, el tiempo vuelve a contarse en la siguiente.
+- Recargar o cambiar de vista no corta un guardado que ya empezó.
+- El color de la celda es sólo un adorno: si Google no lo aplica, el dato quedó
+  guardado igual.
+
+### Pedido nuevo
+
+- El folio es `DDMMAAAA-NNN` y no se repite aunque dos personas guarden a la vez.
+  Tampoco se reutiliza el de un pedido borrado que sigue en `TIEMPOS_APARATOS`,
+  así que la numeración puede tener huecos.
+- Se usa el primer renglón sin folio, aparato, doctor, paciente ni otro dato de
+  alta. Un renglón que alguien captura a mano sin folio todavía no se toca.
+- Cuando `ESTATUS APARATOS` se llena, la app agrega 100 renglones. Revisa que los
+  nuevos tengan las listas y formatos de los demás, y que la fórmula de `FECHA
+  PARA ENTREGA` los incluya (su rango termina en un renglón fijo).
+- Si Google no contesta y no se sabe si quedó, vuelve a pulsar **Guardar nuevo
+  pedido** sin cambiar los datos: primero se busca ese pedido y no se duplica.
 
 ## Validación
 
