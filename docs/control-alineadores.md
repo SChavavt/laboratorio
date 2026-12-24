@@ -363,8 +363,12 @@ Usa el mismo registro que ARTTD JIMENA en app_v, para que almacén las vea igual
   `id_vendedor = ARTTDJIM01`, `Estado = 🟡 Pendiente`, `Fecha_Entrega` = hoy,
   destinatario en `Cliente` y dirección en `Direccion_Guia_Retorno`). Si faltan
   las columnas que app_v agrega (`TD_Leal_Etapa`, `Tipo_Venta`, crédito y
-  `Direccion_Guia_Retorno`) se crean al registrar. Reenviar la misma solicitud
-  tras un error de conexión reutiliza su ID, así que no se duplica.
+  `Direccion_Guia_Retorno`) se crean al registrar. Destinatario, folio e
+  indicaciones que empiezan con `=`, `+` o `-` se guardan como texto para que
+  Sheets no los tome por fórmula. Reenviar la misma solicitud tras un error de
+  conexión reutiliza su ID, así que no se duplica; también queda registrada, con
+  su aviso, si se cambia de vista a medio guardar. El formulario conserva lo
+  capturado al abrir Guías cargadas y aunque no se puedan leer las listas.
 - **⚡ Llenado rápido de la dirección** (arriba del formulario). Todo llena los
   campos del formulario para revisarlos antes de registrar; nada se registra solo:
   - **🔎 Cliente anterior**: se escribe el nombre y se elige. Salen los
@@ -373,13 +377,15 @@ Usa el mismo registro que ARTTD JIMENA en app_v, para que almacén las vea igual
     foráneas con guía, de cualquier vendedor. Hasta 3 direcciones distintas por
     destinatario, la más reciente primero, con la fecha del último envío. No hay
     hoja aparte: cada solicitud registrada aparece aquí la siguiente vez. El
-    nombre se muestra sin acentos para encontrarlo escribiendo «martinez».
+    nombre se muestra sin acentos para encontrarlo escribiendo «martinez»; dos
+    opciones que se verían iguales muestran también su C.P.
   - **📋 Pegar datos de envío**: el mensaje de WhatsApp o el correo tal como lo
     mandó el cliente. Reconoce datos con etiqueta (`CALLE:`, `NO. EXTERIOR:`,
     `NO. INTERIOR:`, `COLONIA:`, `C.P.:`, `Municipio / Alcaldía:`, `Tel`, `Cel`,
     `Correo`, `Referencias`, `Entre calles`…) y direcciones escritas de corrido.
     Si el texto trae los bloques `REMITENTE` y `DESTINATARIO` (formato de los
-    correos de guía) sólo se usa el destinatario.
+    correos de guía) sólo se usa el destinatario. El encabezado que agrega WhatsApp
+    al copiar varios mensajes (`[hora, fecha] contacto:`) se quita.
     En direcciones de Costa Rica, `Distrito` llena Colonia, `Cantón` llena
     Municipio (y Ciudad si no viene explícita) y `Provincia` llena Estado.
     Se conserva la lada `+506` y el contacto junto al correo o celular tiene
@@ -400,6 +406,10 @@ Usa el mismo registro que ARTTD JIMENA en app_v, para que almacén las vea igual
   Guía`) de ARTTD JIMENA y SCHAVA a las que almacén ya les cargó la guía, del
   último mes, en `data_pedidos` (En curso) y `datos_pedidos` (Histórico). Tiene
   filtros por quién solicitó, últimos 7 días, fecha o rango, y el botón para
-  abrir la guía.
+  abrir la guía. Si almacén subió varias, el botón abre la última y **Ver todas
+  las guías** las muestra una por una. Las solicitudes con el mismo folio,
+  destinatario y día se distinguen por la hora.
+- Las listas se releen cada 60 s, al registrar (sólo `data_pedidos`) y con
+  **🔄 Actualizar guías** (las dos hojas).
 - Arriba de las pestañas aparece el aviso de solicitudes con guía cargada en las
   últimas 12 h para `ARTTDJIM01`.

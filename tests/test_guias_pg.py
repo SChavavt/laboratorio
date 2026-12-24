@@ -1,9 +1,14 @@
 """Pruebas de Solicitudes de guía; no acceden a Sheets ni S3."""
 from datetime import date, datetime
 import sys
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 
+import gspread
 import pandas as pd
+import pytest
+import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import guias_pg as guides
@@ -42,6 +47,22 @@ def test_request_row_matches_what_app_v_saves_for_arttd_jimena():
     }
 
 
+def test_text_that_looks_like_a_formula_is_saved_as_text():
+    def saved(text):
+        return dict(zip([*ORDER_HEADERS, "RegistroCliente"], guides.build_guide_request_values(
+            [*ORDER_HEADERS, "RegistroCliente"], pedido_id="PED-1", hora_registro="2026-09-24 12:00:00",
+            cliente=text, folio_factura=text, comentario=text, direccion_guia="Nombre: X",
+            fecha_entrega=date(2026, 9, 24))))
+
+    typed = ("Cliente", "RegistroCliente", "Folio_Factura", "Comentario")
+    for text in ("- 2 cajas\n- Mandar por Estafeta", "= urgente", "+ 1 bolsa"):
+        row = saved(text)
+        assert [row[name] for name in typed] == [f"'{text}"] * 4
+        assert row["Fecha_Entrega"] == "2026-09-24" and row["Estado"] == "🟡 Pendiente"
+    # Lo demás queda igual que en app_v, también un folio con ceros.
+    assert [saved("00123")[name] for name in typed] == ["00123"] * 4
+
+
 def test_dhl_address_uses_app_v_labels_and_skips_empty_fields():
     assert guides.build_dhl_mexico_address_payload(ADDRESS) == "\n".join([
         "Nombre: JUAN MEJIA", "Calle y número: Av. Reforma 10", "Colonia: Centro",
@@ -68,6 +89,11 @@ def test_sheet_id_and_credentials_come_from_secrets():
     assert guides.configured_credentials_info(lab_only)["private_key"] == "a\nb"
     own = {"gsheets": {"google_credentials": "{}", "ventas_google_credentials": {"client_email": "v@x"}}}
     assert guides.configured_credentials_info(own) == {"client_email": "v@x"}
+
+
+def api_error(status):
+    body = {"error": {"code": status, "message": f"error {status}", "status": "X"}}
+    return gspread.exceptions.APIError(SimpleNamespace(status_code=status, text=str(body), json=lambda: body))
 
 
 class FakeWorksheet:
@@ -99,6 +125,37 @@ def test_append_is_skipped_when_the_same_id_was_already_written():
     assert worksheet.appended == []
     guides.append_row_with_confirmation(worksheet, ["PED-2", "x"], "PED-2", 0, base_delay=0)
     assert worksheet.appended == [["PED-2", "x"]]
+
+
+class RereadFails(FakeWorksheet):
+    """Google agrega el renglón y después no deja releer la columna de ID."""
+
+    def __init__(self, failure, **kwargs):
+        super().__init__(["ID_Pedido"], **kwargs)
+        self.failure = failure
+
+    def col_values(self, column):
+        if self.appended:
+            raise self.failure
+        return super().col_values(column)
+
+
+@pytest.mark.parametrize("failure", [
+    api_error(429), api_error(503), requests.exceptions.ReadTimeout("read timed out")])
+def test_answered_append_counts_as_saved_when_google_does_not_let_reread(failure):
+    worksheet = RereadFails(failure)
+    guides.append_row_with_confirmation(worksheet, ["PED-1", "x"], "PED-1", 0, base_delay=0)
+    assert worksheet.appended == [["PED-1", "x"]]
+
+
+def test_append_is_not_trusted_without_its_row_or_when_the_reread_does_not_show_it():
+    for worksheet in (RereadFails(api_error(503), updated_range=""), RereadFails(api_error(403))):
+        with pytest.raises(RuntimeError, match="No se pudo confirmar"):
+            guides.append_row_with_confirmation(worksheet, ["PED-1"], "PED-1", 0, base_delay=0)
+    lost = FakeWorksheet(["ID_Pedido"])
+    lost.append_row = lambda values, **_: {"updates": {"updatedRange": "'data_pedidos'!A5:C5"}}
+    with pytest.raises(RuntimeError, match="La escritura no se confirmó"):
+        guides.append_row_with_confirmation(lost, ["PED-1"], "PED-1", 0, base_delay=0)
 
 
 def test_shifted_append_is_moved_back_to_column_a():
@@ -152,6 +209,18 @@ def sources():
     return {guides.SHEET_PEDIDOS_OPERATIVOS: pedidos, guides.SHEET_PEDIDOS_HISTORICOS: viejo}
 
 
+@pytest.mark.parametrize("typed", ["2026-09-24T17:00:00Z", "2026-09-24 11:00-06:00", "2026-09-24T11:00:00.000-0600"])
+def test_one_time_with_zone_does_not_break_the_lists(typed):
+    book = sources()
+    orders = book[guides.SHEET_PEDIDOS_OPERATIVOS]
+    orders.loc[orders["ID_Pedido"].eq("PED-A"), "Hora_Registro"] = typed
+    dataset = guides.build_guides_dataset(book)
+    # Queda en hora de México y en su lugar, entre las demás.
+    assert dataset["ID_Pedido"].tolist() == ["PED-A", "PED-D", "PED-F", "PED-B", "PED-OLD"]
+    assert dataset.loc[0, "Hora_Registro_dt"] == datetime(2026, 9, 24, 11)
+    assert guides.recent_guides(dataset, now=NOW)["ID_Pedido"].tolist()[0] == "PED-A"
+
+
 def test_dataset_keeps_only_guide_requests_that_already_have_a_guide():
     dataset = guides.build_guides_dataset(sources())
     assert dataset["ID_Pedido"].tolist() == ["PED-D", "PED-A", "PED-F", "PED-B", "PED-OLD"]
@@ -159,6 +228,25 @@ def test_dataset_keeps_only_guide_requests_that_already_have_a_guide():
     assert first["Ultima_Guia"] == "https://b/g2.pdf" and first["Folio_O_ID"] == "PED-A"
     assert dataset.set_index("ID_Pedido").loc["PED-D", "Adjuntos_Guia"] == "https://b/g4.pdf"
     assert guides.guide_display_label(first) == "📋 PED-A – JUAN MEJIA – ARTTD JIMENA · 24/09/26"
+
+
+@pytest.mark.parametrize("cell, expected", [
+    ("https://b/g1.pdf, https://b/g2.pdf", ["https://b/g1.pdf", "https://b/g2.pdf"]),
+    ("https://b/g1.pdf, ", ["https://b/g1.pdf"]),
+    ("https://b/g1.pdf\nHTTPS://b/g2.pdf;https://b/g3.pdf",
+     ["https://b/g1.pdf", "HTTPS://b/g2.pdf", "https://b/g3.pdf"]),
+    ("https://b/Guia Lopez, Ana.pdf", ["https://b/Guia Lopez, Ana.pdf"]),
+    ("https://b/g1.pdf, https://b/g2.pdf, https://b/g1.pdf", ["https://b/g2.pdf", "https://b/g1.pdf"]),
+    ("guia1.pdf, guia2.pdf", ["guia1.pdf", "guia2.pdf"]),
+    (" , ", []),
+])
+def test_guide_cell_is_split_only_where_another_link_starts(cell, expected):
+    book = sources()
+    orders = book[guides.SHEET_PEDIDOS_OPERATIVOS]
+    orders.loc[orders["ID_Pedido"].eq("PED-A"), "Adjuntos_Guia"] = cell
+    row = guides.build_guides_dataset(book).set_index("ID_Pedido").loc["PED-A"]
+    assert row["Ultima_Guia"] == (expected[-1] if expected else "")
+    assert guides.split_guide_urls(row["URLs_Guia"]) == expected
 
 
 def test_notice_counts_recent_uncleared_guides_of_arttd_jimena():
@@ -350,7 +438,7 @@ def test_loaded_tab_lists_the_guide_and_its_link():
     at.run()
     assert not at.exception
     assert at.selectbox(key="guides_filter_vendor").value == "ARTTD JIMENA"
-    assert at.selectbox(key="guides_selected_order").value == "📋 PED-A – JUAN MEJIA – ARTTD JIMENA · 24/09/26"
+    assert at.selectbox(key="guides_selected_order").options == ["📋 PED-A – JUAN MEJIA – ARTTD JIMENA · 24/09/26"]
     # La primera tabla es la de solicitudes en espera, dentro del expander.
     table = at.dataframe[1].value
     assert list(table.columns) == list(guides.TABLE_COLUMNS.values())
@@ -430,10 +518,307 @@ def test_register_adds_missing_columns_and_writes_one_row(monkeypatch):
 
 def test_retry_of_same_request_reuses_the_order_id(monkeypatch):
     monkeypatch.setattr(guides.st, "session_state", {})
+    clock = [datetime(2026, 9, 24, 23, 59, 50)]
+    monkeypatch.setattr(guides, "app_now", lambda: clock[0])
+    request = {"folio_factura": "", "comentario": "", "direccion": ADDRESS, "fecha_entrega": clock[0].date()}
+    first, hour = guides.submission_identity_for(request)
+    assert hour == "2026-09-24 23:59:50" and guides.submission_identity_for(request) == (first, hour)
+    # Pasada la medianoche es la misma solicitud, con la hora en que de verdad se escribe.
+    clock[0] = datetime(2026, 9, 25, 0, 0, 30)
+    again = guides.submission_identity_for({**request, "fecha_entrega": clock[0].date()})
+    assert again == (first, "2026-09-25 00:00:30")
+    assert guides.submission_identity_for({**request, "comentario": "otro"})[0] != first
+
+
+# ---------------------------------------------------------------------------
+# La vista completa contra un libro en memoria
+# ---------------------------------------------------------------------------
+GUIA = "📋 Solicitudes de Guía"
+BOOK_HEADERS = [*ORDER_HEADERS, *(name for name in guides.REQUIRED_ORDER_HEADERS if name not in ORDER_HEADERS)]
+
+
+class BookSheet:
+    """Hoja en memoria; ``failures`` son las respuestas de las siguientes lecturas completas."""
+
+    def __init__(self):
+        self.values, self.reads, self.failures = [BOOK_HEADERS], 0, []
+
+    def add(self, pedido, hora="2026-09-24 09:00:00", **cells):
+        row = {"ID_Pedido": pedido, "Hora_Registro": hora, "Tipo_Envio": GUIA, "Cliente": "JUAN MEJIA",
+               "Vendedor_Registro": "ARTTD JIMENA", "id_vendedor": "ARTTDJIM01", **cells}
+        self.values = [*self.values, [row.get(name, "") for name in BOOK_HEADERS]]
+
+    def rows(self):
+        return [dict(zip(BOOK_HEADERS, row)) for row in self.values[1:]]
+
+    def get_all_values(self):
+        self.reads += 1
+        if self.failures:
+            raise self.failures.pop(0)
+        return [list(row) for row in self.values]
+
+    def row_values(self, number):
+        return list(self.values[number - 1])
+
+    def col_values(self, number):
+        return [row[number - 1] for row in self.values]
+
+    def append_row(self, values, **_):
+        self.values = [*self.values, list(values)]
+        return {"updates": {"updatedRange": f"'data_pedidos'!A{len(self.values)}:T{len(self.values)}"}}
+
+
+@pytest.fixture
+def book(monkeypatch):
+    sheets = {guides.SHEET_PEDIDOS_OPERATIVOS: BookSheet(), guides.SHEET_PEDIDOS_HISTORICOS: BookSheet()}
+    monkeypatch.setattr(guides, "get_worksheet", sheets.__getitem__)
+    monkeypatch.setattr(guides, "app_now", lambda: NOW)
+    monkeypatch.setattr(guides, "guide_browser_url", lambda url: url)
+    guides.st.cache_data.clear()
+    yield SimpleNamespace(current=sheets[guides.SHEET_PEDIDOS_OPERATIVOS],
+                          history=sheets[guides.SHEET_PEDIDOS_HISTORICOS])
+    guides.st.cache_data.clear()
+
+
+def open_guides(tab=None):
+    from streamlit.testing.v1 import AppTest
+
+    at = AppTest.from_string(f"""
+import sys
+sys.path.insert(0, {ROOT!r})
+import guias_pg as guides
+guides.render_embedded_workspace("Jime")
+""", default_timeout=15)
+    return on_tab(at, tab).run()
+
+
+def on_tab(at, tab):
+    """AppTest no recuerda la pestaña abierta: hay que decirla antes de cada ejecución."""
+    if tab:
+        at.session_state["guides_primary_tabs_Jime"] = tab
+    return at
+
+
+def button(at, label):
+    return next(item for item in at.button if item.label == label)
+
+
+def test_registering_rereads_only_the_sheet_it_changed(book):
+    at = open_guides()
+    assert (book.current.reads, book.history.reads) == (1, 1)
+    fill_address(at)
+    at.button(key="guides_submit_0").click().run()
+    assert not at.exception and len(book.current.rows()) == 1
+    assert any("Tienes 1 solicitud(es) en espera" in item.value for item in at.info)
+    assert (book.current.reads, book.history.reads) == (2, 1)
+
+    # El botón sí renueva las dos: el histórico también lo corrigen a mano.
+    book.history.add("PED-VIEJO", Adjuntos_Guia="https://b/g.pdf")
+    on_tab(at, guides.GUIDES_TAB_LOADED).run()
+    button(on_tab(at, guides.GUIDES_TAB_LOADED), "🔄 Actualizar guías").click().run()
+    assert (book.current.reads, book.history.reads) == (3, 2)
+    assert at.dataframe[1].value["Folio / ID"].tolist() == ["PED-VIEJO"]
+
+
+def test_registered_request_is_seen_at_once_by_every_session(book, monkeypatch):
+    assert guides.read_guides_sources()[guides.SHEET_PEDIDOS_OPERATIVOS].empty
+    monkeypatch.setattr(guides.st, "session_state", {})
+    guides.register_guide_request({"folio_factura": "", "comentario": "", "direccion": ADDRESS,
+                                   "fecha_entrega": NOW.date()})
+    # Quien recargó la página o usa otra computadora lee sin la marca de esa sesión.
+    waiting = guides.build_pending_dataset(guides.read_guides_sources())
+    assert waiting["Cliente"].tolist() == ["JUAN MEJIA"]
+
+
+def test_leaving_the_view_while_registering_still_tells_that_it_was_saved(book):
+    from streamlit.runtime.scriptrunner import get_script_run_ctx
+    from streamlit.runtime.scriptrunner_utils.script_requests import RerunData
+
+    append = book.current.append_row
+
+    def append_and_leave(values, **kwargs):
+        # La persona pulsa otra cosa a la mitad: Streamlit pide volver a correr la página.
+        get_script_run_ctx().script_requests.request_rerun(RerunData())
+        return append(values, **kwargs)
+
+    book.current.append_row = append_and_leave
+    at = open_guides()
+    fill_address(at)
+    at.button(key="guides_submit_0").click().run()
+    assert not at.exception and len(book.current.rows()) == 1
+    assert any("Solicitud de guía registrada para JUAN MEJIA" in item.value for item in at.success)
+    assert at.text_input(key="guides_nombre_1").value == ""  # no queda lista para registrarse otra vez
+
+
+def test_sending_the_same_form_again_while_it_is_being_saved_adds_one_row(book, monkeypatch):
+    monkeypatch.setattr(guides.st, "session_state", {})
+    append, arrived, google = book.current.append_row, threading.Event(), threading.Event()
+
+    def slow_append(values, **kwargs):
+        arrived.set()
+        google.wait(5)
+        return append(values, **kwargs)
+
+    book.current.append_row = slow_append
     request = {"folio_factura": "", "comentario": "", "direccion": ADDRESS, "fecha_entrega": NOW.date()}
-    first = guides.submission_identity_for(request)
-    assert guides.submission_identity_for(request) == first
-    assert guides.submission_identity_for({**request, "comentario": "otro"}) != first
+    first, second = (threading.Thread(target=guides.save_guide_request, args=(request, 0)) for _ in range(2))
+    first.start()
+    assert arrived.wait(5)
+    second.start()
+    second.join(0.3)  # alcanza a comprobar que el ID todavía no está en la hoja
+    google.set()
+    first.join(5), second.join(5)
+    assert len(book.current.rows()) == 1 and guides.st.session_state["guides_form_version"] == 1
+
+
+def test_failed_registration_is_explained_and_pressing_again_does_not_duplicate(book, monkeypatch):
+    monkeypatch.setattr(guides.time, "sleep", lambda seconds: None)
+    at = open_guides()
+    fill_address(at)
+    answers = [api_error(503)] * 5  # Google no contesta ninguna de las comprobaciones.
+    ids = book.current.col_values
+    book.current.col_values = lambda column: (_ for _ in ()).throw(answers.pop()) if answers else ids(column)
+    at.button(key="guides_submit_0").click().run()
+    assert not at.exception and book.current.rows() == []
+    assert "Google Sheets no contestó" in at.error[0].value and "APIError" not in at.error[0].value
+    assert at.text_input(key="guides_calle_numero_0").value == ADDRESS["calle_numero"]
+    at.button(key="guides_submit_0").click().run()
+    assert not at.error and [row["Cliente"] for row in book.current.rows()] == ["JUAN MEJIA"]
+
+
+def screen_texts(at):
+    return "\n".join(item.value for item in [
+        *at.error, *at.warning, *at.info, *at.success, *at.caption, *at.markdown, *at.subheader])
+
+
+@pytest.mark.parametrize("sheet", ["current", "history"])
+def test_failed_lists_do_not_take_away_the_form_nor_the_request(book, sheet):
+    at = open_guides()
+    fill_address(at)
+    guides.st.cache_data.clear()  # pasó más de un minuto llenando la solicitud
+    getattr(book, sheet).failures = [api_error(503), api_error(503)]
+    at.button(key="guides_submit_0").click().run()
+    # Las listas fallan antes y después de registrar: ni se pierde ni se deja de avisar.
+    assert not at.exception and [row["Cliente"] for row in book.current.rows()] == ["JUAN MEJIA"]
+    texts = screen_texts(at)
+    assert "Solicitud de guía registrada para JUAN MEJIA" in texts
+    assert "No se pudieron leer las listas de solicitudes. Google Sheets no contestó." in texts
+    assert "No se pudo leer la lista de clientes anteriores" in texts
+    assert "Todavía no hay clientes" not in texts and "APIError" not in texts
+
+
+def test_loaded_tab_says_it_could_not_read_and_offers_to_retry(book):
+    book.current.add("PED-A", Adjuntos_Guia="https://b/g1.pdf")
+    book.current.failures = [requests.exceptions.ReadTimeout("HTTPSConnectionPool")]
+    at = open_guides(guides.GUIDES_TAB_LOADED)
+    assert not at.exception and "No se pudo cargar la lista de guías. Google Sheets no contestó." in screen_texts(at)
+    # No haber leído no es lo mismo que no tener solicitudes.
+    assert "No hay solicitudes en espera" not in screen_texts(at) and not at.dataframe
+    button(on_tab(at, guides.GUIDES_TAB_LOADED), "🔄 Reintentar").click().run()
+    assert not at.error and at.dataframe[0].value["Destinatario"].tolist() == ["JUAN MEJIA"]
+
+
+def test_a_table_that_cannot_be_built_does_not_take_away_the_form(book, monkeypatch):
+    monkeypatch.setattr(guides, "build_pending_dataset", lambda sources: 1 / 0)
+    at = open_guides()
+    assert not at.exception and at.text_input(key="guides_nombre_0").value == ""
+    assert "No se pudieron leer las listas de solicitudes. Lo que escribiste sigue aquí" in screen_texts(at)
+
+
+def test_looking_at_loaded_guides_keeps_the_half_written_request(book):
+    at = open_guides()
+    fill_address(at)
+    at.text_area(key="guides_comentario_0").input("Mandar con seguro")
+    on_tab(at, guides.GUIDES_TAB_LOADED).run()
+    assert any(item.value == "📦 Solicitudes con guía cargada por almacén" for item in at.subheader)
+    on_tab(at, guides.GUIDES_TAB_REQUEST).run()
+    assert not at.exception
+    assert at.text_input(key="guides_calle_numero_0").value == ADDRESS["calle_numero"]
+    assert at.text_area(key="guides_comentario_0").value == "Mandar con seguro"
+
+
+def offered_guide(at):
+    return at.get("link_button")[0].proto.url
+
+
+def test_two_equal_requests_open_each_one_its_own_guide(book):
+    same = {"Folio_Factura": "F777", "Cliente": "DOS CAJAS"}
+    book.current.add("PED-20260924-AAAA1111", "2026-09-24 09:00:00", Adjuntos_Guia="https://b/caja1.pdf", **same)
+    book.current.add("PED-20260924-BBBB2222", "2026-09-24 10:30:00", Adjuntos_Guia="https://b/caja2.pdf", **same)
+    book.current.add("PED-20260924-CCCC3333", "2026-09-24 10:30:40", Adjuntos_Guia="https://b/caja3.pdf", **same)
+    book.current.add("PED-OTRA", "2026-09-24 08:00:00", Adjuntos_Guia="https://b/otra.pdf", Folio_Factura="F1")
+    at = open_guides(guides.GUIDES_TAB_LOADED)
+    picker = at.selectbox(key="guides_selected_order")
+    label = "📋 F777 – DOS CAJAS – ARTTD JIMENA · 24/09/26"
+    assert picker.options == [f"{label} · 10:30 · …CC3333", f"{label} · 10:30 · …BB2222", f"{label} · 09:00",
+                              "📋 F1 – JUAN MEJIA – ARTTD JIMENA · 24/09/26"]
+    opened = []
+    for option in range(4):
+        on_tab(at, guides.GUIDES_TAB_LOADED).selectbox(key="guides_selected_order").select_index(option).run()
+        opened.append(offered_guide(at))
+    assert opened == ["https://b/caja3.pdf", "https://b/caja2.pdf", "https://b/caja1.pdf", "https://b/otra.pdf"]
+
+
+def test_the_marked_request_stays_open_when_the_list_changes(book, monkeypatch):
+    # AppTest no marca renglones: igual que el navegador, la marca es un número guardado en la key.
+    marks, drawn, dataframe = {}, [], guides.st.dataframe
+
+    def table(data, key=None, on_select="ignore", **kwargs):
+        dataframe(data, key=key, on_select=on_select, **kwargs)
+        drawn.append(key)
+        return SimpleNamespace(selection=SimpleNamespace(rows=marks.get(key, [])))
+
+    monkeypatch.setattr(guides.st, "dataframe", table)
+    book.current.add("PED-A", "2026-09-24 09:00:00", Cliente="ANA", Adjuntos_Guia="https://b/ana.pdf")
+    book.current.add("PED-B", "2026-09-24 08:00:00", Cliente="BETO", Adjuntos_Guia="https://b/beto.pdf")
+    at = open_guides(guides.GUIDES_TAB_LOADED)
+
+    def mark(*rows):
+        marks[drawn[-1]] = list(rows)
+        on_tab(at, guides.GUIDES_TAB_LOADED).run()
+        return offered_guide(at)
+
+    assert offered_guide(at) == "https://b/ana.pdf" and mark(1) == "https://b/beto.pdf"
+    # Llega otra guía, igual a la elegida y más reciente: todos bajan un renglón.
+    book.current.add("PED-C", "2026-09-24 11:00:00", Cliente="CARLA", Adjuntos_Guia="https://b/carla.pdf")
+    guides.st.cache_data.clear()
+    on_tab(at, guides.GUIDES_TAB_LOADED).run()
+    assert not at.exception and offered_guide(at) == "https://b/beto.pdf"
+    # El selector se mueve aparte y volver a marcar el mismo renglón sí lo trae de regreso.
+    on_tab(at, guides.GUIDES_TAB_LOADED).selectbox(key="guides_selected_order").select_index(0).run()
+    assert offered_guide(at) == "https://b/carla.pdf"
+    assert mark(2) == "https://b/beto.pdf"
+
+
+def test_every_guide_of_a_request_can_be_opened(book):
+    book.current.add("PED-A", "2026-09-24 09:00:00", Adjuntos_Guia="https://b/caja1.pdf, https://b/caja2.pdf")
+    book.current.add("PED-B", "2026-09-24 08:00:00", Adjuntos_Guia="https://b/sola.pdf")
+    at = open_guides(guides.GUIDES_TAB_LOADED)
+    links = [(item.proto.label, item.proto.url) for item in at.get("link_button")]
+    assert links == [("📄 caja2.pdf", "https://b/caja2.pdf"),  # la última sigue siendo el botón principal
+                     ("📄 1. caja1.pdf", "https://b/caja1.pdf"), ("📄 2. caja2.pdf", "https://b/caja2.pdf")]
+    assert at.expander[1].label == "Ver todas las guías (2)"
+    on_tab(at, guides.GUIDES_TAB_LOADED).selectbox(key="guides_selected_order").select_index(1).run()
+    assert len(at.expander) == 1 and offered_guide(at) == "https://b/sola.pdf"
+
+
+def test_filters_without_requests_say_so(book):
+    book.current.add("PED-A", "2026-09-10 09:00:00", Adjuntos_Guia="https://b/g1.pdf")
+    at = open_guides(guides.GUIDES_TAB_LOADED)  # sólo se ven los últimos 7 días
+    assert not at.exception and "No hay solicitudes con los filtros seleccionados." in screen_texts(at)
+
+
+def test_two_saved_addresses_that_only_change_in_the_postal_code_can_be_chosen(book):
+    wrong = guides.build_dhl_mexico_address_payload({**ADDRESS, "codigo_postal": "06001"})
+    right = guides.build_dhl_mexico_address_payload(ADDRESS)
+    book.current.add("PED-1", "2026-09-24 09:00:00", Direccion_Guia_Retorno=wrong)
+    book.current.add("PED-2", "2026-09-24 09:20:00", Direccion_Guia_Retorno=right)
+    at = open_guides()
+    picker = at.selectbox(key="guides_saved_client_0")
+    label = "JUAN MEJIA — Av. Reforma 10 · CDMX, CDMX — último envío 24/09/26"
+    assert picker.options == [f"{label} — C.P. 06000", f"{label} — C.P. 06001"]
+    picker.select_index(0).run()
+    assert at.text_input(key="guides_codigo_postal_0").value == "06000"
 
 
 CORREO_GUIA = """REMITENTE
@@ -524,8 +909,6 @@ def test_pasted_email_fills_the_recipient_and_replaces_another_client():
 
 
 def test_reading_files_fills_folio_and_address(monkeypatch):
-    from types import SimpleNamespace
-
     from pdf_prueba import factura_pdf
 
     # AppTest no sube archivos: se prueba el botón con la función que llama.
