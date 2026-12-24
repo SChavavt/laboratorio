@@ -33,7 +33,7 @@ import forms_notices
 import order_detail
 from order_activity import (LAST_EDIT_COLUMN, ORDER_MODES, RECENT_FIRST, URGENT_FIRST,
                             ACTIVITY_ORDER_VERSION, edit_timestamp, initialize_recent_order,
-                            latest_history_activity, prepare_activity_column, recent_first,
+                            latest_history_activity, prepare_activity_column, recent_first, reserve_log_id,
                             serialized_order_write, with_history_activity)
 import case_invoices
 import case_search
@@ -2222,10 +2222,8 @@ def save_error_text(exc: BaseException) -> str:
 
 
 def get_next_log_id(values: list[list[str]]) -> int:
-    if len(values) <= 1:
-        return 1
-    headers = values[0]
-    position = get_header_position(headers, "ID_LOG")
+    """Siguiente ID_LOG de la bitácora activa; dos personas que guardan a la vez no reciben el mismo."""
+    position = get_header_position(values[0], "ID_LOG") if values else None
     if position is None:
         return 1
     identifiers = []
@@ -2235,7 +2233,7 @@ def get_next_log_id(values: list[list[str]]) -> int:
             identifiers.append(int(float(value)))
         except (TypeError, ValueError):
             continue
-    return max(identifiers, default=0) + 1
+    return reserve_log_id(current_times_sheet(), max(identifiers, default=0))
 
 
 def read_times_log() -> list[list[str]]:

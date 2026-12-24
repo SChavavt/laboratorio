@@ -1,5 +1,6 @@
 """Guardado de Alineadores cuando Google falla, alguien mueve renglones o se pierde la respuesta."""
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -7,6 +8,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import alineadores_pg as app
 import google_access
+import order_activity
 from libro_falso import LOST, Book, api_error
 
 
@@ -48,6 +50,7 @@ def book(monkeypatch):
     monkeypatch.setattr(app, "configured_spreadsheet_id", lambda: "prueba")
     monkeypatch.setattr(app, "read_process_definitions", definitions)
     monkeypatch.setattr(google_access.time, "sleep", lambda _: None)
+    order_activity._last_log_ids.clear()
     caches = [app.get_worksheet, app.read_order_values, app.read_times_values, app._ensure_times_headers]
     for cache in caches:
         cache.clear()
@@ -276,6 +279,27 @@ def test_batch_stops_when_google_fails_and_names_what_is_missing(book, sheet, sk
     assert errors[0].startswith(f"{ORDERS[skip]}: Google Sheets no contestó")
     assert errors[1].startswith("No se intentó guardar: " + ", ".join(ORDERS[skip + 1:]) + ".")
     assert "aligners_snapshot" not in app.st.session_state
+
+
+def test_two_stages_saved_at_once_get_their_own_log_number(book, monkeypatch):
+    source, read = table(), app.read_times_log
+    meet = threading.Barrier(2, timeout=5)
+
+    def read_together():
+        values = read()
+        meet.wait()
+        return values
+
+    monkeypatch.setattr(app, "read_times_log", read_together)
+
+    def save_one(identifier):
+        edited = source.copy()
+        edited.loc[edited[app.ID_COLUMN] == identifier, app.STATUS_COLUMN] = SECOND
+        app.save_workbench_changes(source, source, edited, "Jime", definitions())
+
+    people = [threading.Thread(target=save_one, args=(identifier,)) for identifier in ("001", "002")]
+    [person.start() for person in people], [person.join() for person in people]
+    assert sorted(row[0] for row in book.tabs[LOG][1:]) == ["1", "2", "3", "4", "5", "6"]
 
 
 INTERRUPTED = '''
