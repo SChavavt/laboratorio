@@ -132,6 +132,19 @@ def clear_drafts(namespace):
     st.session_state[key] = st.session_state.get(key, 0) + 1
 
 
+def keep_unsaved(namespace, identifier, saved):
+    """Tras guardar la ficha queda pendiente sólo lo que se escribió mientras se guardaba.
+
+    El navegador entrega esos campos después de esta corrida: el borrador debe seguir
+    existiendo, con lo guardado como nueva base, para poder anotarlos.
+    """
+    draft = st.session_state.get(draft_key(namespace), {}).get(identifier)
+    clear_drafts(namespace)
+    if draft:
+        st.session_state[draft_key(namespace)] = {
+            identifier: {"baseline": {**draft["baseline"], **saved}, "changes": {}}}
+
+
 def rows_with_drafts(selected, namespace, id_column):
     """Uncheck no pierde el formulario que todavía tiene cambios sin guardar."""
     rows = selected.to_dict("records")
@@ -287,7 +300,7 @@ def render_editor(row, *, namespace, id_column, columns, catalog, labels,
                   now=datetime.now, blocked=False, multiple=(), primary=(),
                   multi_codecs=None, required=(), constrained=(), extra=None, hints=None,
                   automatic_time_columns=(), expanded_catalog=None, readonly=(), section_extras=None,
-                  view_only=False):
+                  view_only=False, on_discard=None):
     """Devuelve baseline/delta sólo al pulsar Guardar; cada campo conserva su nombre real.
 
     ``extra`` dibuja secciones propias de la vista sobre el mismo borrador, antes
@@ -470,7 +483,7 @@ def render_editor(row, *, namespace, id_column, columns, catalog, labels,
     submitted = save.button("💾 Guardar este pedido", key=f"detail_save_{token}", type="primary",
                             disabled=blocked or not changed, use_container_width=True)
     discard.button("↩️ Descartar esta edición", key=f"detail_discard_{token}", disabled=not changed,
-                   use_container_width=True, on_click=clear_drafts, args=(namespace,))
+                   use_container_width=True, on_click=on_discard or clear_drafts, args=() if on_discard else (namespace,))
     count.caption(f"{len(draft['changes'])} campos con cambios" if changed
                   else "Sin cambios pendientes. Si acabas de escribir, pulsa Enter o toca fuera del cuadro.")
     if submitted:

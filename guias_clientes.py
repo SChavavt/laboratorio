@@ -75,6 +75,9 @@ def _parse_payload_cached(text: str) -> tuple[tuple[str, str], ...]:
         key = PAYLOAD_LABELS.get(normalizar(label))
         if separator and key and value.strip() and key not in address:
             address[key] = value.strip()
+        elif line.strip() and "referencias" in address:
+            # Es el último campo y el único de varios renglones.
+            address["referencias"] += f"\n{line.strip()}"
     if not address:
         # Dirección escrita a mano antes de que existieran los campos DHL.
         address = dict(leer_texto(text).direccion)

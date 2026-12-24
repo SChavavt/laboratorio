@@ -283,6 +283,11 @@ def build_aligners_grid_options(
             "filter": False,
             "cellDataType": False,
         },
+        # Guardar vuelve a crear la tabla: regresa a la columna que se estaba capturando.
+        "onGridReady": JsCode("""function(params) {
+            const column = params.context.scrollToColumn;
+            if (column) [0, 250].forEach(wait => setTimeout(() => params.api.ensureColumnVisible(column, 'middle'), wait));
+        }"""),
         "rowHeight": 36,
         "headerHeight": 42,
         "animateRows": False,

@@ -466,6 +466,20 @@ def test_draft_survives_uncheck_and_failed_save_and_can_be_discarded():
     assert at.session_state['demo_rows'][1]['VENDEDOR'] == 'JIMENA'
 
 
+def test_what_was_typed_while_the_card_was_saving_is_still_pending(monkeypatch):
+    state = {'order_detail_drafts_demo': {
+        '001': {'baseline': {'VENDEDOR': 'JIMENA', 'NOMBRE PACIENTE': 'Ana'}, 'changes': {'VENDEDOR': 'MICHELLE'}},
+        '002': {'baseline': {'VENDEDOR': 'JIMENA'}, 'changes': {}}}}
+    monkeypatch.setattr(detail.st, 'session_state', state)
+    detail.keep_unsaved('demo', '001', {'VENDEDOR': 'MICHELLE'})
+    assert detail.pending_count('demo') == 0
+    # El borrador sigue ahí para anotar lo que el navegador entrega en la corrida siguiente.
+    draft = state['order_detail_drafts_demo']['001']
+    assert draft == {'baseline': {'VENDEDOR': 'MICHELLE', 'NOMBRE PACIENTE': 'Ana'}, 'changes': {}}
+    draft['changes']['NOMBRE PACIENTE'] = 'Beto'
+    assert detail.pending_count('demo') == 1
+
+
 def test_card_shows_stage_and_signal_once_without_fixed_texts():
     at = apparatus_app()
     assert not at.exception

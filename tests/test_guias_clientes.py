@@ -30,6 +30,8 @@ def test_payload_de_app_v_y_de_esta_vista_se_lee_de_regreso():
     assert parse_address_payload(payload(interior="3B", referencias="Portón negro")) == {
         key: value for key, value in {**HILDA, "interior": "3B", "referencias": "Portón negro"}.items() if value
     }
+    varios = parse_address_payload(payload(referencias="Casa azul\nPortón: el del fondo"))
+    assert varios["referencias"] == "Casa azul\nPortón: el del fondo"
     # Dirección escrita a mano (antes de los campos DHL): se interpreta como texto.
     libre = parse_address_payload("Calle Morelos 45, Col. Centro, C.P. 64000, Monterrey, NL. Tel 8123456789")
     assert (libre["calle_numero"], libre["codigo_postal"], libre["telefono"]) == (

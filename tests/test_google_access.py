@@ -28,6 +28,7 @@ class Book:
         self.rows = [list(row) for row in rows]
         self.before = []  # Lo que ocurre en la hoja justo antes de cada escritura.
         self.reads = self.writes = 0
+        self.text_columns = set()  # Con formato de texto: guardan lo que llega, sin interpretarlo.
         self.reply = lambda data: data
 
     def values_update(self, range_name, params, body):
@@ -47,7 +48,7 @@ class Book:
             for column, value in enumerate(values, start=left):
                 line.extend([""] * (column - len(line)))
                 if value is not None:
-                    line[column - 1] = value.removeprefix("'")
+                    line[column - 1] = value if column in self.text_columns else value.removeprefix("'")
             shown.append(line[left - 1:left - 1 + len(values)])
         assert params["includeValuesInResponse"] == "true"
         return self.reply({"updatedData": {"values": shown}})
@@ -99,6 +100,53 @@ def test_row_moved_between_read_and_write_is_corrected_and_reported(move, landed
     assert found[landed] == next(row[1:] for row in ROWS if row[0] == landed)
     assert book.rows[row_number - 1][0] == "002"
     assert "002" in warning and landed in warning
+
+
+@pytest.mark.parametrize("failure", [api_error(503), requests.exceptions.ConnectionError("x")])
+def test_returning_the_values_of_the_other_order_is_tried_again(failure):
+    book = Book(ROWS)
+    # Falla la devolución, y antes del siguiente intento alguien vuelve a mover renglones.
+    book.before = [lambda rows: rows.pop(2), failure]
+    assert "003" in save(book)[1]
+    assert book.rows[2:] == [["002", "NUEVO", "Dos"], ["003", "C", "Tres"]]
+
+
+def test_rows_moved_twice_never_leave_a_third_order_unnamed():
+    book = Book([*ROWS, ["004", "D", "Cuatro"]])
+    book.before = [lambda rows: rows.pop(2), lambda rows: rows.pop(2)]
+    with pytest.raises(RowChanged, match="002 quedó en 003.*Revisa también 004"):
+        save(book)
+    assert ["004", "D", "Cuatro"] in book.rows
+
+
+def test_lost_reply_when_rows_moved_corrects_the_other_order():
+    book = Book(ROWS)
+    book.before = [lambda rows: rows.pop(2)]
+    replies = [requests.exceptions.ReadTimeout("x")]
+
+    def lost_once(data):
+        if replies:
+            raise replies.pop()
+        return data
+
+    book.reply = lost_once
+    row_number, warning = save(book, was_saved=lambda row: row[1:2] == ["NUEVO"])
+    assert (row_number, book.rows[2:]) == (3, [["002", "NUEVO", "Dos"], ["003", "C", "Tres"]])
+    assert "003" in warning
+
+
+@pytest.mark.parametrize("second_write", [None, api_error(429)])
+def test_apostrophe_never_stays_visible_in_a_text_cell(second_write):
+    """En una celda con formato de texto Google guarda el apóstrofo como una letra más."""
+    book = Book(ROWS)
+    book.text_columns = {3}
+    book.before = [lambda rows: None, second_write or (lambda rows: None)]
+    assert save(book, {2: "NUEVO", 3: "'3/7"}) == (4, "")
+    assert book.rows[3] == ["002", "NUEVO", "3/7" if second_write is None else "'3/7"]
+    book.text_columns = set()
+    book.writes = 0
+    assert save(book, {2: "OTRO", 3: "'5/8"}) == (4, "")
+    assert book.rows[3] == ["002", "OTRO", "5/8"] and book.writes == 1
 
 
 def test_change_that_lands_on_a_blank_row_is_cleared():

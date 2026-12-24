@@ -308,6 +308,7 @@ def build_grid_options(grid, *, editable, automatic, stage_options, select_optio
                         if (!target && node.data && node.data['Columna 1'] === scrollToId) target = node;
                     });
                     if (target) params.api.ensureIndexVisible(target.rowIndex, 'middle');
+                    if (params.context.scrollToColumn) params.api.ensureColumnVisible(params.context.scrollToColumn, 'middle');
                 };
                 setTimeout(scrollToRow, 0);
                 setTimeout(scrollToRow, 250);

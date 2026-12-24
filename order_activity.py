@@ -33,6 +33,26 @@ def serialized_order_write(function):
     return save
 
 
+# Aquí y no en lab_pg.py: Streamlit vuelve a crear las variables de lab_pg en cada
+# recarga y no las comparte entre personas.
+_stage_locks: dict[str, Lock] = {}
+# Altas sin confirmar que Google aún podría aplicar: {renglón: (folio, hasta cuándo se aparta)}.
+unconfirmed_orders: dict[int, tuple[str, float]] = {}
+UNCONFIRMED_ORDER_SECONDS = 600
+
+
+def one_stage_at_a_time(function):
+    """Un pedido no avanza otra vez hasta que su etapa anterior tenga su registro de tiempo.
+
+    Va por DENTRO de ``uninterrupted``. Sólo espera quien cambia ese mismo pedido.
+    """
+    @wraps(function)
+    def run(*, identifier, **kwargs):
+        with _stage_locks.setdefault(str(identifier).strip(), Lock()):
+            return function(identifier=identifier, **kwargs)
+    return run
+
+
 def reserve_log_id(history: str, last_id: int) -> int:
     """Siguiente ID_LOG de una bitácora sin repetirlo entre dos guardados a la vez.
 

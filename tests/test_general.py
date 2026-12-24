@@ -281,7 +281,10 @@ def test_pending_general_edits_lock_filters_and_can_be_discarded():
     assert not at.exception
     assert at.selectbox(key="general_origin_filter").disabled
     assert at.button(key="general_refresh").disabled
+    # Quitar pestañas vuelve a montar la tabla y borraría lo editado.
+    assert at.toggle(key=app.GENERAL_HIDE_TOGGLE_KEY).disabled
     at.button(key="general_aligners_discard").click().run()
     assert not at.exception
+    assert not at.toggle(key=app.GENERAL_HIDE_TOGGLE_KEY).disabled
     assert not at.selectbox(key="general_origin_filter").disabled
     assert at.session_state["sheets"][app.SHEET_POLANCO].values[2][4] == "Beto"

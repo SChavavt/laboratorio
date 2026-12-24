@@ -46,6 +46,10 @@ class ExtraPaused(RuntimeError):
     """Google no contestó hace un momento: la campana espera a su siguiente ciclo."""
 
 
+class TabMissing(gspread.WorksheetNotFound):
+    """La pestaña estaba en este libro y ya no: la renombraron o la borraron."""
+
+
 class Workbook(gspread.Spreadsheet):
     """Libro que aprovecha la lista de pestañas que acaba de bajar.
 
@@ -59,13 +63,17 @@ class Workbook(gspread.Spreadsheet):
         if params is None:
             self._tabs = (time.monotonic(), {sheet["properties"]["title"]: sheet["properties"]
                                              for sheet in metadata["sheets"]})
+            self._seen = getattr(self, "_seen", set()) | set(self._tabs[1])
         return metadata
 
     def worksheet(self, title):
         read_at, tabs = self._tabs
         if title in tabs and time.monotonic() - read_at < TABS_SECONDS:
             return gspread.Worksheet(self, dict(tabs[title]))
-        return super().worksheet(title)
+        try:
+            return super().worksheet(title)
+        except gspread.WorksheetNotFound as exc:
+            raise TabMissing(title) if title in self._seen else exc
 
 
 # ==============================
@@ -269,7 +277,20 @@ def send_cells(worksheet, updates: list[Cell], option: str = "USER_ENTERED") -> 
     if not isinstance(data, dict):
         return None
     rows = data.get("values") or []
-    return lambda row, column: _cell_text(rows[row - top] if row - top < len(rows) else [], column - left + 1)
+
+    def shown(row: int, column: int) -> str:
+        return _cell_text(rows[row - top] if row - top < len(rows) else [], column - left + 1)
+
+    # En una celda con formato de texto el apóstrofo sí se guarda y se ve: ahí se escribe tal cual.
+    literal = [Cell(cell.row, cell.col, cell.value[1:]) for cell in updates
+               if option == "USER_ENTERED" and str(cell.value or "")[:1] == "'"
+               and shown(cell.row, cell.col) == cell.value.strip()]
+    if literal:
+        try:
+            send_cells(worksheet, literal, "RAW")
+        except Exception:
+            pass  # El cambio ya quedó guardado; sólo sobra el apóstrofo.
+    return shown
 
 
 def _send_row(worksheet, row_number: int, cells: dict[int, Any], key: dict[int, str],
@@ -323,8 +344,18 @@ def write_row(
         return rows[0]
 
     def saved_after_all() -> bool:
-        rows = _rows_with_key(fresh := worksheet.get_all_values(), key, first_row)
-        return len(rows) == 1 and was_saved(fresh[rows[0] - 1])
+        fresh = worksheet.get_all_values()
+        rows = _rows_with_key(fresh, key, first_row)
+        if len(rows) != 1 or was_saved(fresh[rows[0] - 1]):
+            return len(rows) == 1
+        # Si alguien movió renglones, el cambio pudo caer en el pedido que ahora está en ese renglón.
+        there = fresh[state["row"] - 1] if state["row"] <= len(fresh) else []
+        landed = {position: _cell_text(there, position) for position in key}
+        same = _rows_with_key(values, landed, first_row) if any(landed.values()) else []
+        before = values[same[0] - 1] if len(same) == 1 else []
+        if was_saved(there) and any(_cell_text(there, column) != _cell_text(before, column) for column in cells):
+            state["landed"] = landed
+        return "landed" in state
 
     for turn in range(3):
         state = {"row": row_number, "first": turn == 0}
@@ -335,14 +366,15 @@ def write_row(
             state["first"] = False
             return _send_row(worksheet, state["row"], cells, key, list(header_cells), option)
 
-        landed = confirmed_request(send, saved_after_all, retries=retries)
+        landed = confirmed_request(send, saved_after_all, retries=retries) or state.get("landed")
         row_number = state["row"]
         if landed is None or all(landed[position] == text.strip() for position, text in key.items()):
             return row_number, warning
         other = next(iter(landed.values()), "")
         give_back(worksheet, row_number, cells, landed, values, first_row, name)
         warning = (f"Alguien movió renglones en la hoja mientras se guardaba {name}. "
-                   f"El cambio cayó un momento en {other or 'un renglón vacío'} y se corrigió; revisa los dos.")
+                   f"El cambio cayó un momento en {other or 'un renglón vacío'} y se le devolvió lo que tenía "
+                   "antes; revisa los dos.")
     raise RowChanged(f"Los renglones de la hoja se están moviendo y {name} no se guardó. Vuelve a intentar.")
 
 
@@ -358,11 +390,36 @@ def give_back(worksheet, row_number: int, cells: dict[int, Any], landed: dict[in
                f"{other or 'un renglón vacío'} (renglón {row_number}). Revisa los dos en Google Sheets.")
     if previous is None:
         raise RowChanged(problem)
-    restored = {position: _restorable(_cell_text(previous, position)) for position in cells}
-    try:
-        again = run_gsheets_request(
-            lambda: _send_row(worksheet, row_number, restored, landed, [], "USER_ENTERED"))
-    except Exception as exc:
-        raise RowChanged(problem) from exc
-    if again is not None and again != landed:
-        raise RowChanged(problem)
+    before = {position: _cell_text(previous, position) for position in cells}
+    restored = {position: _restorable(text) for position, text in before.items()}
+    started, shown = time.monotonic(), None
+    for turn in range(3):
+        try:
+            if turn and any(landed.values()):  # Repetir es seguro, pero el pedido pudo moverse otra vez.
+                rows = _rows_with_key(worksheet.get_all_values(), landed, first_row)
+                if len(rows) != 1:
+                    raise RowChanged(problem)
+                row_number = rows[0]
+            shown = run_gsheets_request(
+                lambda: _send_row(worksheet, row_number, restored, {**before, **landed}, [], "USER_ENTERED"))
+            break
+        except Exception as exc:
+            # Se corrige con el candado de todos tomado: no se insiste si Google tarda.
+            if turn == 2 or not _is_service_failure(exc) or time.monotonic() - started > 10:
+                raise RowChanged(problem) from exc
+            time.sleep(1)
+    if shown is None:
+        return
+    again = {position: shown[position] for position in landed}
+    if again != landed:
+        # Se movió otra vez y lo de ``landed`` cayó sobre un tercero: también se le regresa lo suyo.
+        give_back(worksheet, row_number, cells, again, values, first_row, name)
+        raise RowChanged(f"{problem} Revisa también {next(iter(again.values()), '') or 'el renglón vacío de al lado'}.")
+    # Lo que Sheets volvió a interpretar («1-6» o «5 de enero» son fechas) se devuelve como texto.
+    changed = {position: text for position, text in before.items()
+               if shown[position] != text and not re.match(r"\d{1,2}/\d{1,2}/\d{4}", text)}
+    if changed:
+        try:
+            run_gsheets_request(lambda: _send_row(worksheet, row_number, changed, landed, [], "RAW"))
+        except Exception as exc:
+            raise RowChanged(problem) from exc

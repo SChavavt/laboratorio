@@ -1,9 +1,13 @@
 """Eventos pequeños y selección explícita para las dos mesas de trabajo."""
 from functools import lru_cache
 from pathlib import Path
+import time
 
 import pandas as pd
+import streamlit as st
 from st_aggrid import JsCode
+
+from save_guard import SAVING_VEIL
 
 MANUAL_STAGE_FIELD = "__manualStageTarget"
 # El editor de una línea pega los renglones de un comentario; éste los conserva y,
@@ -37,10 +41,23 @@ COLLECT_ROWS = JsCode("""function(params) {
     });
     const activeId = event.type === 'cellValueChanged' && event.colDef.field === 'SELECCIONAR'
         && event.newValue === true ? String(event.data[idColumn]) : null;
-    return {editedRows: Object.values(state.edits), selectedIds, activeId,
+    if (event.type === 'cellValueChanged') state.lastColumn = event.colDef.field;
+    return {editedRows: Object.values(state.edits), selectedIds, activeId, lastColumn: state.lastColumn,
         sequence: ++state.sequence,
         columnOrder: api.getColumnState().map(column => column.colId).filter(Boolean)};
 }""")
+
+
+def pressed_with_last_cell(pressed, key, rerun):
+    """En el celular la última celda escrita llega justo después de pulsar Guardar: se guarda en la
+    corrida siguiente, que ya la trae."""
+    # Con hora: si esa corrida no llegara, un toque viejo no debe guardar más tarde por su cuenta.
+    before = time.monotonic() - st.session_state.pop(key, float("-inf")) < 30
+    if pressed:
+        st.session_state[key] = time.monotonic()
+        st.markdown(SAVING_VEIL, unsafe_allow_html=True)
+        rerun()
+    return before
 
 
 def response_frame(grid, response, id_column):
@@ -64,6 +81,7 @@ def response_frame(grid, response, id_column):
     if response.get("selectedIds") is not None and "SELECCIONAR" in edited:
         edited["SELECCIONAR"] = edited[id_column].astype(str).isin(response["selectedIds"])
     edited.attrs["activeId"] = response.get("activeId")
+    edited.attrs["lastColumn"] = response.get("lastColumn")
     edited.attrs["manualStageTargets"] = manual_targets
     return edited.reindex(columns=grid.columns)
 

@@ -188,6 +188,7 @@ def book(monkeypatch):
     monkeypatch.setattr(google_access.time, "sleep", waits.append)
     made.waits = waits
     order_activity._last_log_ids.clear()
+    order_activity.unconfirmed_orders.clear()
     app.st.cache_data.clear()
     yield made
     app.st.cache_data.clear()
@@ -360,6 +361,64 @@ def test_stage_saved_without_its_time_is_told_as_it_is(book, monkeypatch):
     assert "sí quedó en EN PLANEACIÓN" in shown[0] and "registro de tiempo" in shown[0]
 
 
+def test_lost_reply_is_recognized_although_sheets_drops_the_last_zero(book, monkeypatch):
+    typed = Book.typed
+    monkeypatch.setattr(Book, "typed", staticmethod(
+        lambda value, option: value[:-1] if re.fullmatch(r"\d+\.\d0", str(value)) else typed(value, option)))
+    book.rows[TIEMPOS][2] = log(2, "002", FECHA_INICIO="2026-12-24", HORA_INICIO="07:30:00")
+    book.lose = [("write", TIEMPOS)]
+    assert advance(book, "002", "EN PLANEACIÓN")
+    assert book.all("002", TIEMPOS)[0]["DURACION_HORAS"] == "2.5" and open_stages(book, "002") == ["EN PLANEACIÓN"]
+
+
+def test_the_same_order_never_ends_with_two_open_times(book):
+    """Mientras el registro de tiempo espera a Google, otra persona ya ve la etapa nueva y avanza."""
+    second = threading.Thread(target=lambda: advance(book, "002", "PULIDO (EN CONFECCIÓN)", manual_stage=True))
+
+    def advance_again(_):
+        second.start()
+        second.join(.3)
+        assert second.is_alive()
+
+    book.plan["append", TIEMPOS] = [advance_again]
+    assert advance(book, "002", "EN PLANEACIÓN")
+    second.join(5)
+    assert book.find("002")["STATUS"] == "PULIDO (EN CONFECCIÓN)"
+    assert open_stages(book, "002") == ["PULIDO (EN CONFECCIÓN)"]
+
+
+def test_a_comment_whose_column_was_renamed_is_told_although_the_stage_was_saved(book):
+    original = pd.DataFrame([book.find("002")])
+    edited = original.assign(**{"STATUS": "EN PLANEACIÓN", "DETALLE COMENTARIOS": "Falta STL"})
+    book.plan["read", ESTATUS] = [lambda rows: rows[1].__setitem__(5, "NOTAS")]  # Después de abrir la tabla.
+    saved, errors = app.save_workbench_changes(original, edited, "Jime")
+    assert saved == ["002"] and book.find("002")["STATUS"] == "EN PLANEACIÓN"
+    notes = " ".join([*errors, *app.st.session_state.get("status_change_notes", [])])
+    assert "No se guardó DETALLE COMENTARIOS" in notes
+
+
+def test_repeated_time_title_is_named_before_touching_the_stage(book, monkeypatch):
+    shown = []
+    monkeypatch.setattr(app.st, "error", shown.append)
+    # Una copia vacía haría parecer abiertos todos los tiempos cerrados.
+    end = app.TIEMPOS_HEADERS.index("FECHA_FIN")
+    for number, row in enumerate(book.rows[TIEMPOS]):
+        row.insert(end, "" if number else "FECHA_FIN")
+    before = [list(row) for row in book.rows[TIEMPOS]]
+    assert not advance(book, "002", "EN PLANEACIÓN")
+    assert "repetido el título FECHA_FIN" in shown[0] and book.rows[TIEMPOS] == before
+    assert book.find("002")["STATUS"] == "REVISIÓN DE ARCHIVOS"
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("9999-12-31", None), ("0226-01-01", None), ("2026-12-20T16:00:00Z", datetime(2026, 12, 20, 10)),
+    ("2026-12-20", datetime(2026, 12, 20))])
+def test_an_absurd_date_only_leaves_its_own_order_without_time(value, expected):
+    import alineadores_pg
+    assert app.parse_start_datetime(value, "") == expected
+    assert alineadores_pg.parse_start_datetime(value, "") == expected
+
+
 @pytest.mark.parametrize("title", ["FECHA_FIN ", "Fecha_fin"])
 def test_small_title_differences_do_not_open_two_times(book, title):
     book.rows[TIEMPOS][0] = [title if name == "FECHA_FIN" else name for name in app.TIEMPOS_HEADERS]
@@ -496,7 +555,7 @@ def test_new_order_never_takes_the_folio_or_row_of_another(book, new_order):
     # 001 se borró de la tabla pero su historial sigue; y alguien captura a mano sin folio todavía.
     book.rows[TIEMPOS].append(log(9, "24122026-001"))
     by_hand = order("", status="", patient="Escrito a mano", APARATO="")
-    book.rows[ESTATUS].append(by_hand)
+    book.rows[ESTATUS].append(list(by_hand))
     new_order()
     assert book.rows[ESTATUS][6] == by_hand
     assert book.find("24122026-002")["NOMBRE PACIENTE"] == "Nuevo"
@@ -553,6 +612,63 @@ def test_row_inserted_by_hand_never_loses_the_order_below(book, new_order):
     assert book.find("004") == before
     assert book.find("24122026-001")["NOMBRE PACIENTE"] == "Nuevo"
     assert sorted(patients(book)) == ["001", "002", "003", "004", "24122026-001"]
+
+
+@pytest.mark.parametrize("gap", [False, True])
+@pytest.mark.parametrize("lost_reply", [False, True])
+@pytest.mark.parametrize("inserted", [1, 2, 3])
+def test_rows_inserted_while_creating_an_order_never_erase_another(book, new_order, inserted, lost_reply, gap):
+    if gap:  # Un renglón vacío en medio: el alta entra ahí y no al final.
+        book.rows[ESTATUS].insert(4, [""] * len(HEADERS))
+    before = patients(book)
+    book.plan["write", ESTATUS] = [lambda rows: [rows.insert(2, [""] * len(HEADERS)) for _ in range(inserted)]]
+    book.lose = [("write", ESTATUS)] * lost_reply
+    at = new_order()
+    after = patients(book)
+    assert after == {**before, "24122026-001": "Nuevo"}
+    assert "24122026-001" in at.success[0].value
+
+
+def test_order_erased_that_cannot_be_returned_is_named(book, new_order):
+    book.rows[ESTATUS].insert(4, [""] * len(HEADERS))
+    # Borran el renglón vacío y ordenan al revés: ya no se sabe quién quedó debajo.
+    book.plan["write", ESTATUS] = [lambda rows: rows.__setitem__(slice(2, 7), rows[6:4:-1] + rows[3:1:-1])]
+    at = new_order()
+    lost = {"001", "002", "003", "004"} - set(patients(book))
+    assert all(f"Ya no encuentro {folio}" in at.success[0].value for folio in lost)
+
+
+def test_an_order_google_applies_late_never_erases_the_next_one(book):
+    late = []
+
+    def hold(rows):
+        late.append(len(rows) + 1)
+        raise requests.exceptions.ReadTimeout("Google no contestó a tiempo")
+
+    values = {column: "" for column in app.NEW_ORDER_ESTATUS_FIELDS} | {"APARATO": "MSE", "STATUS": "ORDEN RECIBIDA"}
+    book.plan["write", ESTATUS] = [hold]
+    pending = {}
+    with pytest.raises(google_access.UnconfirmedWrite):
+        app.append_estatus_row({**values, "NOMBRE PACIENTE": "Ana"}, pending=pending)
+    row, folio, _ = app.append_estatus_row({**values, "NOMBRE PACIENTE": "Beto"})
+    assert row != late[0] and (pending["id"], folio) == ("24122026-001", "24122026-002")
+    # Quien no supo el resultado vuelve a pulsar y conserva su folio y su renglón.
+    row, folio, _ = app.append_estatus_row({**values, "NOMBRE PACIENTE": "Ana"}, pending=pending)
+    assert (row, folio) == (late[0], "24122026-001")
+    assert {"Ana", "Beto"} <= set(patients(book).values())
+
+
+def test_order_repeated_after_midnight_is_still_the_same(book, monkeypatch):
+    values = {column: "" for column in app.NEW_ORDER_ESTATUS_FIELDS} | {
+        "APARATO": "MSE", "STATUS": "ORDEN RECIBIDA", "NOMBRE PACIENTE": "Ana", "FECHA DE RECEPCIÓN": "2026-12-24"}
+    monkeypatch.setattr(app, "ORDER_CATALOG", None, raising=False)
+    book.lose = [("write", ESTATUS)]
+    book.plan["read", ESTATUS] = [None, requests.exceptions.ConnectionError("corte")]
+    assert "no se pudo confirmar" in app.save_new_order(dict(values), 0)
+    monkeypatch.setattr(app, "app_today", lambda: datetime(2026, 12, 25).date())
+    assert app.save_new_order({**values, "FECHA DE RECEPCIÓN": "2026-12-25"}, 0) == ""
+    assert [folio for folio, patient in patients(book).items() if patient == "Ana"] == ["24122026-001"]
+    assert open_stages(book, "24122026-001") == ["ORDEN RECIBIDA"]
 
 
 @pytest.mark.parametrize("move", [delete_first_order, lambda rows: rows.__setitem__(slice(2, 6), rows[5:1:-1])])
@@ -665,6 +781,16 @@ def test_batch_that_cannot_be_read_keeps_what_was_captured(book, save):
     saved, errors = save(book, _001=STAGE)
     assert not saved and google_access.QUOTA_TEXT in errors[0]
     assert app.st.session_state["workbench_snapshot"] == "tabla"
+
+
+def test_payment_that_cannot_be_checked_keeps_the_table(book):
+    """Vero saca un pedido del pago: se revisa en TIEMPOS y Google no contesta."""
+    book.rows[ESTATUS][3][2] = "PAGO CONFECCIÓN"
+    original = pd.DataFrame([book.find("002")])
+    book.plan["read", TIEMPOS] = [requests.exceptions.ConnectionError("corte")] * 9
+    saved, [error] = app.save_workbench_changes(original, original.assign(STATUS=app.PAUSED_STATUS), "Vero")
+    assert not saved and error.startswith("No se guardó nada; tus cambios siguen en la tabla.")
+    assert "Google Sheets no contestó" in error and not book.count("write")
 
 
 def test_stage_without_its_time_is_explained_in_the_batch(book):

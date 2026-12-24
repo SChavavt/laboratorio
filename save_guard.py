@@ -15,6 +15,32 @@ from google_access import is_google_sheets_rate_limit_error
 # Segundos de espera entre intentos. Google cuenta por minuto: hay que pasar de uno.
 QUOTA_WAITS = (15, 20, 20, 20)
 _worker = threading.local()
+# Lo que se escribe mientras se guarda se pierde al reconstruir la página: se bloquea hasta que termine.
+SAVING_VEIL = """<style>
+[data-testid="stMainBlockContainer"], [data-testid="stSidebarUserContent"] {pointer-events: none; cursor: progress;}
+</style><div role="status">⏳ Guardando… Espera a que termine para seguir editando.</div>"""
+
+
+# Guardados en curso de todas las sesiones: {hilo: (persona, sesión)}.
+_running: dict[threading.Thread, tuple[str, str]] = {}
+
+
+def wait_previous_save(user):
+    """Espera el guardado que quedó en curso al recargar, cambiar de vista o perder la señal.
+
+    Leer la hoja antes mostraría etapas viejas y el siguiente guardado culparía a
+    otra persona. Una página recién abierta no sabe cuál era la suya: espera a
+    los de esa persona. Después sólo cuentan los de su propia sesión.
+    """
+    just_opened = "previous_save_checked" not in st.session_state
+    st.session_state["previous_save_checked"] = True
+    session = getattr(get_script_run_ctx(suppress_warning=True), "session_id", "")
+    running = [thread for thread, (who, where) in list(_running.items())
+               if who == user and (just_opened or where == session)]
+    if running:
+        with st.spinner("Terminando de guardar lo anterior…"):
+            for thread in running:
+                thread.join(sum(QUOTA_WAITS) + 15)
 
 
 def uninterrupted(function):
@@ -41,11 +67,17 @@ def uninterrupted(function):
                 outcome["value"] = context.run(function, *args, **kwargs)
             except BaseException as exc:
                 outcome["error"] = exc
+            finally:
+                _running.pop(thread, None)
 
         thread = threading.Thread(target=work, name="guardado")
         add_script_run_ctx(thread, page)
+        veil = st.empty()
+        veil.markdown(SAVING_VEIL, unsafe_allow_html=True)
+        _running[thread] = (st.session_state.get("authenticated_user", ""), getattr(page, "session_id", ""))
         thread.start()
         thread.join()
+        veil.empty()
         if "error" in outcome:
             raise outcome["error"]
         return outcome["value"]

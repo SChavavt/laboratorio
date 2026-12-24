@@ -88,6 +88,7 @@ def google(monkeypatch):
     for module in (lab, align):
         monkeypatch.setattr(module.st, "secrets", secrets)
         monkeypatch.setattr(module, "_get_gs_client", lambda **_: fake)
+        monkeypatch.setitem(access.forget_tabs, module.__name__, module.forget_worksheets)
     monkeypatch.setattr(access, "_extras_resume_at", 0.0, raising=False)
     monkeypatch.setattr(access.time, "sleep", lambda _: None)
     clear()
@@ -159,6 +160,26 @@ def test_renamed_tab_is_named_in_the_message_instead_of_an_internal_error(google
     with pytest.raises(gspread.WorksheetNotFound) as missing:
         lab.read_sheet_values(lab.SHEET_ESTATUS)
     assert "«ESTATUS APARATOS»" in access.google_error_text(missing.value)
+
+
+@pytest.mark.parametrize("module, book, log", [(lab, "lab", lab.SHEET_TIEMPOS), (align, "ali", align.SHEET_TIMES)])
+def test_renamed_time_log_is_named_and_never_replaced_by_an_empty_one(google, monkeypatch, module, book, log):
+    now = [1000.0]
+    monkeypatch.setattr(access.time, "monotonic", lambda: now[0])
+    created = []
+    monkeypatch.setattr(access.Workbook, "add_worksheet", lambda self, title, **_: created.append(title))
+    google.books[book].setdefault(log, (8, []))
+    module.get_worksheet(log)
+    google.books[book]["RESPALDO"] = google.books[book].pop(log)
+    module.get_worksheet.clear()
+    now[0] += 600
+    with pytest.raises(gspread.WorksheetNotFound) as missing:
+        module.get_worksheet(log)
+    assert f"«{log}»" in access.google_error_text(missing.value) and not created
+    # La que nunca existió sí se crea.
+    lab.st.cache_resource.clear()
+    module.get_worksheet(log)
+    assert created == [log]
 
 
 def test_column_order_is_read_once_for_everybody_and_again_after_saving(google, monkeypatch):

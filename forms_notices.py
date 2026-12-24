@@ -477,7 +477,8 @@ def render_bell(
     for form_key, key in viewed:
         if form_key in states:
             states[form_key] = mark_seen(states[form_key], [key], keys_by_form.get(form_key, [key]))
-    for form_key, key in st.session_state.pop(MARK_ALL_KEY, None) or []:
+    marked = st.session_state.pop(MARK_ALL_KEY, None) or []
+    for form_key, key in marked:
         if form_key in states:
             states[form_key] = mark_seen(states[form_key], [key], keys_by_form.get(form_key, [key]))
     notices, states = build_notices(sources, frames, states)
@@ -494,6 +495,9 @@ def render_bell(
         except Exception:
             pass
 
+    if marked and not can_navigate():
+        # Recibidos de Forms está fuera de este fragmento y seguiría contándolas como nuevas.
+        st.rerun(scope="app")
     announced = st.session_state.setdefault(ANNOUNCED_KEY, set())
     fresh = [notice for notice in notices if (notice["form"], notice["key"]) not in announced]
     if fresh:

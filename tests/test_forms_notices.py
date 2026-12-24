@@ -172,7 +172,8 @@ def save(user, states):
 st.session_state["authenticated_user"] = {user!r}
 with (
     patch.object(app, "require_authenticated_user", lambda: {user!r}),
-    patch.object(app, "render_selected_workspace", lambda view, user: st.write(f"vista: {{view}}")),
+    patch.object(app, "render_selected_workspace", lambda view, user: st.write(f"vista: {{view}}")
+                 or st.session_state.update(test_draws=st.session_state.get("test_draws", 0) + 1)),
     patch.object(app, "forms_notice_sources", lambda user: sources),
     patch.object(app, "load_forms_notice_states", lambda user: {{k: dict(v) for k, v in store.items()}}),
     patch.object(app, "save_forms_notice_states", save),
@@ -253,6 +254,11 @@ def test_bell_does_not_jump_with_unsaved_changes_and_marks_all_seen():
     # Sólo se marcó lo que la lista mostraba; la tardía sigue avisando.
     assert bell_label(at) == ["🔔 1 respuesta nueva de Forms"]
     assert "Llegó después" in flashes(at)[0]
+
+    # Recibidos de Forms está fuera de la campana: se vuelve a dibujar para no contarlas como nuevas.
+    at.session_state["test_pending"], at.session_state["test_draws"] = False, 0
+    at.button(key="forms_notices_mark_all").click().run()
+    assert "🔔 1 respuesta nueva de Forms" not in bell_label(at) and at.session_state["test_draws"] == 2
 
 
 def test_bell_stays_quiet_in_board_screen_mode_and_resumes_after():
@@ -606,3 +612,9 @@ with patch.multiple(app, create=True, get_forms_config=lambda: {{"sheet_id": "de
     assert not at.exception
     page = " ".join(item.value for item in at.markdown)
     assert [value for value in answers.values() if f">{value}<" not in page] == []
+
+
+def test_table_forgets_the_marked_row_when_its_list_changes():
+    key = notices.table_widget_key("tabla", ["001", "002"])
+    assert notices.table_widget_key("tabla", ["001", "002"]) == key
+    assert notices.table_widget_key("tabla", ["002"]) != key

@@ -114,7 +114,7 @@ def test_paused_save_waits_for_the_main_table_and_neither_erases_the_other():
     edit(at, "workbench_paused", "002")
     at.run()
     assert at.button(key="save_paused_workbench").disabled and button(at, "Guardar cambios").disabled
-    assert "Guarda o descarta primero los cambios de la tabla principal" in texts(at)
+    assert "Se guarda una tabla a la vez: descarta aquí o en la tabla principal" in texts(at)
     edit(at, "workbench", "001", "NOMBRE DOCTOR", "Doctora corregida")
     edit(at, "workbench_paused", "002")
     button(at, "Descartar cambios").click().run()
@@ -129,6 +129,36 @@ def test_paused_save_waits_for_the_main_table_and_neither_erases_the_other():
     at.button(key="save_paused_workbench").click().run()
     assert not at.exception
     assert sheet_row(at, "002")[app.STATUS_COLUMN] == "ORDEN RECIBIDA"
+
+
+def test_discarding_a_card_keeps_what_was_chosen_in_paused():
+    at = apparatus()
+    rows = at.session_state["workbench_editor_baseline"].to_dict("records")
+    at.session_state[at.session_state["workbench_editor_key"]] = {
+        "rows": [{**row, "SELECCIONAR": row[app.ID_COLUMN] == "001"} for row in rows]}
+    at.run()
+    next(item for item in at.text_input if "DOCTOR" in item.label.upper()).input("Doctora corregida").run()
+    edit(at, "workbench_paused", "002")
+    button(at, "↩️ Descartar esta edición").click().run()
+    assert not at.exception
+    edit(at, "workbench_paused", "002")
+    at.run()
+    assert not at.button(key="save_paused_workbench").disabled
+    assert sheet_row(at, "001")["NOMBRE DOCTOR"] != "Doctora corregida"
+
+
+def test_discarding_aligners_keeps_what_was_chosen_in_paused(monkeypatch):
+    pending = [1]
+    state = {"aligners_snapshot": {"definitions": {}, "table": None}, "aligners_editor_key": "tabla",
+             "aligners_paused_editor_key": "pausados", "aligners_paused_editor_baseline": "base"}
+    monkeypatch.setattr(align.st, "session_state", state)
+    monkeypatch.setattr(align, "archive_change_count", lambda _: pending[0])
+    align.discard_active_changes()
+    assert state["aligners_paused_editor_key"] == "pausados" and "aligners_snapshot" in state
+    assert "aligners_editor_key" not in state and state["aligners_table_revision"] == 1
+    pending[0] = 0  # Sin nada elegido ahí, se muestra lo último de la hoja.
+    align.discard_active_changes()
+    assert "aligners_snapshot" not in state and "aligners_paused_editor_key" not in state
 
 
 # ---------- Folios repetidos ----------
@@ -242,6 +272,25 @@ def test_logout_warns_first_and_leaves_nothing_to_the_next_user():
     state = at.session_state.filtered_state
     assert not state.get("authenticated_user")
     assert "workbench_selected_ids" not in state and "order_detail_choice_apparatus" not in state
+
+
+def test_the_logout_notice_goes_away_once_nothing_is_pending():
+    at = apparatus()
+    edit(at, "workbench", "001", "NOMBRE DOCTOR", "Doctora corregida")
+    next(item for item in at.sidebar.button if "Cerrar sesión" in item.label).click().run()
+    # Guardar sólo redibuja la pestaña, no la barra lateral: el aviso se oculta con la barra de pendientes.
+    assert "is-pending" in texts(at)
+    assert ":not(:has(.is-pending)) .st-key-logout_pending {display: none;}" in texts(at)
+    notice, = [item.value for item in at.sidebar.warning if PENDING in item.value]
+    assert "No se cerró la sesión porque había cambios" in notice
+
+
+def test_a_reloaded_page_waits_for_the_previous_save_before_reading(monkeypatch):
+    steps, draw = [], app.render_selected_workspace
+    monkeypatch.setattr(app, "wait_previous_save", lambda user: steps.append(user))
+    monkeypatch.setattr(app, "render_selected_workspace", lambda *args: (steps.append("lee"), draw(*args))[1])
+    apparatus()
+    assert steps[:2] == ["Jime", "lee"]
 
 
 def test_logout_without_changes_takes_one_press():

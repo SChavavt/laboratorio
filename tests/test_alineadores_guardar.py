@@ -117,8 +117,10 @@ def test_lost_answer_is_confirmed_by_the_edit_stamp(book, failure):
 
 
 @pytest.mark.parametrize("column, text", [("DETALLE COMENTARIOS", "- falta escaneo inferior"),
-                                          ("NOMBRE PACIENTE", "=Ana"), ("NOMBRE DOCTOR", "+ Dra. Demo")])
-def test_free_text_never_becomes_a_formula(book, column, text):
+                                          ("NOMBRE PACIENTE", "=Ana"), ("NOMBRE DOCTOR", "+ Dra. Demo"),
+                                          ("DETALLE COMENTARIOS", "3-7"), ("NOMBRE PACIENTE", "00123"),
+                                          ("DETALLE COMENTARIOS", "2026-12-05"), ("NOMBRE DOCTOR", "'Dra.'")])
+def test_free_text_stays_as_written(book, column, text):
     assert app.update_order_row("002", {column: text})["success"]
     assert book.column(MAIN, column, "002") == text
 
@@ -143,6 +145,23 @@ def test_aligner_ranges_are_never_read_as_dates(book):
     assert result["success"]
     assert "NO. ALIN SUP" in result["warning"] and "1-7" in result["warning"]
     assert book.column(MAIN, "NOMBRE PACIENTE", "003") == "Ana"
+
+
+def test_ranges_missing_in_a_later_shipment_are_named(book):
+    """Los envíos repiten sus títulos: «NO. ALIN SUP_2» sólo existe con los nombres que muestra la app."""
+    book.tabs[MAIN][1] = [*HEADERS, "NO. ALIN SUP", "Total"]
+    book.on("write", MAIN, error=api_error(503), skip=1)
+    result = app.update_order_row("002", {"NO. ALIN SUP_2": "8-14", "Total_2": "7"})
+    assert result["success"] and "NO. ALIN SUP_2: 8-14" in result["warning"]
+
+
+def test_values_returned_to_the_other_order_are_not_reinterpreted(book):
+    book.tabs[MAIN][4][HEADERS.index("NO. ALIN SUP")] = "1-6"
+    book.tabs[MAIN][4][HEADERS.index("ADEUDO")] = 150.0
+    book.on("write", MAIN, do=lambda rows: rows.pop(2))
+    result = app.update_order_row("002", {"NO. ALIN SUP": "7", "ADEUDO": "80"})
+    assert result["success"] and "se le devolvió lo que tenía" in result["warning"]
+    assert (book.column(MAIN, "NO. ALIN SUP", "003"), book.column(MAIN, "ADEUDO", "003")) == ("1-6", 150)
 
 
 def test_total_is_not_overwritten_when_its_formula_cannot_be_read(book):
@@ -249,6 +268,16 @@ def test_renamed_log_title_is_reported_before_changing_the_stage(book):
     assert book.column(MAIN, app.STATUS_COLUMN, "002") == FIRST
     # Lo demás del pedido no depende de la bitácora.
     assert save(book, {"002": {"NOMBRE PACIENTE": "Ana"}}) == (["002"], [])
+
+
+def test_repeated_log_title_is_named_before_changing_the_stage(book):
+    end = app.TIMES_HEADERS.index("FECHA_FIN")
+    for number, row in enumerate(book.tabs[LOG]):
+        book.tabs[LOG][number] = [*row[:end], "" if number else "FECHA_FIN", *row[end:]]
+    before = [list(row) for row in book.tabs[LOG]]
+    saved, errors = save(book, stage("002"))
+    assert saved == [] and "repetido el título FECHA_FIN" in errors[0]
+    assert book.tabs[LOG] == before and book.column(MAIN, app.STATUS_COLUMN, "002") == FIRST
 
 
 def test_missing_optional_log_title_is_added_once(book):
@@ -399,6 +428,33 @@ def save_general(book):
     app.save_general_changes(batches, "Jime")
 
 
+@pytest.mark.parametrize("action", ["tab", "general", "new", "timer"])
+def test_a_save_never_continues_in_another_sheet(book, action):
+    """La página se vuelve a dibujar en otra pestaña a medio guardado (cambió de vista o regresó la señal)."""
+    sheet, log = app.SHEET_POLANCO, app.SHEET_POLANCO_TIMES
+    source = table(sheet)
+    app.st.session_state["aligners_order_sheet"] = MAIN
+    edited = source.assign(**{app.STATUS_COLUMN: SECOND})
+    batch = {"source": {"sheet": sheet, "snapshot": {"definitions": definitions()}}, "rows": source,
+             "baseline": source, "edited": edited, "changes": app.grid_changes(source, edited, definitions())}
+    app.st.session_state["aligners_form_catalogs"] = {}
+    untouched = {name: [list(row) for row in rows] for name, rows in book.tabs.items() if name not in (sheet, log)}
+    for op, name in (("read", sheet), ("read", log), ("write", sheet), ("append", sheet)):
+        book.on(op, name, do=lambda _: app.st.session_state.update(aligners_order_sheet=MAIN))
+    if action == "general":
+        app.save_general_changes([batch], "Jime")
+    else:
+        with app.order_sheet_scope(sheet):  # Lo que rodea a cada pestaña mientras se dibuja.
+            app.st.session_state["aligners_order_sheet"] = sheet
+            {"tab": lambda: app.save_workbench_changes(source, source, edited, "Jime", definitions()),
+             "new": create, "timer": lambda: app.initialize_order_timer(source.iloc[1], "Jime", definitions())}[action]()
+    assert {name: rows for name, rows in book.tabs.items() if name in untouched} == untouched
+    if action == "new":
+        assert open_stages(book, new_folio(), log) == [FIRST]
+    elif action != "timer":
+        assert [open_stages(book, identifier, log) for identifier in ORDERS] == [[SECOND]] * 4
+
+
 def test_messages_name_the_real_button(book):
     import inspect
 
@@ -546,6 +602,18 @@ def test_catalog_value_with_trailing_space_is_recognized(book):
                             "Jime", definitions(), catalog=catalog) == (new_folio(), "")
 
 
+@pytest.mark.parametrize("after", [False, True])
+def test_the_same_folio_typed_by_hand_does_not_hide_the_new_order(book, after):
+    by_hand = [new_folio(), FIRST, "Graphy", "Dra. Otra", "Escrito a mano", *[""] * 7]
+    if after:
+        book.on("read", MAIN, do=lambda rows: rows.append(by_hand), skip=1)
+    else:
+        book.on("append", MAIN, do=lambda rows: rows.append(by_hand))
+    assert create()[0] == new_folio()
+    assert sorted(patient for _, patient in created(book)) == ["Escrito a mano", "Paciente nuevo"]
+    assert open_stages(book, new_folio()) == [FIRST]
+
+
 def test_order_goes_to_the_current_tab_after_someone_replaced_it(book):
     app.get_worksheet(MAIN)
     # Guardan la pestaña original como respaldo y siguen trabajando en la copia.
@@ -635,6 +703,20 @@ def test_timer_starts_in_the_stage_shown_and_not_in_one_already_left(book):
     with pytest.raises(ValueError, match="Google Sheets no contestó"):
         app.initialize_order_timer(row, "Jime", definitions())
     assert book.tabs[LOG] == before
+
+
+def test_two_people_starting_the_same_timer_leave_one(book):
+    row = table().iloc[1]
+    people = [threading.Thread(target=app.initialize_order_timer, args=(row, name, definitions()))
+              for name in ("Jime", "Lesly")]
+    second_reads = threading.Event()
+
+    def slow_append(_):
+        second_reads.wait(.3)
+
+    book.on("append", LOG, do=slow_append)
+    [person.start() for person in people], [person.join(5) for person in people]
+    assert open_stages(book, "002") == [FIRST]
 
 
 CARD = '''

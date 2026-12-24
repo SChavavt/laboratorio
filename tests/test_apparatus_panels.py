@@ -181,6 +181,12 @@ def test_payment_is_saved_in_the_order_and_then_in_its_time(book, payment, stora
                               ("colour", ESTATUS), ("write", TIEMPOS)]
 
 
+def test_a_second_press_does_not_upload_the_receipt_again(book, payment, storage):
+    at = press(payment(receipt=True), "Guardar estado del pago")
+    press(at, "Guardar estado del pago")
+    assert len(storage.objects) == 1 and not errors(at)
+
+
 @pytest.mark.parametrize("receipt", [True, False])
 @pytest.mark.parametrize("column, value", [("STATUS", "PAGO PLANEACIÓN"), ("PAGO", "SIN PAGO")])
 def test_an_old_payment_panel_changes_and_uploads_nothing(book, payment, storage, receipt, column, value):

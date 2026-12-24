@@ -1,7 +1,9 @@
 """Pantallas de Alineadores completas: tablas, avisos y formularios sobre un libro en memoria."""
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import requests
 from streamlit.testing.v1 import AppTest
 
 import aligners_grid
@@ -157,6 +159,54 @@ def test_one_sheet_that_fails_does_not_hide_the_others_nor_erase_edits_when_it_r
     assert book.column(app.SHEET_POLANCO, "NOMBRE PACIENTE", "003") == "Ana"
     assert not at.warning
     assert app.STATUS_COLUMN in at.session_state["shown_rows"]["📋 Seguimiento|001"]
+
+
+@pytest.mark.parametrize("titles, notice", [
+    ({app.STATUS_COLUMN: "ETAPA"}, "No encontré el título STATUS"),
+    ({"DETALLE COMENTARIOS": app.STATUS_COLUMN}, "Está repetido el título STATUS")])
+def test_a_sheet_with_a_wrong_title_is_named_instead_of_disappearing(page, book, titles, notice):
+    book.tabs[MAIN][1] = [titles.get(title, title) for title in book.tabs[MAIN][1]]
+    at = page(GENERAL)
+    text, = [item.value for item in at.warning]
+    assert text.startswith("Seguimiento: no aparecen sus pedidos.") and notice in text and MAIN in text
+    assert {key.split("|")[0] for key in at.session_state["shown_rows"]} == {"🏢 Polanco", "🌬️ AERIS"}
+
+
+def test_only_one_sheet_waits_when_google_never_answers(page, book, monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(app, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    timeout = requests.exceptions.ReadTimeout("x")
+    for sheet in app.ORDER_TIME_SHEETS:
+        book.on("read", sheet, error=timeout, times=99, do=lambda _: now.__setitem__(0, now[0] + app.REQUEST_TIMEOUT[1]))
+    at = page(GENERAL)
+    notices = [item.value for item in [*at.warning, *at.error]]
+    assert sum("Google Sheets no contestó" in text for text in notices) == 3, notices
+    assert now[0] <= app.REQUEST_TIMEOUT[1] * 2
+
+
+@pytest.mark.parametrize("label", [TRACKING, app.POLANCO_TAB_LABEL, app.AERIS_TAB_LABEL])
+def test_each_tab_draws_and_saves_inside_its_own_sheet(page, book, monkeypatch, label):
+    seen = []
+    # Aunque otra página de la sesión cambie la hoja a medio dibujo.
+    monkeypatch.setattr(app, "render_workbench", lambda user: (
+        app.st.session_state.update(aligners_order_sheet="otra"), seen.append(app.current_order_sheet())))
+    page(label)
+    assert seen == [app.TRACKING_TAB_SHEETS[label]]
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_the_table_returns_to_the_column_being_captured(page, book, monkeypatch, view):
+    columns = []
+    draw = aligners_grid.AgGrid
+    monkeypatch.setattr(aligners_grid, "AgGrid", lambda grid, **options: (
+        columns.append(options["gridOptions"]["context"].get("scrollToColumn")), draw(grid, **options))[1])
+    at = page(view)
+    browser(at, {"001": {"DETALLE COMENTARIOS": "Listo"}})
+    at.session_state[editor_key(at)]["lastColumn"] = "DETALLE COMENTARIOS"
+    at.run()
+    press_save(at)
+    assert book.column(MAIN, "DETALLE COMENTARIOS", "001") == "Listo"
+    assert [column for column in columns if column] == ["DETALLE COMENTARIOS"]
 
 
 def test_a_form_that_fails_is_named_without_technical_text(monkeypatch):
