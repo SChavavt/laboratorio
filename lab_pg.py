@@ -43,7 +43,7 @@ from order_activity import (UNCONFIRMED_ORDER_SECONDS, one_stage_at_a_time, unco
                             ACTIVITY_ORDER_VERSION, edit_timestamp, initialize_recent_order,
                             latest_history_activity, prepare_activity_column, recent_first, reserve_log_id,
                             serialized_order_write, with_history_activity)
-from grid_interactions import TABLES_KEY, pressed_with_last_cell, response_frame
+from grid_interactions import forget_tables, held, pressed_with_last_cell, response_frame
 import dropdown_fields
 from copy import deepcopy
 from workbench_grid import BUSINESS_ORDER, STEFANO_COLUMN_HELP, build_grid_options, render_grid
@@ -2072,6 +2072,7 @@ def set_authenticated_user(username: str, *, remember_in_url: bool = True) -> No
     st.session_state["current_user"] = username
     st.session_state.pop("login_error", None)
     if remember_in_url:
+        forget_tables()
         persist_login_in_url(username)
 
 
@@ -2112,7 +2113,6 @@ def logout_user() -> None:
         "workbench_save_errors",
         WORKBENCH_SIGNAL_FILTER_KEY,
         "aligners_signal_filter",
-        TABLES_KEY,
     ]:
         st.session_state.pop(key, None)
     clear_persisted_login_url()
@@ -7650,11 +7650,11 @@ def render_sent_workbench(table: pd.DataFrame, current_user: str) -> None:
         filters = st.columns([2.2, 1.5])
         search = filters[0].text_input(
             "Buscar pedido", placeholder="Folio, doctor, paciente o aparato",
-            disabled=sent_pending, key="workbench_sent_search",
+            disabled=sent_pending, key=held("workbench_sent_search", sent_pending),
         )
         apparatuses = filters[1].multiselect(
             "Aparato", workbench_apparatus_options(table),
-            disabled=sent_pending, key="workbench_sent_apparatus",
+            disabled=sent_pending, key=held("workbench_sent_apparatus", sent_pending),
         )
         filtered = recent_first(filter_workbench_cases(table, search=search, apparatuses=apparatuses))
         st.caption(
@@ -7809,12 +7809,12 @@ def render_workbench(current_user: str) -> None:
     bar_class = "is-pending" if pending else "is-ready"
     st.markdown(f'<div class="lab-edit-bar {bar_class}" role="status">{bar_text}</div>', unsafe_allow_html=True)
     filters = st.columns([2.2, 1.6, 1.2, 1.2])
-    search = filters[0].text_input("Buscar pedido", placeholder="Folio, doctor, paciente o aparato", disabled=pending, key="workbench_search")
+    search = filters[0].text_input("Buscar pedido", placeholder="Folio, doctor, paciente o aparato", disabled=pending, key=held("workbench_search", pending))
     apparatuses = filters[1].multiselect(
         "Aparato",
         workbench_apparatus_options(table),
         disabled=pending,
-        key=f"workbench_filter_{APARATO_COLUMN}",
+        key=held(f"workbench_filter_{APARATO_COLUMN}", pending),
         help="Puedes elegir uno o varios, por ejemplo TIGER + DISTALIZADOR.",
     )
     owner_values = sorted({clean_cell(value).strip() for value in table["RESPONSABLE"] if clean_cell(value).strip()})
@@ -7824,15 +7824,15 @@ def render_workbench(current_user: str) -> None:
             or st.session_state.get("workbench_owner") not in owner_options):
         st.session_state["workbench_owner"] = owner_default
         st.session_state["workbench_owner_active_user"] = current_user
-    owner = filters[2].selectbox("Responsable", owner_options, disabled=pending, key="workbench_owner")
-    priority = filters[3].selectbox("Orden", ORDER_MODES, disabled=pending, key="workbench_order")
+    owner = filters[2].selectbox("Responsable", owner_options, disabled=pending, key=held("workbench_owner", pending))
+    priority = filters[3].selectbox("Orden", ORDER_MODES, disabled=pending, key=held("workbench_order", pending))
     more_filters = st.columns(3)
     chosen = {APARATO_COLUMN: apparatuses}
     for container, column in zip(more_filters, [STATUS_COLUMN, "VENDEDOR", "PAGO"]):
         options = sorted(set(table[column].str.strip()) - {""}) if column in table else []
         chosen[column] = container.multiselect(column.title(), options, disabled=pending,
                                               format_func=lambda value, name=column: display_selectbox_value(name, value),
-                                              key=f"workbench_filter_{column}")
+                                              key=held(f"workbench_filter_{column}", pending))
     filtered = filter_workbench_cases(table, search=search)
     if signal not in {"Todos", "🚫 Confección en pausa"}:
         filtered = filtered[filtered["SEMÁFORO"] == signal]
@@ -7853,7 +7853,7 @@ def render_workbench(current_user: str) -> None:
     filtered = filtered.reset_index(drop=True)
     visibility = st.columns([2, 7])
     hide_automatic = visibility[0].checkbox(
-        "Ocultar automáticas", disabled=pending, key="workbench_hide_automatic",
+        "Ocultar automáticas", disabled=pending, key=held("workbench_hide_automatic", pending),
         help="Oculta las columnas que la app llena o calcula; Folio permanece visible.",
     )
     legend = (

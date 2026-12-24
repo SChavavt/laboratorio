@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import alineadores_pg as align
 import lab_pg as app
-from grid_interactions import TABLES_KEY
+from grid_interactions import BEFORE_FIELD, table_context
 from test_workbench import case
 
 PENDING = "sin guardar"
@@ -219,7 +219,7 @@ def test_the_last_cell_arrives_after_the_press_and_the_table_returns_to_it(monke
     def last_cell_arrives(grid, options, key):
         edited, order = draw(grid, options, key)
         scrolled.append(options["context"]["scrollToColumn"])
-        assert options["context"]["table"].split("|")[1] == key  # Con otra clave empieza limpia.
+        assert options["context"]["table"] == key  # Con otra clave empieza limpia.
         shown.append(repr(options))
         if app.st.session_state.get("workbench_save_pressed"):
             edited.loc[edited[app.ID_COLUMN] == "003", "NOMBRE PACIENTE"] = "Última celda"
@@ -367,22 +367,66 @@ def test_logout_warns_first_and_leaves_nothing_to_the_next_user():
     assert any(PENDING in item.value for item in at.sidebar.warning)
     at.session_state["workbench_selected_ids"] = ["001"]
     at.session_state["order_detail_choice_apparatus"] = "001"
-    at.session_state[TABLES_KEY] = "tablas de Jime"  # Con esta clave el navegador repone lo editado.
     at.session_state["logged_out"] = True
     edit(at, "workbench", "001", "NOMBRE DOCTOR", "Doctora corregida")
     at.button(key="logout_discarding").click().run()
     assert not at.exception
     state = at.session_state.filtered_state
     assert not state.get("authenticated_user")
-    assert not {"workbench_selected_ids", "order_detail_choice_apparatus", TABLES_KEY} & set(state)
+    assert "workbench_selected_ids" not in state and "order_detail_choice_apparatus" not in state
 
 
-def test_logout_of_aligners_alone_forgets_its_tables_too(monkeypatch):
-    state = {TABLES_KEY: "tablas de Jime"}
-    monkeypatch.setattr(align.st, "session_state", state)
-    monkeypatch.setattr(align, "clear_persisted_login_url", lambda: None)
-    align.logout_user()
-    assert TABLES_KEY not in state
+@pytest.mark.parametrize("table, identifier, chosen", [
+    ("workbench", "004", {"search": "00", "filter_APARATO": ["MSE"], "filter_STATUS": ["REVISIÓN DE ARCHIVOS"],
+                          "filter_VENDEDOR": ["Vendedora"], "filter_PAGO": ["SIN PAGO"], "hide_automatic": True,
+                          "owner": 1, "order": app.ORDER_MODES[1]}),
+    ("workbench_sent", "900", {"search": "00", "apparatus": ["MSE"]})])
+def test_filters_that_arrive_with_the_edits_of_a_new_session_are_kept(table, identifier, chosen):
+    """Se bloquean en esa misma corrida: Streamlit los vaciaba, la tabla era otra y lo capturado se perdía."""
+    def filters(at):
+        every = {item.key: item for item in [*at.text_input, *at.multiselect, *at.selectbox, *at.checkbox]}
+        return [every[f"{table}_{name}"] for name in chosen]
+
+    before, at = (apparatus(case("004", VENDEDOR="Vendedora")) for _ in range(2))
+    for one in (before, at):
+        for item, value in zip(filters(one), chosen.values()):
+            item.set_value(item.options[value] if value == 1 and value is not True else value)
+    expected = [item.value for item in filters(before)]
+    before.run()
+    edit(before, table, identifier)
+    key = before.session_state[f"{table}_editor_key"]
+    at.session_state[key] = before.session_state[key]
+    at.run()
+    assert not at.exception and [item.value for item in filters(at)] == expected
+    assert at.session_state[f"{table}_editor_key"] == key and all(item.disabled for item in filters(at))
+
+
+def test_what_someone_else_changed_during_a_reconnection_is_told_and_not_replaced():
+    at = apparatus()
+    theirs = sheet_row(at, "001")["NOMBRE DOCTOR"]
+    at.session_state[at.session_state["workbench_editor_key"]] = {"born": "la sesión anterior", "editedRows": [
+        {app.ID_COLUMN: "001", "NOMBRE DOCTOR": "Mía", BEFORE_FIELD: {"NOMBRE DOCTOR": "Como estaba"}},
+        {app.ID_COLUMN: "003", "NOMBRE DOCTOR": "Mía", BEFORE_FIELD: {"NOMBRE DOCTOR": theirs}}]}
+    state = at.session_state[at.session_state["workbench_editor_key"]]
+    at.run()
+    notice, = [item.value for item in at.warning if "no se guardará" in item.value]
+    assert "001** · NOMBRE DOCTOR: capturaste «Mía»" in notice and "003" not in notice
+    at.session_state[at.session_state["workbench_editor_key"]] = state
+    button(at, "Guardar cambios").click().run()
+    assert not at.exception
+    assert [sheet_row(at, identifier)["NOMBRE DOCTOR"] for identifier in ("001", "003")] == [theirs, "Mía"]
+
+
+@pytest.mark.parametrize("module", [app, align])
+def test_only_who_comes_back_by_the_link_recovers_the_edits_of_the_page(monkeypatch, module):
+    monkeypatch.setattr(module.st, "session_state", {})
+    monkeypatch.setattr(module, "persist_login_in_url", lambda _: None)
+    module.set_authenticated_user("Jime", remember_in_url=False)
+    assert table_context("mesa_1")["first"] and table_context("mesa_1")["first"]
+    assert not table_context("mesa_2")["first"]  # Guardar o descartar cambia la clave.
+    session = table_context("mesa_1")["session"]
+    module.set_authenticated_user("Jime")  # Con contraseña: aquí pudo estar otra persona.
+    assert not table_context("mesa_1")["first"] and table_context("mesa_1")["session"] != session
 
 
 def test_the_logout_notice_goes_away_once_nothing_is_pending():

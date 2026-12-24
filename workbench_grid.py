@@ -5,7 +5,7 @@ from pathlib import Path
 import pandas as pd
 from st_aggrid import AgGrid, JsCode
 from grid_interactions import (COLLECT_ROWS, LONG_TEXT_EDITOR, PIN_WHAT_FITS, SCROLL_BACK, configure_selection,
-                               response_frame)
+                               response_frame, warn_lost)
 
 BUSINESS_ORDER = ["APARATO", "STATUS", "NOMBRE DOCTOR", "NOMBRE PACIENTE", "DETALLE COMENTARIOS"]
 # Ayuda de las fechas de Stefano que la app registra sola; la ficha (lab_pg) la reutiliza.
@@ -319,5 +319,6 @@ def render_grid(grid: pd.DataFrame, options: dict, key: str) -> tuple[pd.DataFra
         theme="streamlit", custom_css=GRID_CSS, show_toolbar=False,
     )
     edited = response_frame(grid, response, "Columna 1")
+    warn_lost(edited.attrs.get("lost"))
     order = response.get("columnOrder") or [column["field"] for column in options["columnDefs"]]
     return edited, order

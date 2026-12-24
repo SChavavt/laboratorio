@@ -8,7 +8,7 @@ from st_aggrid import AgGrid, JsCode
 
 from workbench_grid import GRID_CSS, date_editor
 from grid_interactions import (COLLECT_ROWS, LONG_TEXT_EDITOR, PIN_WHAT_FITS, SCROLL_BACK, configure_selection,
-                               response_frame)
+                               response_frame, warn_lost)
 
 
 @lru_cache(maxsize=1)
@@ -329,4 +329,6 @@ def render_aligners_grid(
         custom_css=GRID_CSS,
         show_toolbar=False,
     )
-    return response_frame(grid, response, id_column)
+    edited = response_frame(grid, response, id_column)
+    warn_lost(edited.attrs.get("lost"))
+    return edited

@@ -554,6 +554,30 @@ def test_new_order_uses_fewer_requests_and_keeps_date_and_amount_as_such(book):
     assert book.column(MAIN, "FECHA DE RECEPCIÓN", new_folio(2)) == app.app_today().isoformat()
 
 
+def test_new_order_found_on_the_second_press_also_gets_its_date_and_amount(book):
+    book.on("append", MAIN, error=LOST, after=True)
+    book.on("read", MAIN, error=api_error(503), times=9, skip=1)
+    with pytest.raises(ValueError, match="No borres lo capturado"):
+        create(ADEUDO=1500.5)
+    book.rules.clear()
+    assert create(ADEUDO=1500.5) == (new_folio(), "")
+    assert len(created(book)) == 1
+    assert book.column(MAIN, "ADEUDO", new_folio()) == 1500.5
+    assert book.column(MAIN, "FECHA DE RECEPCIÓN", new_folio()) == app.app_today()
+
+
+def test_new_order_that_could_not_be_read_asks_to_check_its_date_and_amount(book):
+    book.on("read", MAIN, error=api_error(503), times=9, skip=1)
+    assert "con su fecha y su adeudo" in create(ADEUDO=1500.5)[1]
+
+
+def test_new_order_does_not_say_its_date_is_wrong_when_google_did_not_answer(book):
+    book.on("write", MAIN, error=LOST, after=True)
+    book.on("read", MAIN, error=api_error(503), times=9, skip=2)
+    identifier, warning = create(ADEUDO=1500.5)
+    assert identifier in warning and "no confirmó" in warning and "como texto" not in warning
+
+
 def test_date_of_a_new_order_never_stays_in_another_when_the_answer_is_lost(book):
     before = dict(zip(ORDERS, [book.column(MAIN, "ADEUDO", identifier) for identifier in ORDERS]))
     book.on("write", MAIN, error=LOST, after=True, do=lambda rows: rows.insert(2, order_row("000")))

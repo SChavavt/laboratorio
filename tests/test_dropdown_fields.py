@@ -130,40 +130,105 @@ console.log(JSON.stringify({first, last, bytes: JSON.stringify(first).length}));
     assert edited.loc[1, 'notes'] == 'Otro'
 
 
-def test_a_table_mounted_again_recovers_what_was_edited_and_a_new_one_starts_clean():
-    """Al volver la señal el navegador rehace la tabla: mostraba lo de antes y otra edición borraba la primera."""
-    result = run_js('''
+MOUNT = '''
 const [collect, restore] = data.codes.map(code => eval('(' + code + ')'));
-const mount = table => {
-    const rows = ['001', '002'].map(id => ({id, STATUS: 'Revisión', notes: 'Antes'}));
-    const context = {idColumn: 'id', table};
-    const nodes = rows.map(data => ({data, setDataValue(field, value) {
-        if (data[field] !== value) { data[field] = value; send(data, field, value); } }}));
+const mount = (table, session = 's1', first = false, rows = ['001', '002']) => {
+    rows = rows.map(id => ({id, STATUS: 'Revisión', notes: 'Antes'}));
+    const context = {idColumn: 'id', kind: 'mesa', table, session, first};
+    const nodes = rows.map(data => ({data, setDataValue(field, newValue) {
+        const oldValue = data[field];
+        if (oldValue !== newValue) { data[field] = newValue; sent = structuredClone(collect({eventData: {
+            api, data, colDef: {field}, type: 'cellValueChanged', oldValue, newValue}})); } }}));
     const api = {getGridOption: () => context, forEachNode: callback => nodes.forEach(callback), getColumnState: () => []};
-    const send = (data, field, newValue) => { sent = collect({eventData: {
-        api, data, colDef: {field}, type: 'cellValueChanged', newValue}}); };
     let sent = null;
     restore({api, context});
-    return {rows, nodes, context, sent: () => sent};
+    return {rows, context, sent: () => sent, edit: (index, field, value, target) => {
+        if (target) nodes[index].data.__manualStageTarget = target;
+        nodes[index].setDataValue(field, value); }};
 };
+'''
+COLLECT_AND_RESTORE = [interactions.COLLECT_ROWS, interactions.RESTORE_EDITS]
+
+
+def test_a_table_mounted_again_recovers_what_was_edited_and_a_new_one_starts_clean():
+    """Al volver la señal el navegador rehace la tabla: mostraba lo de antes y otra edición borraba la primera."""
+    result = run_js(MOUNT + '''
 const first = mount('a');
-Object.assign(first.nodes[0].data, {__manualStageTarget: 'Pago'});
-first.nodes[0].setDataValue('STATUS', 'Pago');
+first.edit(0, 'STATUS', 'Pago', 'Pago');
 const again = mount('a');
-again.nodes[1].setDataValue('notes', 'Nota');
-const both = structuredClone(again.sent()), other = mount('b').rows;
-again.context.table = 'c';  // La app se reinició con la tabla abierta.
-again.nodes[1].setDataValue('notes', 'Otra');
-console.log(JSON.stringify({before: first.sent(), again: both, rows: mount('a').rows, other,
-    restarted: again.sent(), after: mount('c').rows}));
-''', codes=[javascript(interactions.COLLECT_ROWS), javascript(interactions.RESTORE_EDITS)])
-    first = {'id': '001', 'STATUS': 'Pago', '__manualStageTarget': 'Pago'}
-    assert result['before']['editedRows'] == [first]
-    assert result['rows'][0] == {**first, 'notes': 'Antes'}
-    assert result['again']['editedRows'] == [first, {'id': '002', 'notes': 'Nota'}]
-    assert result['restarted']['editedRows'] == [first, {'id': '002', 'notes': 'Otra'}]
-    assert result['after'] == [{**first, 'notes': 'Antes'}, {'id': '002', 'STATUS': 'Revisión', 'notes': 'Otra'}]
-    assert result['other'] == [{'id': one, 'STATUS': 'Revisión', 'notes': 'Antes'} for one in ('001', '002')]
+again.edit(1, 'notes', 'Nota');
+const other = mount('b').rows;  // Guardar, descartar o filtrar hacen otra tabla.
+console.log(JSON.stringify({before: first.sent(), again: again.sent(), rows: again.rows, other, back: mount('a').rows}));
+''', codes=[javascript(code) for code in COLLECT_AND_RESTORE])
+    stage = {'id': '001', 'STATUS': 'Pago', '__manualStageTarget': 'Pago', '__before': {'STATUS': 'Revisión'}}
+    assert result['before']['editedRows'] == [stage]
+    assert result['rows'][0] == {'id': '001', 'STATUS': 'Pago', '__manualStageTarget': 'Pago', 'notes': 'Antes'}
+    assert result['again']['editedRows'] == [stage, {'id': '002', 'notes': 'Nota', '__before': {'notes': 'Antes'}}]
+    clean = [{'id': one, 'STATUS': 'Revisión', 'notes': 'Antes'} for one in ('001', '002')]
+    assert result['other'] == result['back'] == clean
+
+
+def test_a_new_session_recovers_the_edits_of_the_page_until_they_are_discarded():
+    """Más de dos minutos sin señal, o un reinicio: la sesión es otra y la página sigue abierta."""
+    result = run_js(MOUNT + '''
+const old = mount('a');
+old.edit(0, 'notes', 'Nota');
+const adopted = mount('k0', 's2', true);  // Su revisión volvió a empezar: la clave es otra.
+adopted.edit(1, 'notes', 'Otra');
+const kept = structuredClone(adopted.rows), blinked = mount('k0', 's2', true).rows, discarded = mount('k1', 's2').rows;
+const open = mount('b', 's2');
+open.edit(0, 'notes', 'Nota');
+open.context.session = 's3'; open.context.first = true;  // La app se reinició con la tabla abierta.
+open.edit(1, 'notes', 'Otra');
+const live = open.sent();
+console.log(JSON.stringify({sent: adopted.sent(), kept, blinked, discarded, live,
+    login: mount('b', 's4').rows}));  // Alguien entró con contraseña en la misma página.
+''', codes=[javascript(code) for code in COLLECT_AND_RESTORE])
+    both = [{'id': one, 'STATUS': 'Revisión', 'notes': note} for one, note in (('001', 'Nota'), ('002', 'Otra'))]
+    edits = [{'id': row['id'], 'notes': row['notes'], '__before': {'notes': 'Antes'}} for row in both]
+    assert result['kept'] == result['blinked'] == both
+    assert (result['sent']['editedRows'], result['sent']['born']) == (edits, 's1')
+    assert (result['live']['editedRows'], result['live']['born']) == (edits, 's2')
+    assert result['discarded'] == result['login'] == [{**row, 'notes': 'Antes'} for row in both]
+
+
+def test_a_cell_put_back_as_it_was_stops_being_an_edit():
+    """Seguía viajando: tras una sesión nueva pisaba lo que otra persona guardó en esa celda."""
+    sent = run_js(MOUNT + '''
+const table = mount('a'), sent = [];
+const edit = (...cell) => { table.edit(...cell); sent.push(table.sent().editedRows); };
+edit(0, 'STATUS', 'Pago', 'Pago'); edit(0, 'notes', 'Nota'); edit(0, 'STATUS', 'Revisión'); edit(0, 'notes', 'Antes');
+console.log(JSON.stringify(sent));
+''', codes=[javascript(code) for code in COLLECT_AND_RESTORE])
+    assert sent[2:] == [[{'id': '001', 'notes': 'Nota', '__before': {'notes': 'Antes'}}], []]
+
+
+def test_edits_of_another_session_never_replace_what_someone_else_saved():
+    interactions.st.session_state[interactions.TABLES_KEY] = {'session': 's2', 'first': {}}
+    grid = pd.DataFrame([
+        {'id': 'Polanco|001', 'patient': 'De otra persona', 'date': '29/12/2026 17:20', 'amount': 1500.0, 'notes': None}])
+    row = {'id': 'Polanco|001', 'patient': 'Mío', 'date': '2026/12/29 17:20', 'amount': 1600, 'notes': 'Nota',
+           '__before': {'patient': 'Ana', 'date': '17/12/2026 13:28', 'amount': 1500, 'notes': ''}}
+    gone = {'id': 'Polanco|002', 'patient': 'Beto', '__before': {'patient': 'Ana'}}
+    response = {'editedRows': [row, gone], 'born': 's1'}
+    edited = interactions.response_frame(grid, response, 'id')
+    # La fecha ya se había guardado igual; el adeudo y la nota nadie más los tocó.
+    assert edited.iloc[0][['patient', 'amount', 'notes']].tolist() == ['De otra persona', 1600, 'Nota']
+    assert len(edited) == 1
+    conflict, missing = edited.attrs['lost']
+    assert 'Polanco · 001** · patient: capturaste «Mío» y ahora dice «De otra persona»' in conflict
+    assert 'Polanco · 002** ya no está en esta tabla' in missing and 'patient: «Beto»' in missing
+    # En la misma sesión la comparación con la hoja se hace al guardar.
+    same = interactions.response_frame(grid, {**response, 'born': 's2'}, 'id')
+    assert not same.attrs['lost'] and same.iloc[0]['patient'] == 'Mío' and len(same) == 2
+
+
+def test_a_table_unlocked_again_lets_its_columns_scroll():
+    """Al descartar en la ficha se vuelven a mandar las columnas y quedaban todas fijas."""
+    for id_column, build in GRIDS:
+        grid = pd.DataFrame([{'SELECCIONAR': False, id_column: '001'}])
+        options = interactions.configure_selection(build(grid), grid, id_column, 'mesa_1')
+        assert options['onNewColumnsLoaded'] is interactions.PIN_WHAT_FITS
 
 
 def test_a_new_table_goes_back_to_the_saved_cell_only_once():
@@ -173,7 +238,7 @@ const later = []; globalThis.setTimeout = (run, wait) => later.push([wait, run])
 const back = eval('(' + data.back + ')'), moves = [];
 const mount = (table, extra) => {
     const nodes = ['001', '002'].map((id, rowIndex) => ({data: {id}, rowIndex}));
-    const context = {idColumn: 'id', table, ...extra};
+    const context = {idColumn: 'id', kind: 'mesa', table, session: 's1', ...extra};
     back({context, api: {getGridOption: () => context, forEachNode: callback => nodes.forEach(callback),
         ensureIndexVisible: index => moves.push(index), ensureColumnVisible: column => moves.push(column)}});
     later.splice(0).sort((a, b) => a[0] - b[0]).forEach(([, run]) => run());
@@ -200,14 +265,16 @@ const collect = eval('(' + data.collect + ')');
 const row = {...data.row};
 const api = {getGridOption: () => ({idColumn: data.id}), forEachNode: callback => callback({data: row}),
              getColumnState: () => []};
-const edit = (field, value, extra = {}) => { Object.assign(row, {[field]: value}, extra); return collect({eventData: {
-    api, data: row, colDef: {field}, type: 'cellValueChanged', newValue: value}}); };
+const edit = (field, value, extra = {}) => { const oldValue = row[field]; Object.assign(row, {[field]: value}, extra);
+    return collect({eventData: {api, data: row, colDef: {field}, type: 'cellValueChanged', oldValue, newValue: value}}); };
 edit('STATUS', 'PLANEACIÓN', {__manualStageTarget: 'PLANEACIÓN'});
 edit('NOMBRE DOCTOR', undefined);
 console.log(JSON.stringify(edit('DETALLE COMENTARIOS', 'Nota mía')));
 ''', collect=javascript(interactions.COLLECT_ROWS), row=old, id=id_column)
     assert payload['editedRows'] == [{id_column: '001', 'STATUS': 'PLANEACIÓN', '__manualStageTarget': 'PLANEACIÓN',
-                                      'NOMBRE DOCTOR': None, 'DETALLE COMENTARIOS': 'Nota mía'}]
+                                      'NOMBRE DOCTOR': None, 'DETALLE COMENTARIOS': 'Nota mía', '__before': {
+                                          'STATUS': 'REVISIÓN DE ARCHIVOS', 'NOMBRE DOCTOR': 'Doctora',
+                                          'DETALLE COMENTARIOS': ''}}]
     fresh = pd.DataFrame([{**old, 'NOMBRE PACIENTE': 'Nombre corregido por otra persona'}])
     edited = interactions.response_frame(fresh, payload, id_column)
     assert edited.attrs['manualStageTargets'] == {'001': 'PLANEACIÓN'}

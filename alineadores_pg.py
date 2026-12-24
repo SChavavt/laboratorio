@@ -40,7 +40,7 @@ import case_invoices
 import case_search
 from user_permissions import (APP_USERS, VIEW_AND_CREATE_USERS, can_change_status, can_create_orders,
                               can_edit_orders, status_only)
-from grid_interactions import TABLES_KEY, pressed_with_last_cell, response_frame
+from grid_interactions import forget_tables, held, pressed_with_last_cell, response_frame
 import dropdown_fields
 from google_access import (REQUEST_TIMEOUT, RowChanged, TabMissing, UnconfirmedWrite, confirmed_request, forget_tabs,
                            google_error_kind, google_error_text, is_google_sheets_rate_limit_error, limit_client,
@@ -1011,6 +1011,7 @@ def set_authenticated_user(username: str, *, remember_in_url: bool = True) -> No
     st.session_state["aligners_authenticated_user"] = username
     st.session_state.pop("aligners_login_error", None)
     if remember_in_url:
+        forget_tables()
         persist_login_in_url(username)
 
 
@@ -1030,7 +1031,6 @@ def logout_user() -> None:
         "aligners_snapshot",
         "aligners_editor_key",
         "aligners_editor_baseline",
-        TABLES_KEY,
     ]:
         st.session_state.pop(key, None)
     clear_persisted_login_url()
@@ -3696,6 +3696,7 @@ def _create_order(values: dict[str, Any], current_user: str,
             if any(value != pending.get(column, "") for column, value in row.items()):
                 notices.append(f"La orden {pending[ID_COLUMN]} ya se había guardado con lo que capturaste primero; "
                                "ábrela y revisa los demás datos.")
+            notices.append(retype_date_and_amount(worksheet, existing, headers, pending))
             return pending[ID_COLUMN], unmeasured, log_values, notices
         notices.append(f"La orden {pending[ID_COLUMN]} del intento anterior también quedó guardada.")
     identifier = generate_order_identifier(existing, headers, reserved)
@@ -3744,28 +3745,33 @@ def _create_order(values: dict[str, Any], current_user: str,
     except Exception as exc:
         # Google sí contestó la inserción: la orden existe aunque no se pueda releer.
         notices.append(f"La orden {identifier} se guardó, pero no se pudo comprobar. {save_error_text(exc)} "
-                       "Pulsa Actualizar datos y revisa que aparezca.")
+                       "Pulsa Actualizar datos y revisa que aparezca, con su fecha y su adeudo.")
         return identifier, [*unmeasured, row], log_values, notices
     if not row_number:
         # La insertó en otra pestaña: la guardada en memoria pudo ser reemplazada.
         get_worksheet.clear(sheet_name)
         raise ValueError(f"No se pudo verificar la orden {identifier}. Actualiza la tabla antes de reintentar.")
-    # La inserción guarda texto para no alterar folios ni comentarios. La fecha y
-    # el adeudo se vuelven a teclear para que la hoja los ordene y sume.
-    typed = {headers.index(column) + 1: row[column] for column in ("FECHA DE RECEPCIÓN", "ADEUDO")
-             if column in headers and row.get(column)}
+    notices.append(retype_date_and_amount(worksheet, fresh, headers, row))
+    return identifier, [*unmeasured, row], log_values, notices
+
+
+def retype_date_and_amount(worksheet: Any, values: list[list[Any]], headers: list[str], order: dict[str, str]) -> str:
+    """La inserción guarda texto para no alterar folios ni comentarios. La fecha y el adeudo se
+    vuelven a teclear para que la hoja los ordene y sume; devuelve un aviso o ""."""
+    identifier, activity_position = order[ID_COLUMN], headers.index(LAST_EDIT_COLUMN) + 1
+    typed = {headers.index(column) + 1: order[column] for column in ("FECHA DE RECEPCIÓN", "ADEUDO")
+             if column in headers and order.get(column)}
     stamp = typed[activity_position] = edit_timestamp(app_now())  # Dice si llegó cuando se pierde la respuesta.
     try:
-        _, moved = write_row(worksheet, row_number, typed, key={headers.index(ID_COLUMN) + 1: identifier},
-                             values=fresh, first_row=ORDER_HEADER_ROW + 1,
-                             was_saved=lambda line: line[activity_position - 1:activity_position] == [stamp])
-        notices.append(moved)
+        return write_row(worksheet, locate_new_order(values, headers, order), typed,
+                         key={headers.index(ID_COLUMN) + 1: identifier}, values=values, first_row=ORDER_HEADER_ROW + 1,
+                         was_saved=lambda line: line[activity_position - 1:activity_position] == [stamp])[1]
     except Exception as exc:
-        # Pudo quedar en otro pedido: hay que nombrarlo.
-        reason = exc if isinstance(exc, RowChanged) else "Corrígelos en Google Sheets: quedaron como texto."
-        notices.append(f"La orden {identifier} sí se creó, pero falta revisar su fecha y su adeudo. {reason}")
-        logging.getLogger("laboratorio").warning("Fecha y adeudo de %s quedaron como texto", identifier, exc_info=exc)
-    return identifier, [*unmeasured, row], log_values, notices
+        logging.getLogger("laboratorio").warning("Falta revisar fecha y adeudo de %s", identifier, exc_info=exc)
+        # RowChanged: pudieron quedar en otro pedido y hay que nombrarlo.
+        reason = (exc if isinstance(exc, RowChanged) else "Google no confirmó si quedaron bien; ábrela en Google Sheets."
+                  if isinstance(exc, UnconfirmedWrite) else "Corrígelos en Google Sheets: quedaron como texto.")
+        return f"La orden {identifier} sí se creó, pero falta revisar su fecha y su adeudo. {reason}"
 
 
 def render_new_order(current_user: str, snapshot: dict[str, Any], *, blocked: bool = False) -> None:
@@ -3885,9 +3891,12 @@ def take_feedback(pending: int, origin: str = "") -> list[str]:
     key = tracking_key("aligners_feedback")
     saved, errors, message = st.session_state.get(key) or ([], [], "")
     untouched = errors[-1:] == [NOTHING_SAVED]
-    if not (untouched and pending):
+    shown = st.session_state.pop(f"{key}_shown", False)
+    if untouched and pending:
+        st.session_state[f"{key}_shown"] = True
+    else:
         st.session_state.pop(key, None)
-        if untouched:  # Lo que faltaba guardar ya se descartó.
+        if untouched and shown:  # Lo que faltaba guardar ya se descartó.
             return []
     if saved:
         st.toast(origin + (message or "Guardado: " + ", ".join(saved)), icon="✅")
@@ -3906,6 +3915,7 @@ def show_untouched_save(errors: list[str]) -> None:
 
 def discard_active_changes() -> None:
     """Descarta la mesa y sus fichas; lo elegido en Caso en pausa o Enviados se conserva. Va en on_click."""
+    st.session_state.pop(tracking_key("aligners_feedback"), None)
     order_detail.clear_drafts(tracking_key("aligners"))
     snapshot = st.session_state.get(tracking_key("aligners_snapshot")) or {}
     if not archive_change_count(snapshot.get("definitions", {})):
@@ -3924,6 +3934,7 @@ def discard_sent_changes() -> None:
 
 def discard_archive_changes(kind: str) -> None:
     """Descarta un archivo sin borrar ediciones de las otras tablas."""
+    st.session_state.pop(tracking_key("aligners_feedback"), None)
     st.session_state.pop(tracking_key(f"aligners_{kind}_editor_key"), None)
     st.session_state.pop(tracking_key(f"aligners_{kind}_editor_baseline"), None)
     revision_key = tracking_key(f"aligners_{kind}_revision")
@@ -4746,7 +4757,7 @@ def render_active_orders(
         "Buscar pedido",
         placeholder="Orden, doctor, paciente o producto",
         disabled=pending_before_grid,
-        key=tracking_key("aligners_search"),
+        key=held(tracking_key("aligners_search"), pending_before_grid),
     )
     product_options = sorted(
         {clean_cell(value).strip() for value in table.get(PRODUCT_COLUMN, []) if clean_cell(value).strip()}
@@ -4755,7 +4766,7 @@ def render_active_orders(
         "Producto",
         product_options,
         disabled=pending_before_grid,
-        key=tracking_key("aligners_products"),
+        key=held(tracking_key("aligners_products"), pending_before_grid),
     )
     status_options = sorted(
         {clean_cell(value).strip() for value in table.get(STATUS_COLUMN, []) if clean_cell(value).strip()}
@@ -4765,13 +4776,13 @@ def render_active_orders(
         status_options,
         disabled=pending_before_grid,
         format_func=lambda value: status_display_value(value, definitions),
-        key=tracking_key("aligners_statuses"),
+        key=held(tracking_key("aligners_statuses"), pending_before_grid),
     )
     order_mode = filters[3].selectbox(
         "Orden",
         ORDER_MODES,
         disabled=pending_before_grid,
-        key=tracking_key("aligners_order_mode"),
+        key=held(tracking_key("aligners_order_mode"), pending_before_grid),
     )
     filtered = filter_tracking_table(
         table,
@@ -4786,7 +4797,7 @@ def render_active_orders(
     hide_automatic = visibility[0].checkbox(
         "Ocultar automáticas",
         disabled=pending_before_grid,
-        key=tracking_key("aligners_hide_automatic"),
+        key=held(tracking_key("aligners_hide_automatic"), pending_before_grid),
     )
     legend = (
         '<div class="align-column-legend"><span class="readonly">🔒 Fijas: No. Orden, Semáforo y columnas principales</span>'
@@ -5063,7 +5074,7 @@ def render_order_archive_body(
         "Buscar pedido",
         placeholder="Orden, doctor, paciente o producto",
         disabled=archive_pending,
-        key=tracking_key(f"{prefix}_search"),
+        key=held(tracking_key(f"{prefix}_search"), archive_pending),
     )
     product_options = sorted(
         {clean_cell(value).strip() for value in table.get(PRODUCT_COLUMN, []) if clean_cell(value).strip()}
@@ -5072,7 +5083,7 @@ def render_order_archive_body(
         "Producto",
         product_options,
         disabled=archive_pending,
-        key=tracking_key(f"{prefix}_products"),
+        key=held(tracking_key(f"{prefix}_products"), archive_pending),
     )
     filtered = filter_tracking_table(
         table,
@@ -5616,20 +5627,20 @@ def render_general_orders(current_user: str, sources: list[dict[str, Any]], stor
         "Origen",
         [GENERAL_ALL_ORIGINS, *(source["origin"] for source in sources)],
         disabled=pending_before_grid,
-        key=f"{GENERAL_KEY_PREFIX}origin_filter",
+        key=held(f"{GENERAL_KEY_PREFIX}origin_filter", pending_before_grid),
     )
     search = filters[1].text_input(
         "Buscar pedido",
         placeholder="Orden, doctor, paciente o producto",
         disabled=pending_before_grid,
-        key=f"{GENERAL_KEY_PREFIX}search",
+        key=held(f"{GENERAL_KEY_PREFIX}search", pending_before_grid),
     )
     scoped = table if origin_filter == GENERAL_ALL_ORIGINS else table[table[ORIGIN_COLUMN] == origin_filter]
     product_options = sorted(
         {clean_cell(value).strip() for value in scoped.get(PRODUCT_COLUMN, []) if clean_cell(value).strip()}
     )
     products = filters[2].multiselect("Producto", product_options, disabled=pending_before_grid,
-                                      key=f"{GENERAL_KEY_PREFIX}products")
+                                      key=held(f"{GENERAL_KEY_PREFIX}products", pending_before_grid))
     status_options = sorted(
         {clean_cell(value).strip() for value in scoped.get(STATUS_COLUMN, []) if clean_cell(value).strip()}
     )
@@ -5638,13 +5649,13 @@ def render_general_orders(current_user: str, sources: list[dict[str, Any]], stor
         status_options,
         disabled=pending_before_grid,
         format_func=lambda value: status_display_value(value, definitions),
-        key=f"{GENERAL_KEY_PREFIX}statuses",
+        key=held(f"{GENERAL_KEY_PREFIX}statuses", pending_before_grid),
     )
     order_mode = filters[4].selectbox(
         "Orden",
         ORDER_MODES,
         disabled=pending_before_grid,
-        key=f"{GENERAL_KEY_PREFIX}order_mode",
+        key=held(f"{GENERAL_KEY_PREFIX}order_mode", pending_before_grid),
     )
     filtered = filter_tracking_table(
         scoped, search=search, signal=signal, products=products, statuses=statuses, order_mode=order_mode,
@@ -5654,7 +5665,7 @@ def render_general_orders(current_user: str, sources: list[dict[str, Any]], stor
     hide_automatic = visibility[0].checkbox(
         "Ocultar automáticas",
         disabled=pending_before_grid,
-        key=f"{GENERAL_KEY_PREFIX}hide_automatic",
+        key=held(f"{GENERAL_KEY_PREFIX}hide_automatic", pending_before_grid),
     )
     visibility[1].markdown(
         '<div class="align-column-legend"><span class="readonly">🔒 Fijas: Origen, No. Orden, Semáforo y columnas principales</span>'

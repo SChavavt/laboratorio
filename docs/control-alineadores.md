@@ -354,6 +354,9 @@ python -m pytest -q tests/test_workbench.py tests/test_alineadores_pg.py tests/t
 - Si Google falla antes de escribir, o algún valor no está permitido, no se guarda
   nada: la app lo dice junto a **Guardar cambios** hasta que se guarde o descarte, y
   la tabla conserva lo capturado, también si la señal se cortó mientras tanto.
+- Si la app se reinicia o pasan varios minutos sin señal, lo editado en la tabla
+  regresa. Lo que otra persona haya cambiado mientras tanto no se pisa: la app lo
+  dice debajo de la tabla.
 - Si otra persona cambió el pedido abierto en la ficha, se muestran sus datos
   nuevos y se conserva lo capturado; se revisa y se pulsa Guardar otra vez.
 - **Historial y opciones avanzadas › Iniciar conteo de esta etapa desde ahora**

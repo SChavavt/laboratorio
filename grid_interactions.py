@@ -2,6 +2,7 @@
 from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
+import re
 import time
 
 import pandas as pd
@@ -11,6 +12,7 @@ from st_aggrid import JsCode
 from save_guard import SAVING_VEIL
 
 MANUAL_STAGE_FIELD = "__manualStageTarget"
+BEFORE_FIELD = "__before"  # Lo que decía cada celda cuando la persona la editó.
 # El editor de una línea pega los renglones de un comentario; éste los conserva y,
 # si no se le dice otra cosa, corta a 200 caracteres.
 LONG_TEXT_EDITOR = {"cellEditor": "agLargeTextCellEditor", "cellEditorPopup": True,
@@ -39,20 +41,49 @@ PIN_WHAT_FITS = JsCode("""function(params) {
 }""")
 
 
-# Lo editado sólo vive en el navegador, y éste puede volver a montar la tabla (un corte de señal,
-# otra vista). La página lo recuerda por tabla; guardar o descartar crea otra, que empieza limpia.
-# Si la app se reinicia, la tabla que sigue en pantalla cambia de nombre pero conserva lo suyo.
+# Lo editado sólo vive en el navegador, y éste puede volver a montar la tabla (un corte de señal, otra
+# vista). La página recuerda la última tabla de cada tipo: se repone si es la misma, o si la sesión es
+# nueva (la app se reinició o pasó un rato sin señal) y ésta es su primera tabla; guardar o descartar crea
+# otra, que empieza limpia.
 TABLE_MEMORY = """(api => {
-    const tables = window.parent.labTables || (window.parent.labTables = {}), {table} = api.getGridOption('context');
-    return tables[table] = api.__orderEvents = api.__orderEvents || tables[table] || {edits: {}, sequence: 0};
+    const tables = window.parent.labTables || (window.parent.labTables = {});
+    const {kind, table, session, first} = api.getGridOption('context'), last = tables[kind];
+    const same = last && (last.session === session ? last.table === table : first);
+    const state = api.__orderEvents || (same ? last : {edits: {}, sequence: 0, born: session});
+    return tables[kind] = api.__orderEvents = Object.assign(state, {table, session});
 })"""
-TABLES_KEY = "lab_tables"  # Al cerrar sesión se olvida: quien entre después no hereda lo editado.
+TABLES_KEY = "lab_tables"
+
+
+def forget_tables():
+    """Quien entra con contraseña no hereda lo que alguien dejó sin guardar en esta página."""
+    st.session_state[TABLES_KEY] = {"session": uuid4().hex, "first": None}
+
+
+def held(key, locked):
+    """Clave de un filtro que se bloquea con cambios pendientes, sin perder lo elegido.
+
+    En una sesión nueva el filtro y la tabla editada llegan juntos: Streamlit descarta el valor
+    de un control que se bloquea antes del siguiente clic, y al quitarse el filtro cambiaba la tabla.
+    """
+    if locked and key in st.session_state:
+        st.session_state[key] = st.session_state[key]
+    return key
+
+
+def table_context(key):
+    """Nombre de la tabla para TABLE_MEMORY; su tipo es la clave sin la firma de filtros y revisión."""
+    tables = st.session_state.setdefault(TABLES_KEY, {"session": uuid4().hex, "first": {}})
+    kind = key.rpartition("_")[0]
+    first = tables["first"] is not None and tables["first"].setdefault(kind, key) == key
+    return {"kind": kind, "table": key, "session": tables["session"], "first": first}
+
 
 RESTORE_EDITS = JsCode("""function(params) {
     const edits = Object.assign({}, TABLE_MEMORY(params.api).edits), idColumn = params.context.idColumn, rows = [];
     params.api.forEachNode(node => { if (node.data && edits[String(node.data[idColumn])]) rows.push(node); });
     rows.forEach(node => {
-        const {__manualStageTarget: target, ...cells} = edits[String(node.data[idColumn])];
+        const {__manualStageTarget: target, __before, ...cells} = edits[String(node.data[idColumn])];
         if (target) node.data.__manualStageTarget = target;
         Object.keys(cells).forEach(field => { if (field !== idColumn) node.setDataValue(field, cells[field]); });
     });
@@ -82,9 +113,16 @@ COLLECT_ROWS = JsCode("""function(params) {
         // Sólo viaja lo que la persona editó. Con la fila completa, si la sesión se
         // reinicia, los datos viejos de esta pantalla pisarían los que otra persona guardó.
         const id = String(event.data[idColumn]), field = event.colDef.field;
-        const edit = state.edits[id] || (state.edits[id] = {[idColumn]: event.data[idColumn]});
+        const edit = state.edits[id] || (state.edits[id] = {[idColumn]: event.data[idColumn], __before: {}});
+        if (!(field in edit.__before)) edit.__before[field] = event.oldValue ?? null;
         edit[field] = event.data[field] ?? null;
         if (field === 'STATUS') edit.__manualStageTarget = event.data.__manualStageTarget ?? null;
+        // Regresó a como estaba: no es un cambio, ni debe pisar lo que otra persona guarde después.
+        if (String(edit[field] ?? '') === String(edit.__before[field] ?? '')) {
+            delete edit[field]; delete edit.__before[field];
+            if (field === 'STATUS') delete edit.__manualStageTarget;
+            if (!Object.keys(edit.__before).length) delete state.edits[id];
+        }
     }
     const selectedIds = [];
     api.forEachNode(node => {
@@ -93,7 +131,7 @@ COLLECT_ROWS = JsCode("""function(params) {
     const activeId = event.type === 'cellValueChanged' && event.colDef.field === 'SELECCIONAR'
         && event.newValue === true ? String(event.data[idColumn]) : null;
     if (event.type === 'cellValueChanged') state.lastColumn = event.colDef.field;
-    return {editedRows: Object.values(state.edits), selectedIds, activeId, lastColumn: state.lastColumn,
+    return {editedRows: Object.values(state.edits), born: state.born, selectedIds, activeId, lastColumn: state.lastColumn,
         sequence: ++state.sequence,
         columnOrder: api.getColumnState().map(column => column.colId).filter(Boolean)};
 }""".replace("TABLE_MEMORY", TABLE_MEMORY))
@@ -111,8 +149,26 @@ def pressed_with_last_cell(pressed, key, rerun):
     return before
 
 
+def _plain(value):
+    text = "" if value is None or value != value else str(value).strip()
+    text = re.sub(r"^(\d{4})[/-](\d\d)[/-](\d\d)[T ]?", r"\3/\2/\1 ", text).strip()  # Como la escribe el calendario.
+    return re.sub(r"^(-?\d+)\.0+$", r"\1", text)
+
+
+def warn_lost(lost):
+    """Lo editado en otra sesión que ya no se puede guardar sin pisar a otra persona."""
+    if lost:
+        st.warning("\n".join(["Estos pedidos cambiaron en Google Sheets mientras no había conexión. Lo que capturaste aquí "
+                              "**no se guardará**: guarda lo demás o pulsa Actualizar datos y, si hace falta, vuelve a capturarlo.",
+                              "", *lost]))
+
+
 def response_frame(grid, response, id_column):
-    """Reconstruye por ID; marcar una casilla no transfiere toda la tabla."""
+    """Reconstruye por ID; marcar una casilla no transfiere toda la tabla.
+
+    Si la tabla se empezó a editar en otra sesión, en ``attrs["lost"]`` queda lo que ya no se
+    aplica: el pedido salió de la tabla u otra persona cambió esa misma celda.
+    """
     returned_rows = response.get("rows") if response.get("rows") is not None else response.get("editedRows") or []
     manual_targets = {str(row[id_column]): row[MANUAL_STAGE_FIELD] for row in returned_rows
                       if row.get(id_column) is not None and row.get(MANUAL_STAGE_FIELD)}
@@ -120,17 +176,27 @@ def response_frame(grid, response, id_column):
         edited = pd.DataFrame(response["rows"]).reindex(columns=grid.columns)
         edited.attrs["manualStageTargets"] = manual_targets
         return edited
-    edited = grid.copy()
+    edited, lost = grid.copy(), []
+    inherited = response.get("born") != (st.session_state.get(TABLES_KEY) or {}).get("session")
     for row in response.get("editedRows") or []:
         matches = edited[id_column].astype(str).eq(str(row.get(id_column, "")))
-        if not matches.any():
+        before, name = row.get(BEFORE_FIELD) or {}, str(row.get(id_column, "")).replace("|", " · ")
+        if not matches.any() and before and inherited:
+            lost.append(f"- **{name}** ya no está en esta tabla. Capturaste " + "; ".join(
+                f"{column}: «{_plain(row.get(column))}»" for column in before))
+        elif not matches.any():
             # Conserva anomalías para que la validación de identidad las rechace.
             edited = pd.concat([edited, pd.DataFrame([row])], ignore_index=True)
         else:
             for column in grid.columns.intersection(row):
-                edited.loc[matches, column] = row[column]
+                now = _plain(grid.loc[matches, column].iloc[0])
+                if inherited and column in before and now not in (_plain(before[column]), _plain(row[column])):
+                    lost.append(f"- **{name}** · {column}: capturaste «{_plain(row[column])}» y ahora dice «{now}»")
+                else:
+                    edited.loc[matches, column] = row[column]
     if response.get("selectedIds") is not None and "SELECCIONAR" in edited:
         edited["SELECCIONAR"] = edited[id_column].astype(str).isin(response["selectedIds"])
+    edited.attrs["lost"] = lost
     edited.attrs["activeId"] = response.get("activeId")
     edited.attrs["lastColumn"] = response.get("lastColumn")
     edited.attrs["manualStageTargets"] = manual_targets
@@ -138,9 +204,9 @@ def response_frame(grid, response, id_column):
 
 
 def configure_selection(options, grid, id_column, key=""):
-    table = f"{st.session_state.setdefault(TABLES_KEY, uuid4().hex)}|{key}"
-    options["context"].update(idColumn=id_column, table=table)
+    options["context"].update(idColumn=id_column, **table_context(key))
     options["onFirstDataRendered"] = RESTORE_EDITS
+    options["onNewColumnsLoaded"] = PIN_WHAT_FITS  # Bloquear y soltar la tabla vuelve a fijar todas.
     if id_column in grid and not grid[id_column].duplicated().any():
         options["getRowId"] = JsCode("function(p) { return String(p.data[p.context.idColumn]); }")
     # Los cuadros (comentarios, fecha, aparato, listas) flotan sobre la tabla: al tocar fuera

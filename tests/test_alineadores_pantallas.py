@@ -11,6 +11,7 @@ from streamlit.testing.v1 import AppTest
 import aligners_grid
 import alineadores_pg as app
 import test_alineadores_guardar
+from grid_interactions import BEFORE_FIELD
 from libro_falso import api_error
 from test_alineadores_guardar import FIRST, LOG, MAIN, PAGE_STATE, SECOND, open_stages, order_row
 from test_cambios_sin_guardar import cut_signal_once
@@ -206,6 +207,84 @@ def test_the_page_that_returns_after_a_signal_cut_says_that_nothing_was_saved(pa
 
 
 @pytest.mark.parametrize("view", VIEWS)
+def test_a_bulk_stage_change_that_failed_is_always_told(page, book, view):
+    at = page(view)
+    browser(at, selected=["001", "002"])
+    at.run()
+    stage = next(item for item in at.selectbox if item.label == "Etapa para todos")
+    stage.select(next(option for option in stage.options if SECOND in option)).run()
+    book.on("read", LOG, error=api_error(503), times=99)
+    button(at, "Aplicar a 2 pedidos").click().run()
+    assert not at.exception and not book.count("write")
+    assert any("Google" in item.value for item in at.error) and any("No se guardó nada" in item.value for item in at.error)
+    at.run()
+    assert not at.error
+
+
+@pytest.mark.parametrize("discard", [app.discard_active_changes, lambda: app.discard_archive_changes("sent")])
+def test_discarding_a_table_removes_its_notice_although_another_has_changes(page, book, monkeypatch, discard):
+    at = page(TRACKING)
+    browser(at, {"001": {"NOMBRE PACIENTE": "Ana"}})
+    at.session_state["aligners_feedback"] = ([], ["009: Google no contestó.", app.NOTHING_SAVED], "")
+    at.run()
+    assert "009" in at.error[0].value
+    state = {"aligners_feedback": at.session_state["aligners_feedback"]}
+    monkeypatch.setattr(app.st, "session_state", state)
+    discard()
+    assert "aligners_feedback" not in state
+
+
+CHOSEN = {"search": "00", "products": ["Graphy"], "statuses": [FIRST], "order_mode": app.ORDER_MODES[1],
+          "hide_automatic": True, "origin_filter": TRACKING}
+
+
+@pytest.mark.parametrize("view, prefix, table, names", [
+    (TRACKING, "aligners_", "aligners_editor_key", ["search", "products", "statuses", "order_mode", "hide_automatic"]),
+    (GENERAL, app.GENERAL_KEY_PREFIX, app.GENERAL_EDITOR_KEY_STATE, list(CHOSEN)),
+    (TRACKING, "aligners_sent_", "aligners_sent_editor_key", ["search", "products"])])
+def test_filters_that_arrive_with_the_edits_of_a_new_session_are_kept(page, book, view, prefix, table, names):
+    """Se bloquean en esa misma corrida: Streamlit los vaciaba, la tabla era otra y lo capturado se perdía."""
+    book.tabs[MAIN].append(order_row("009", "ENVIADO"))
+
+    def filters(at):
+        every = {item.key: item for item in [*at.text_input, *at.multiselect, *at.selectbox, *at.checkbox]}
+        return [every[prefix + name] for name in names]
+
+    before, at = page(view), page(view)
+    for one in (before, at):
+        one.session_state["aligners_sent_expander"] = True
+        one.run()
+        for item, name in zip(filters(one), names):
+            item.set_value(CHOSEN[name])
+        one.session_state["aligners_sent_expander"] = True  # AppTest lo cierra en cada corrida.
+    before.run()
+    key = before.session_state[table]
+    at.session_state[key] = {"editedRows": [{**row_key(at, "009" if "sent" in table else "002"),
+                                             app.STATUS_COLUMN: SECOND}]}
+    at.run()
+    assert not at.exception and [item.value for item in filters(at)] == [CHOSEN[name] for name in names]
+    assert at.session_state[table] == key and all(item.disabled for item in filters(at))
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_what_someone_else_changed_during_a_reconnection_is_told_and_not_replaced(page, book, view):
+    at = page(view)
+    state = {"born": "la sesión anterior", "editedRows": [
+        {**row_key(at, "001"), "NOMBRE PACIENTE": "Ana", BEFORE_FIELD: {"NOMBRE PACIENTE": "Como estaba"}},
+        {**row_key(at, "002"), "NOMBRE PACIENTE": "Beto", BEFORE_FIELD: {
+            "NOMBRE PACIENTE": book.column(MAIN, "NOMBRE PACIENTE", "002")}},
+        {**row_key(at, "099"), "NOMBRE PACIENTE": "Caro", BEFORE_FIELD: {"NOMBRE PACIENTE": "Como estaba"}}]}
+    theirs = book.column(MAIN, "NOMBRE PACIENTE", "001")
+    at.session_state[editor_key(at)] = state
+    at.run()
+    notice, = [item.value for item in at.warning if "no se guardará" in item.value]
+    assert "001** · NOMBRE PACIENTE: capturaste «Ana»" in notice and "099** ya no está" in notice and "002" not in notice
+    press_save(at)
+    assert not at.exception and not at.error
+    assert [book.column(MAIN, "NOMBRE PACIENTE", identifier) for identifier in ("001", "002")] == [theirs, "Beto"]
+
+
+@pytest.mark.parametrize("view", VIEWS)
 def test_a_value_that_is_not_allowed_keeps_what_was_captured_in_the_other_orders(page, book, view):
     at = page(view)
     browser(at, {"001": {"NOMBRE PACIENTE": "Ana"}, "002": {"FECHA DE RECEPCIÓN": "2026-02-31"}})
@@ -378,7 +457,7 @@ def test_the_table_returns_to_the_column_being_captured(page, book, monkeypatch,
     monkeypatch.setattr(aligners_grid, "AgGrid", lambda grid, **options: (
         columns.append(options["gridOptions"]["context"].get("scrollToColumn")),
         rows.append(options["gridOptions"]["context"].get("scrollToId")),
-        tables.append(options["gridOptions"]["context"]["table"].split("|")[1]),
+        tables.append(options["gridOptions"]["context"]["table"]),
         shown.append(re.sub("0x[0-9a-f]+", "", repr(options))), draw(grid, **options))[-1])
     at = page(view)
     browser(at, {"001": {"DETALLE COMENTARIOS": "Listo"}})
