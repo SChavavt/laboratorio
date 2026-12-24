@@ -109,6 +109,11 @@ valida este permiso antes de escribir, además de bloquear los controles.
    reemplazó una en Google Sheets por una copia con el mismo nombre.
    La hora de consulta es visible. Los filtros y las acciones quedan bloqueados
    mientras hay celdas pendientes, para no perder cambios sin guardarlos.
+6. Con cambios sin guardar (tabla activa, Pausados, Enviados o fichas) la app no
+   cambia de pestaña ni de vista: se queda donde estaba y dice a dónde regresar.
+   La campana de Forms hace lo mismo. **Cerrar sesión** avisa primero y ofrece
+   **Descartar cambios y cerrar sesión**. Un pedido nuevo a medio escribir se
+   conserva mientras se edita la tabla; su botón se activa al guardar o descartar.
 
 ## Orden de los casos por última edición
 
@@ -399,10 +404,14 @@ la próxima fecha y la entrega estimada junto al semáforo.
   el pedido vuelve a la tabla principal. `TIEMPOS_APARATOS` registra el cambio
   como actualización del histórico o reactivación, según corresponda. Admin,
   Jime y Lesly pueden cambiar las etapas; Vero sólo consulta el histórico.
-- Mientras haya etapas elegidas sin guardar en Enviados no se puede actualizar
-  datos, filtrar ni guardar la tabla principal; lo mismo al revés. Tampoco se
-  ofrecen el cambio de etapa por lote, la impresión, la planeación ni el pago
-  mientras falte guardar en Enviados o Pausados: borrarían lo elegido.
+- Mientras haya etapas elegidas sin guardar en Enviados o Confección en pausa no
+  se puede actualizar datos, filtrar ni guardar la tabla principal; lo mismo al
+  revés. Tampoco se ofrecen el cambio de etapa por lote, la impresión, la
+  planeación ni el pago: borrarían lo elegido. Cada tabla tiene su propio
+  **Descartar cambios**, que no toca las otras.
+- Un folio repetido en `ESTATUS APARATOS` no detiene a los demás pedidos: un aviso
+  dice cuál es y que lo cambiado en esos renglones no se guarda. Se corrige en
+  Google Sheets y se pulsa **Actualizar datos**.
 - Se omiten folios reservados que no tienen datos de un pedido.
 - Todos ven la tabla activa; sus permisos existentes controlan las escrituras.
 - Los pagos y la impresión se capturan con sus acciones, no editando sus fechas

@@ -7,9 +7,11 @@ import logging
 import math
 import re
 import threading
+from collections import Counter
 from functools import lru_cache
 from pathlib import PurePosixPath
 from datetime import date, datetime, timedelta
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 from typing import Any
 from urllib.parse import quote
@@ -2083,8 +2085,11 @@ def login_user(username: str, password: str) -> bool:
 def logout_user() -> None:
     """Cierra sesión y limpia selección de usuario/pestaña."""
 
+    # Quien entre después en esta computadora no hereda borradores ni pedidos marcados.
     for namespace in ("apparatus", "aligners", "polanco_aligners", "aeris_aligners"):
         order_detail.clear_drafts(namespace)
+        order_detail.forget_selection(namespace)
+        st.session_state.pop(f"{namespace}_selected_ids", None)
 
     for key in [
         "authenticated_user",
@@ -2093,6 +2098,8 @@ def logout_user() -> None:
         "workbench_snapshot",
         "workbench_editor_key",
         "workbench_editor_baseline",
+        "workbench_selected_ids",
+        "general_selected",
         "aligners_snapshot",
         "aligners_editor_key",
         "aligners_editor_baseline",
@@ -2118,8 +2125,12 @@ def require_authenticated_user() -> str | None:
         st.sidebar.success(f"Sesión activa: {authenticated_user}")
         st.sidebar.caption("Este usuario queda recordado en el link de la app.")
         if st.sidebar.button("🚪 Cerrar sesión"):
-            logout_user()
-            st.rerun()
+            if not workspace_has_pending_edits(shown_workspace_view()):
+                logout_user()
+                st.rerun()
+            st.sidebar.warning("No se cerró la sesión porque había cambios sin guardar. Guárdalos y vuelve a "
+                               "pulsar Cerrar sesión, o sal sin guardarlos.")
+            st.sidebar.button("Descartar cambios y cerrar sesión", key="logout_discarding", on_click=logout_user)
         return authenticated_user
 
     configured_passwords = get_user_passwords()
@@ -4273,7 +4284,8 @@ def render_warning_feedback(message_key: str, clear_button_key: str) -> None:
         rerun_active_tab()
 
 
-def render_nuevo_pedido_tab() -> None:
+def render_nuevo_pedido_tab(*, blocked: bool = False) -> None:
+    """Alta de un pedido. ``blocked`` apaga Guardar sin quitar el formulario ni lo ya escrito en él."""
     if "nuevo" not in USER_VISIBLE_TABS.get(get_current_user(), []):
         st.error("Tu usuario no tiene permiso para agregar pedidos.")
         return
@@ -4341,7 +4353,10 @@ def render_nuevo_pedido_tab() -> None:
             key=f"nuevo_pedido_comentarios_{form_version}",
         )
 
-        submitted = st.form_submit_button("💾 Guardar nuevo pedido")
+        submitted = st.form_submit_button("💾 Guardar nuevo pedido", disabled=blocked)
+        if blocked:
+            st.info("Guarda o descarta los cambios de las tablas antes de crear el pedido; "
+                    "lo que ya escribiste aquí se conserva.")
 
     if not submitted:
         return
@@ -5600,11 +5615,7 @@ def render_estefano_forms_review(can_edit: bool) -> None:
             forms_config["worksheet"],
         )
     except Exception as exc:
-        st.error(
-            "No pude leer el Google Sheet de respuestas. Verifica que el correo del "
-            "service account/API tenga acceso al archivo."
-        )
-        st.exception(exc)
+        show_load_error(exc, "las respuestas de Google Forms", source="la hoja de respuestas del formulario")
         return
 
     review_df = build_forms_review_df(forms_df)
@@ -5708,7 +5719,7 @@ def render_estefano_forms_review(can_edit: bool) -> None:
     )
     if visible_details:
         cols = st.columns(2)
-        for idx, (column, value) in enumerate(visible_details[:12]):
+        for idx, (column, value) in enumerate(visible_details):
             icon = get_forms_field_icon(column)
             safe_column = html.escape(str(column))
             safe_value = html.escape(str(value))
@@ -7011,29 +7022,59 @@ def pause_workbench_cases(
 
 
 def reset_workbench() -> None:
-    """Invalida la fotografía y la clave del editor después de una operación explícita."""
+    """Invalida la fotografía y la clave de las tres tablas después de una operación explícita."""
     st.session_state.pop("workbench_snapshot", None)
-    for prefix in ("workbench", "workbench_sent"):
-        st.session_state.pop(f"{prefix}_editor_key", None)
-        st.session_state.pop(f"{prefix}_editor_baseline", None)
     st.session_state.pop("workbench_save_errors", None)
-    st.session_state["workbench_revision"] = st.session_state.get("workbench_revision", 0) + 1
+    for prefix in ("workbench", "workbench_sent", "workbench_paused"):
+        forget_workbench_edits(prefix)
 
 
-def discard_sent_workbench_changes() -> None:
-    """Descarta sólo el histórico de Enviados; la mesa activa conserva sus ediciones."""
-    st.session_state.pop("workbench_sent_editor_key", None)
-    st.session_state.pop("workbench_sent_editor_baseline", None)
-    st.session_state["workbench_sent_revision"] = st.session_state.get("workbench_sent_revision", 0) + 1
+def forget_workbench_edits(prefix: str) -> None:
+    """Descarta sólo una tabla: con otra clave, el navegador la vuelve a crear limpia."""
+    st.session_state.pop(f"{prefix}_editor_key", None)
+    st.session_state.pop(f"{prefix}_editor_baseline", None)
+    st.session_state[f"{prefix}_revision"] = st.session_state.get(f"{prefix}_revision", 0) + 1
+
+
+def discard_workbench_table(prefix: str) -> None:
+    """Descarta una sola tabla (la activa, con sus fichas); lo pendiente en las otras se conserva.
+
+    Va en on_click: un st.rerun() a media página borra el estado de las tablas de abajo.
+    """
+    if prefix == "workbench":
+        order_detail.clear_drafts("apparatus")
+        st.session_state.pop("workbench_save_errors", None)
+    forget_workbench_edits(prefix)
+    if not workbench_pending_count():
+        # Nada más depende de esta fotografía: se muestra lo último de la hoja.
+        reset_workbench()
+
+
+def repeated_folios(table: pd.DataFrame) -> set[str]:
+    """Folios de ``table`` que están más de una vez en la hoja, aunque el otro renglón no se vea aquí."""
+    if ID_COLUMN not in table:
+        return set()
+    in_sheet = (st.session_state.get("workbench_snapshot") or {}).get("repeated_folios", ())
+    folios = table[ID_COLUMN]
+    return set(folios[folios.duplicated(keep=False) | folios.isin(in_sheet)])
+
+
+def warn_repeated_folios(table: pd.DataFrame) -> None:
+    """Un folio repetido no detiene a los demás, pero lo que se escriba en él no se guarda: hay que decirlo."""
+    if folios := sorted(repeated_folios(table)):
+        named = ", ".join(folios[:10]) + (f" y {len(folios) - 10} más" if len(folios) > 10 else "")
+        st.warning(f"Folio repetido en {SHEET_ESTATUS}: {named}. Lo que cambies en esos renglones "
+                   "no se guarda; corrige el folio en Google Sheets y pulsa Actualizar datos. "
+                   "Los demás pedidos sí se guardan.")
 
 
 def without_repeated_folios(
     baseline: pd.DataFrame, edited: pd.DataFrame
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Los folios repetidos se muestran en Enviados, pero no se pueden reactivar."""
+    """Los folios repetidos se muestran, pero no se guardan: no se sabe cuál renglón cambiar."""
     if ID_COLUMN not in baseline or ID_COLUMN not in edited:
         return baseline, edited
-    repeated = set(baseline.loc[baseline[ID_COLUMN].duplicated(keep=False), ID_COLUMN])
+    repeated = repeated_folios(baseline)
     return (
         baseline[~baseline[ID_COLUMN].isin(repeated)],
         edited[~edited[ID_COLUMN].isin(repeated)],
@@ -7041,12 +7082,16 @@ def without_repeated_folios(
 
 
 def workbench_pending_count() -> int:
-    """Suma la mesa activa, el histórico de Enviados y las fichas: refrescar perdería todo."""
-    return (workbench_grid_pending_count() + workbench_sent_pending_count()
-            + order_detail.pending_count("apparatus"))
+    """Suma las tres tablas y las fichas: refrescar o cambiar de vista perdería todo."""
+    return workbench_active_pending_count() + workbench_sent_pending_count() + workbench_paused_pending_count()
 
 
-def workbench_grid_pending_count(prefix: str = "workbench", *, skip_repeated: bool = False) -> int:
+def workbench_active_pending_count() -> int:
+    """La mesa activa y sus fichas, que se guardan y se descartan juntas."""
+    return workbench_grid_pending_count() + order_detail.pending_count("apparatus")
+
+
+def workbench_grid_pending_count(prefix: str = "workbench") -> int:
     key = st.session_state.get(f"{prefix}_editor_key", "")
     if not key:
         return 0
@@ -7056,21 +7101,23 @@ def workbench_grid_pending_count(prefix: str = "workbench", *, skip_repeated: bo
         return 0
     try:
         edited = response_frame(baseline, state, ID_COLUMN)
-        if skip_repeated:
-            baseline, edited = without_repeated_folios(baseline, edited)
-        return len(workbench_changes(baseline, edited))
+        return len(workbench_changes(*without_repeated_folios(baseline, edited)))
     except ValueError:
         # Un resultado incompleto tampoco debe permitir refrescar y perder ediciones.
         return 1
 
 
 def workbench_sent_pending_count() -> int:
-    return workbench_grid_pending_count("workbench_sent", skip_repeated=True)
+    return workbench_grid_pending_count("workbench_sent")
+
+
+def workbench_paused_pending_count() -> int:
+    return workbench_grid_pending_count("workbench_paused")
 
 
 def workbench_archive_pending() -> bool:
     """Hay etapas elegidas sin guardar en Enviados o Pausados; cualquier otro guardado las borraría."""
-    return workbench_sent_pending_count() > 0 or bool(st.session_state.get("workbench_paused_pending"))
+    return workbench_sent_pending_count() + workbench_paused_pending_count() > 0
 
 
 def workbench_has_pending_edits() -> bool:
@@ -7215,6 +7262,7 @@ def render_workbench_case_actions(selected: pd.DataFrame, current_user: str, pen
         return
     if len(selected) > 1:
         st.markdown(f"### Pedidos seleccionados · {len(selected)}")
+    # Cualquier acción de aquí reconstruye las tablas y borraría lo elegido en Enviados o Pausados.
     form_pending = bool(order_detail.pending_count("apparatus")) or workbench_archive_pending()
     if len(selected) > 1 and not form_pending and can_edit_orders(current_user):
         with st.expander("⚡ Cambiar etapa de los seleccionados", expanded=True):
@@ -7358,7 +7406,8 @@ def render_paused_workbench(
     """Muestra el archivo temporal y permite devolver cada caso a su flujo."""
     table = recent_first(table)
     expanded = bool(st.session_state.get("workbench_paused_expanded", False))
-    if not expanded and st.session_state.get("workbench_paused_pending"):
+    paused_pending = workbench_paused_pending_count() > 0
+    if not expanded and paused_pending:
         # Cerrar el expander desmonta la grilla; si hay cambios de etapa sin
         # guardar se perderían en silencio. Se mantiene abierto hasta que el
         # usuario guarde o descarte.
@@ -7396,7 +7445,6 @@ def render_paused_workbench(
         )
         if table.empty:
             st.info("No hay pedidos en confección en pausa.")
-            st.session_state["workbench_paused_pending"] = False
             return
         grid = workbench_display_df(table)
         grid.insert(0, "SELECCIONAR", False)
@@ -7405,14 +7453,18 @@ def render_paused_workbench(
             if column["field"] not in {"SELECCIONAR", STATUS_COLUMN}:
                 column["editable"] = False
         order_detail.lock_grid(options, bool(order_detail.pending_count("apparatus")))
-        key = f"workbench_paused_grid_{current_user}_{st.session_state.get('workbench_revision', 0)}"
+        key = f"workbench_paused_grid_{current_user}_{st.session_state.get('workbench_paused_revision', 0)}"
+        st.session_state["workbench_paused_editor_key"] = key
+        st.session_state["workbench_paused_editor_baseline"] = grid.copy()
         edited, _ = render_grid(grid, options, key)
+        if can_edit_orders(current_user):
+            warn_repeated_folios(grid)
+        baseline, reactivated = without_repeated_folios(grid, edited)
         try:
-            changes = workbench_changes(grid, edited)
+            changes = workbench_changes(baseline, reactivated)
         except ValueError as exc:
             st.error(str(exc))
             changes = []
-        st.session_state["workbench_paused_pending"] = bool(changes)
         invalid = [identifier for identifier, delta in changes if set(delta) != {STATUS_COLUMN}]
         if invalid:
             st.error("En el archivo de pausados sólo se puede cambiar la etapa.")
@@ -7420,16 +7472,27 @@ def render_paused_workbench(
             (identifier, delta) for identifier, delta in changes
             if set(delta) == {STATUS_COLUMN}
         ]
-        if st.button(
+        # Guardar reconstruye todas las tablas; no debe borrar ediciones de las otras.
+        other_pending = workbench_active_pending_count() + workbench_sent_pending_count() > 0
+        save_column, discard_column, count_column = st.columns([1.5, 1.3, 3.2])
+        if save_column.button(
             "Guardar y reactivar",
             key="save_paused_workbench",
             type="primary",
-            disabled=(not can_edit_orders(current_user) or not status_changes or bool(invalid) or bool(order_detail.pending_count("apparatus"))
-                      or workbench_sent_pending_count() > 0),
+            disabled=not can_edit_orders(current_user) or not status_changes or bool(invalid) or other_pending,
+            use_container_width=True,
         ):
-            saved, errors = save_workbench_changes(grid, edited, current_user)
+            saved, errors = save_workbench_changes(baseline, reactivated, current_user)
             st.session_state["workbench_feedback"] = (saved, errors)
             rerun_active_tab()
+        discard_column.button(
+            "Descartar cambios", key="discard_paused_workbench", disabled=not paused_pending,
+            use_container_width=True, on_click=discard_workbench_table, args=("workbench_paused",),
+        )
+        if other_pending:
+            count_column.caption("Guarda o descarta primero los cambios de la tabla principal, su ficha o Enviados.")
+        else:
+            count_column.caption(f"{len(changes)} pedidos con cambios de etapa")
 
 
 def render_sent_workbench(table: pd.DataFrame, current_user: str) -> None:
@@ -7437,8 +7500,7 @@ def render_sent_workbench(table: pd.DataFrame, current_user: str) -> None:
     can_reactivate = current_user in UNRESTRICTED_STAGE_USERS
     form_pending = order_detail.pending_count("apparatus") > 0
     # Guardar reconstruye todas las tablas; no debe borrar ediciones de arriba.
-    other_pending = (workbench_grid_pending_count() > 0 or form_pending
-                     or bool(st.session_state.get("workbench_paused_pending")))
+    other_pending = workbench_active_pending_count() + workbench_paused_pending_count() > 0
     sent_pending = workbench_sent_pending_count() > 0
     if "workbench_sent_feedback" in st.session_state:
         saved, errors = st.session_state.pop("workbench_sent_feedback")
@@ -7491,8 +7553,7 @@ def render_sent_workbench(table: pd.DataFrame, current_user: str) -> None:
             return
         grid = workbench_display_df(filtered)
         signature = hashlib.sha256(json.dumps([
-            current_user, st.session_state.get("workbench_revision", 0),
-            st.session_state.get("workbench_sent_revision", 0), search, apparatuses,
+            current_user, st.session_state.get("workbench_sent_revision", 0), search, apparatuses,
         ], sort_keys=True).encode()).hexdigest()[:16]
         key = f"workbench_sent_grid_{signature}"
         st.session_state["workbench_sent_editor_key"] = key
@@ -7500,6 +7561,8 @@ def render_sent_workbench(table: pd.DataFrame, current_user: str) -> None:
         options = workbench_sent_grid_options(grid, filtered, current_user)
         order_detail.lock_grid(options, form_pending)
         edited, _ = render_grid(grid, options, key)
+        if can_reactivate:
+            warn_repeated_folios(grid)
         baseline, reactivated = without_repeated_folios(grid, edited)
         try:
             changes = workbench_changes(baseline, reactivated)
@@ -7515,14 +7578,13 @@ def render_sent_workbench(table: pd.DataFrame, current_user: str) -> None:
             saved, errors = save_workbench_changes(baseline, reactivated, current_user, reactivate=True)
             st.session_state["workbench_sent_feedback"] = (saved, errors)
             rerun_active_tab()
-        if discard_column.button(
+        discard_column.button(
             "Descartar cambios", disabled=not changes and not sent_pending,
             use_container_width=True, key="workbench_sent_discard",
-        ):
-            discard_sent_workbench_changes()
-            rerun_active_tab()
+            on_click=discard_workbench_table, args=("workbench_sent",),
+        )
         if other_pending:
-            count_column.caption("Guarda o descarta primero los cambios de la tabla de pedidos activos.")
+            count_column.caption("Guarda o descarta primero los cambios de la tabla principal, su ficha o Pausados.")
         else:
             count_column.caption(f"{len(changes)} pedidos con cambios de etapa")
 
@@ -7557,6 +7619,8 @@ def render_workbench(current_user: str) -> None:
                                                         latest=latest),
                     "times": tiempos, "at": app_now(), "activity_order_ids": order_ids,
                     "activity_order_version": ACTIVITY_ORDER_VERSION,
+                    "repeated_folios": {folio for folio, times in Counter(
+                        clean_cell(value).strip() for value in order_ids).items() if folio and times > 1},
                     "sent_statuses": WORKBENCH_SENT_STATUSES}
         st.session_state["workbench_snapshot"] = snapshot
     if snapshot.get("activity_order_version") != ACTIVITY_ORDER_VERSION:
@@ -7601,10 +7665,7 @@ def render_workbench(current_user: str) -> None:
         with st.expander("➕ Nuevo pedido", expanded=False,
                          key="apparatus_new_order_expander", on_change="rerun") as new_order:
             if new_order.open:
-                if pending:
-                    st.info("Guarda o descarta los cambios de la tabla antes de crear un pedido.")
-                else:
-                    render_nuevo_pedido_tab()
+                render_nuevo_pedido_tab(blocked=pending)
     signal = render_workbench_signal_cards(table, len(paused_table), pending)
     previous_signal = st.session_state.get("workbench_signal_filter_previous")
     if signal == "🚫 Confección en pausa" and previous_signal != "🚫 Confección en pausa":
@@ -7725,22 +7786,25 @@ def render_workbench(current_user: str) -> None:
         selected_ids = edited.loc[edited["SELECCIONAR"].eq(True), ID_COLUMN]
         st.session_state["workbench_selected_ids"] = selected_ids.tolist()
         order_detail.note_selection(selected_ids.tolist(), "apparatus", edited.attrs.get("activeId"))
-        selected = filtered[filtered[ID_COLUMN].isin(selected_ids)]
+        selected = filtered[filtered[ID_COLUMN].isin(selected_ids) & ~filtered[ID_COLUMN].duplicated(keep=False)]
+        if can_edit_orders(current_user):
+            warn_repeated_folios(grid)
+        baseline, corrected = without_repeated_folios(grid, edited)
         try:
-            changes = workbench_changes(grid, edited)
+            changes = workbench_changes(baseline, corrected)
         except ValueError as exc:
             st.error(str(exc))
             changes = []
-        # Guardar reconstruye todas las tablas; no debe borrar lo elegido en Enviados.
+        # Guardar reconstruye todas las tablas; no debe borrar lo elegido en Enviados o Pausados.
         sent_pending = workbench_sent_pending_count() > 0
-        paused_pending = bool(st.session_state.get("workbench_paused_pending"))
+        paused_pending = workbench_paused_pending_count() > 0
         save_col, discard_col, count_col, pause_col, order_col = st.columns([1.2, 1.2, 1.5, 1.7, 1.2])
         if save_col.button("Guardar cambios", type="primary", disabled=not can_edit_orders(current_user) or not changes or form_pending or sent_pending or paused_pending,
                            use_container_width=True,
                            help="Primero guarda o descarta los cambios de Enviados o Pausados." if sent_pending or paused_pending else None):
             st.session_state.pop("workbench_save_errors", None)
             changed_ids = [identifier for identifier, _ in changes]
-            saved, errors = save_workbench_changes(grid, edited, current_user, select_catalog=catalog)
+            saved, errors = save_workbench_changes(baseline, corrected, current_user, select_catalog=catalog)
             if errors and not saved and "workbench_snapshot" in st.session_state:
                 for error in errors:
                     st.error(error)
@@ -7751,10 +7815,8 @@ def render_workbench(current_user: str) -> None:
                 if changed_ids:
                     st.session_state["workbench_scroll_to_id"] = changed_ids[0]
                 rerun_active_tab()
-        if discard_col.button("Descartar cambios", disabled=not pending, use_container_width=True):
-            order_detail.clear_drafts("apparatus")
-            reset_workbench()
-            rerun_active_tab()
+        discard_col.button("Descartar cambios", disabled=not workbench_active_pending_count(),
+                           use_container_width=True, on_click=discard_workbench_table, args=("workbench",))
         normalized_current_order = normalize_column_order(current_order, grid.columns)
         effective_saved_order = saved_order or initial_order
         if order_col.button("Guardar orden", disabled=not can_edit_orders(current_user) or pending or normalized_current_order == effective_saved_order,
@@ -7768,7 +7830,8 @@ def render_workbench(current_user: str) -> None:
                 st.error(message)
         if pause_col.button(
             "Confección en pausa",
-            disabled=not can_edit_orders(current_user) or bool(changes) or form_pending or sent_pending or selected.empty,
+            disabled=(not can_edit_orders(current_user) or bool(changes) or form_pending or sent_pending
+                      or paused_pending or selected.empty),
             use_container_width=True,
             help="Archiva temporalmente todos los pedidos marcados en la columna Abrir.",
         ):
@@ -7824,19 +7887,40 @@ def render_workbench_auxiliary(label: str, current_user: str) -> None:
         render_procesos_tab()
 
 
+def show_unseen_save_results() -> None:
+    """Si falla la lectura que sigue a un guardado, dice qué sí quedó para que nadie lo repita.
+
+    No los consume: el aviso normal sale con la tabla cuando se puede volver a leer.
+    """
+    if message := st.session_state.get("nuevo_pedido_success_message"):
+        st.success(message)
+    for key in ("workbench_feedback", "workbench_sent_feedback"):
+        saved, errors = st.session_state.get(key, ([], []))
+        if saved:
+            st.success("Sí se guardó: " + ", ".join(saved))
+        for error in errors:
+            st.error(error)
+
+
 def guard_workbench_tab_change(current_user: str) -> None:
     previous = st.session_state.get("workbench_active_tab", "📋 Seguimiento")
     key = f"lab_primary_tabs_{current_user}"
-    if (st.session_state.get(key) != previous
-            and (workbench_has_pending_edits() or st.session_state.get("workbench_paused_pending"))):
+    if st.session_state.get(key) != previous and workbench_has_pending_edits():
         st.session_state[key] = previous
-        st.session_state["workbench_tab_warning"] = True
+        st.session_state["workbench_tab_warning"] = previous
 
 
 @st.fragment(key="lab_active_tab_content")
 def render_workbench_tabs(current_user: str) -> None:
     """Ejecuta únicamente el contenido de la pestaña visible."""
     labels = workbench_tab_options(current_user)
+    pending = workbench_has_pending_edits()
+    # Arriba y fuera de las pestañas: el navegador se queda en la que se pulsó, y un
+    # aviso que empuja la tabla la vuelve a montar y le hace olvidar lo editado.
+    with st.container():
+        if warned := st.session_state.pop("workbench_tab_warning", ""):
+            st.warning(f"Tienes cambios sin guardar. Regresa a {warned} y guárdalos o descártalos "
+                       "antes de cambiar de pestaña.")
     tabs = st.tabs(
         labels,
         key=f"lab_primary_tabs_{current_user}",
@@ -7847,13 +7931,20 @@ def render_workbench_tabs(current_user: str) -> None:
             continue
         with tab:
             st.session_state["workbench_active_tab"] = label
-            if st.session_state.pop("workbench_tab_warning", False):
-                st.warning("Guarda o descarta los cambios antes de cambiar de pestaña.")
-            if label == "📋 Seguimiento":
-                render_workbench(current_user)
-            else:
-                render_workbench_auxiliary(label, current_user)
+            # Aquí y no sólo en main(): los clics de una pestaña no pasan por ahí.
+            try:
+                if label == "📋 Seguimiento":
+                    render_workbench(current_user)
+                else:
+                    render_workbench_auxiliary(label, current_user)
+            except Exception as exc:
+                show_unseen_save_results()
+                show_load_error(exc, f"la pestaña {label}", source="CONTROL APARATOS")
         break
+    if not pending and workbench_has_pending_edits():
+        # Al reconectarse, el navegador devuelve la tabla ya editada; Actualizar datos
+        # y los filtros se dibujaron antes de saberlo y borrarían esos cambios.
+        rerun_active_tab()
 
 
 def normalize_workspace_view(value: Any) -> str:
@@ -7889,25 +7980,36 @@ LAB_WORKSPACE_URL_VALUES = {
 
 
 def persist_workspace_view() -> None:
-    """Conserva la sección elegida al recargar o compartir el enlace."""
+    """Conserva la sección elegida en el enlace, o regresa a la anterior si tiene cambios sin guardar.
+
+    Se revisa al elegir: editar una celda sólo vuelve a dibujar la pestaña, así
+    que el selector no se entera de lo pendiente ni de que ya se guardó.
+    """
 
     selected_view = normalize_workspace_view(
         st.session_state.get(LAB_WORKSPACE_STATE_KEY, LAB_VIEW_APPARATUS)
     )
+    previous_view = normalize_workspace_view(get_query_param_value("vista"))
+    if selected_view != previous_view and workspace_has_pending_edits(previous_view):
+        st.session_state[LAB_WORKSPACE_STATE_KEY] = selected_view = previous_view
+        st.session_state["lab_workspace_pending_notice"] = True
     st.query_params["vista"] = LAB_WORKSPACE_URL_VALUES[selected_view]
 
 
+def shown_workspace_view() -> str:
+    """Sólo lee la vista: current_workspace_view() la reescribe y su selector ya puede existir."""
+
+    return normalize_workspace_view(st.session_state.get(LAB_WORKSPACE_STATE_KEY, LAB_VIEW_APPARATUS))
+
+
 def workspace_has_pending_edits(selected_view: str) -> bool:
-    """Evita perder cambios de una tabla al cambiar de área."""
+    """¿Se perdería algo sin guardar al salir de esta área?"""
 
     if selected_view == LAB_VIEW_APPARATUS:
         return workbench_has_pending_edits()
-    if selected_view == LAB_VIEW_GUIDES:
-        return False
-
-    snapshot = st.session_state.get(alineadores_pg.tracking_key("aligners_snapshot")) or {}
-    definitions = snapshot.get("definitions") or {}
-    return alineadores_pg.pending_change_count(definitions) > 0
+    if selected_view == LAB_VIEW_ALIGNERS:
+        return alineadores_pg.workspace_pending_edits() > 0
+    return False
 
 
 def render_workspace_header() -> str:
@@ -7915,7 +8017,6 @@ def render_workspace_header() -> str:
 
     selected_view = current_workspace_view()
     details = LAB_WORKSPACE_DETAILS[selected_view]
-    has_pending_edits = workspace_has_pending_edits(selected_view)
     with st.container(key="lab_workspace_header"):
         copy_column, switch_column = st.columns(
             [1.4, 1.15], gap="large", vertical_alignment="center"
@@ -7939,7 +8040,6 @@ def render_workspace_header() -> str:
                 selection_mode="single",
                 required=True,
                 on_change=persist_workspace_view,
-                disabled=has_pending_edits,
                 label_visibility="collapsed",
                 width="stretch",
             ) or LAB_VIEW_APPARATUS
@@ -7949,10 +8049,10 @@ def render_workspace_header() -> str:
                 f'<strong>{details["badge"]}</strong></div>',
                 unsafe_allow_html=True,
             )
-            if has_pending_edits:
+            if st.session_state.pop("lab_workspace_pending_notice", False):
                 st.markdown(
-                    '<div class="lab-workspace-pending">Guarda o descarta los '
-                    'cambios de la tabla para cambiar de vista.</div>',
+                    '<div class="lab-workspace-pending" role="status">No se cambió de vista porque había cambios '
+                    'sin guardar. Guárdalos o descártalos; si ya pulsaste Guardar, espera unos segundos.</div>',
                     unsafe_allow_html=True,
                 )
     return selected_view
@@ -8297,9 +8397,7 @@ def forms_notice_sources(current_user: str) -> list[dict[str, Any]]:
 def forms_notice_blocker() -> str:
     """Abrir una respuesta cambia de vista: igual que el selector, no con cambios sin guardar."""
 
-    # Sólo lee la vista: current_workspace_view() la reescribe y aquí su selector ya existe.
-    view = normalize_workspace_view(st.session_state.get(LAB_WORKSPACE_STATE_KEY, LAB_VIEW_APPARATUS))
-    if workspace_has_pending_edits(view):
+    if workspace_has_pending_edits(shown_workspace_view()):
         return "Guarda o descarta los cambios pendientes antes de abrir la respuesta."
     return ""
 
@@ -8329,8 +8427,7 @@ def apply_forms_notice_navigation() -> None:
 def forms_notice_hidden() -> bool:
     """Modo pantalla del Tablero: es una TV, nadie toca los avisos ni hace falta leer Forms."""
 
-    view = normalize_workspace_view(st.session_state.get(LAB_WORKSPACE_STATE_KEY, LAB_VIEW_APPARATUS))
-    return view == LAB_VIEW_ALIGNERS and bool(st.session_state.get(alineadores_pg.BOARD_SCREEN_KEY))
+    return shown_workspace_view() == LAB_VIEW_ALIGNERS and bool(st.session_state.get(alineadores_pg.BOARD_SCREEN_KEY))
 
 
 def render_forms_notices(slot: Any, current_user: str) -> None:
@@ -8356,6 +8453,46 @@ def render_forms_notices(slot: Any, current_user: str) -> None:
             forms_notice_blocker,
             forms_notice_hidden,
         )
+
+
+def render_new_session_notice() -> None:
+    """Avisa en la página abierta que lo que no se había guardado se perdió.
+
+    Si el servidor se reinicia, o tras más de dos minutos sin conexión, la página
+    vuelve sola pero con una sesión nueva, y Streamlit no lo dice. El navegador
+    recuerda la clave de su sesión y nota el cambio. En la TV no hay quien lo lea.
+    """
+    session = st.session_state.setdefault("lab_page_session", uuid4().hex)
+    show = "false" if forms_notice_hidden() else "true"
+    components.html(
+        """<script>
+        (function () {
+          var page = window.parent, doc = page.document, session = "@@SESSION@@", before = page.__labSession;
+          page.__labSession = session;
+          if (!before || before === session || !@@SHOW@@) return;
+          var old = doc.getElementById("lab-new-session");
+          if (old) old.remove();
+          var box = doc.createElement("div"), text = doc.createElement("div"), close = doc.createElement("button");
+          box.id = "lab-new-session";
+          box.setAttribute("role", "alert");
+          box.style.cssText = "position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:999991;" +
+            "width:min(560px,calc(100vw - 24px));box-sizing:border-box;display:flex;gap:12px;align-items:center;" +
+            "padding:12px 14px;border-radius:12px;background:#FFF0C8;color:#6E4800;border:1px solid #DCA544;" +
+            "font:14px/1.4 sans-serif;box-shadow:0 10px 30px rgba(0,0,0,.25)";
+          text.textContent = "La app se reinició o estuvo varios minutos sin conexión. Lo que no habías guardado " +
+            "pudo borrarse: revísalo y vuelve a escribir lo que falte.";
+          close.type = "button";
+          close.textContent = "Entendido";
+          close.style.cssText = "flex:none;border:0;border-radius:8px;padding:10px 14px;font:inherit;" +
+            "font-weight:700;cursor:pointer;background:#6E4800;color:#FFF";
+          // Como atributo corre en la página, aunque este iframe ya no exista.
+          close.setAttribute("onclick", "this.parentNode.remove()");
+          box.append(text, close);
+          doc.body.appendChild(box);
+        })();
+        </script>""".replace("@@SESSION@@", session).replace("@@SHOW@@", show),
+        height=0,
+    )
 
 
 def render_selected_workspace(selected_view: str, current_user: str) -> None:
@@ -8390,6 +8527,7 @@ def main() -> None:
         notices_slot = st.container()
         render_selected_workspace(selected_view, current_user)
         render_forms_notices(notices_slot, current_user)
+        render_new_session_notice()
     except Exception as exc:
         view, source = {
             LAB_VIEW_ALIGNERS: ("la vista de alineadores", "Control ALINEADORES"),

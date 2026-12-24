@@ -1996,7 +1996,7 @@ def render_forms_response_detail(source: dict[str, Any], selected_row: pd.Series
 
     if visible_details:
         cols = st.columns(2)
-        for idx, (column, value) in enumerate(visible_details[:12]):
+        for idx, (column, value) in enumerate(visible_details):
             icon = get_forms_field_icon(column)
             safe_column = html.escape(str(column))
             safe_value = html.escape(str(value))
@@ -3763,21 +3763,26 @@ def render_new_order(current_user: str, snapshot: dict[str, Any]) -> None:
         rerun_active_tab()
 
 
+def workspace_pending_edits() -> int:
+    """Todo lo que falta guardar en Alineadores: vista general, las tres hojas y sus fichas.
+
+    Lo usan las pestañas, el selector de vista, la campana de Forms y Cerrar sesión.
+    """
+    total = general_grid_change_count()
+    for _, sheet in GENERAL_ORIGINS:
+        with order_sheet_scope(sheet):
+            snapshot = st.session_state.get(tracking_key("aligners_snapshot")) or {}
+            total += pending_change_count(snapshot.get("definitions", {}))
+    return total
+
+
 def guard_tracking_tab_change(current_user: str) -> None:
     """Impide que Streamlit elimine el editor de una pestaña con cambios pendientes."""
     previous = st.session_state.get("aligners_active_tab", "📋 Seguimiento")
     key = f"aligners_primary_tabs_{current_user}"
-    # La vista general edita en las tres hojas; cada pestaña individual, sólo en la suya.
-    sheets = ([sheet for _, sheet in GENERAL_ORIGINS] if previous == GENERAL_TAB_LABEL
-              else [current_order_sheet()])
-    pending = previous == GENERAL_TAB_LABEL and general_grid_change_count() > 0
-    for sheet in sheets:
-        with order_sheet_scope(sheet):
-            snapshot = st.session_state.get(tracking_key("aligners_snapshot")) or {}
-            pending = pending or bool(pending_change_count(snapshot.get("definitions", {})))
-    if st.session_state.get(key) != previous and pending:
+    if st.session_state.get(key) != previous and workspace_pending_edits():
         st.session_state[key] = previous
-        st.session_state["aligners_tab_warning"] = True
+        st.session_state["aligners_tab_warning"] = previous
 
 
 def reset_workbench() -> None:
@@ -6188,6 +6193,13 @@ def render_app_tabs(current_user: str) -> None:
             previous = GENERAL_TAB_LABEL
         if previous != current:
             st.session_state[key] = previous
+    # Arriba y fuera de las pestañas: el navegador se queda en la que se pulsó, y un
+    # aviso que empuja la tabla la vuelve a montar y le hace olvidar lo editado.
+    with st.container():
+        if warned := st.session_state.pop("aligners_tab_warning", ""):
+            st.warning(f"Tienes cambios sin guardar. Regresa a {warned} y guárdalos o descártalos "
+                       "antes de cambiar de pestaña.")
+    pending = workspace_pending_edits() > 0
     tabs = st.tabs(
         labels,
         key=f"aligners_primary_tabs_{current_user}",
@@ -6203,8 +6215,6 @@ def render_app_tabs(current_user: str) -> None:
                 TRACKING_TAB_SHEETS.get(label, SHEET_ORDERS)
             )
             if label in TRACKING_TAB_SHEETS:
-                if st.session_state.pop("aligners_tab_warning", False):
-                    st.warning("Guarda o descarta los cambios antes de cambiar de pestaña.")
                 try:
                     ensure_times_headers()
                     render_workbench(current_user)
@@ -6212,8 +6222,6 @@ def render_app_tabs(current_user: str) -> None:
                     st.error(f"No se encontró la hoja {current_order_sheet()} en Control ALINEADORES. "
                              "Revisa su nombre y recarga la página después de agregarla.")
             elif label == GENERAL_TAB_LABEL:
-                if st.session_state.pop("aligners_tab_warning", False):
-                    st.warning("Guarda o descarta los cambios antes de cambiar de pestaña.")
                 render_general_workbench(current_user)
             elif label == "🚨 Alertas y pausas":
                 render_alerts(current_user)
@@ -6226,6 +6234,10 @@ def render_app_tabs(current_user: str) -> None:
             else:
                 render_aligners_forms_tab()
         break
+    if not pending and workspace_pending_edits():
+        # Al reconectarse, el navegador devuelve la tabla ya editada; Actualizar datos
+        # y los filtros se dibujaron antes de saberlo y borrarían esos cambios.
+        rerun_active_tab()
 
 
 def apply_custom_css() -> None:

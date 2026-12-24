@@ -121,7 +121,9 @@ Los detalles de persistencia y el alcance de los guardados se describen en
   "Reactivado desde el histórico de Enviados.".
 - Mientras haya etapas elegidas sin guardar en Enviados o Caso en pausa no se
   puede refrescar, cambiar de pestaña ni guardar la tabla principal; lo mismo
-  al revés. En Seguimiento General también se protegen las otras hojas.
+  al revés. En Seguimiento General también se protegen las otras hojas. El
+  selector de vista, la campana de Forms y **Cerrar sesión** hacen la misma
+  revisión: la app se queda donde estaba y avisa qué falta guardar.
 
 ## Ficha del pedido
 
