@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 from collections import Counter
-from functools import wraps
+from functools import lru_cache, wraps
 from threading import RLock
 from zoneinfo import ZoneInfo
 
@@ -62,7 +62,11 @@ def prepare_activity_column(worksheet, values: list[list[str]]) -> tuple[list[st
 
 def activity_timestamp(value):
     """Lee fechas ISO y de Sheets; las fechas sin zona son de Ciudad de México."""
-    text = str(value).strip()
+    return _activity_timestamp(str(value).strip())
+
+
+@lru_cache(maxsize=50_000)
+def _activity_timestamp(text):
     if text.lower() in {"", "none", "nan", "nat", "<na>"}:
         return pd.NaT
     try:

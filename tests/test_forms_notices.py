@@ -6,6 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import forms_notices as notices
+import google_access
 
 
 def keys(*timestamps):
@@ -457,7 +458,7 @@ def test_bell_reader_has_its_own_cache_and_never_waits_on_quota(monkeypatch):
         "__call__": lambda self, *_: FakeResponseSheet(error=gspread.exceptions.APIError(Response())),
         "clear": lambda self, *args: cleared.append(args),
     })())
-    monkeypatch.setattr(app.time, "sleep", lambda seconds: (_ for _ in ()).throw(AssertionError("esperó")))
+    monkeypatch.setattr(google_access.time, "sleep", lambda seconds: (_ for _ in ()).throw(AssertionError("esperó")))
     app.read_forms_notice_responses.clear()
     try:
         app.read_forms_notice_responses("sheet-1", "Respuestas")

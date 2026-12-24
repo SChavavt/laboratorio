@@ -14,11 +14,10 @@ import io
 import json
 import math
 import re
-import time
-import unicodedata
 import threading
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from contextlib import contextmanager
 from typing import Any, Callable, Iterable, Iterator
 from zoneinfo import ZoneInfo
@@ -39,6 +38,8 @@ from user_permissions import (APP_USERS, VIEW_AND_CREATE_USERS, can_change_statu
                               can_edit_orders, status_only)
 from grid_interactions import response_frame
 import dropdown_fields
+from google_access import is_google_sheets_rate_limit_error, limit_client, run_gsheets_request
+from text_cache import normalize_key
 from order_identifiers import identifier_resolver
 from copy import deepcopy
 from google.auth.transport.requests import AuthorizedSession
@@ -468,21 +469,25 @@ def clean_cell(value: Any) -> str:
 
 
 def normalize_text(value: Any) -> str:
-    text = clean_cell(value).strip()
-    normalized = unicodedata.normalize("NFKD", text)
-    without_accents = "".join(
-        character for character in normalized if not unicodedata.combining(character)
-    )
-    return without_accents.upper()
+    return normalize_key(clean_cell(value))
 
 
 def strip_visual_prefix(value: Any) -> str:
-    text = clean_cell(value).strip()
+    return _strip_visual_prefix(clean_cell(value).strip())
+
+
+@lru_cache(maxsize=50_000)
+def _strip_visual_prefix(text: str) -> str:
     return re.sub(r"^[^A-Za-zÁÉÍÓÚÜÑ0-9]+\s*", "", text).strip()
 
 
 def status_key(value: Any) -> str:
-    key = normalize_text(strip_visual_prefix(value))
+    return _status_key(clean_cell(value).strip())
+
+
+@lru_cache(maxsize=10_000)
+def _status_key(text: str) -> str:
+    key = normalize_text(strip_visual_prefix(text))
     key = key.replace("SET UP", "SETUP")
     key = re.sub(r"\s*/\s*", "/", key)
     key = re.sub(r"\s+", " ", key).strip(" .")
@@ -729,7 +734,12 @@ def parse_datetime_text(value: Any) -> pd.Timestamp:
     text = clean_cell(value).strip()
     if not text:
         return pd.NaT
-    normalized = " ".join(text.replace("/", "-").split())
+    known = _known_datetime(" ".join(text.replace("/", "-").split()))
+    return pd.to_datetime(text, errors="coerce", dayfirst=True) if known is None else known
+
+
+@lru_cache(maxsize=50_000)
+def _known_datetime(normalized: str) -> pd.Timestamp | None:
     for date_format in (
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%d %H:%M",
@@ -742,7 +752,7 @@ def parse_datetime_text(value: Any) -> pd.Timestamp:
             return pd.Timestamp(datetime.strptime(normalized, date_format))
         except ValueError:
             continue
-    return pd.to_datetime(text, errors="coerce", dayfirst=True)
+    return None
 
 
 def parse_simple_date(value: Any) -> date | None:
@@ -877,28 +887,6 @@ def signal_rank(signal: str) -> int:
 # ==============================
 # Autenticación y Google Sheets
 # ==============================
-def is_google_sheets_rate_limit_error(exc: Exception) -> bool:
-    if not isinstance(exc, gspread.exceptions.APIError):
-        return False
-    response = getattr(exc, "response", None)
-    status_code = getattr(response, "status_code", None)
-    text = str(exc).upper()
-    return status_code == 429 or "RATE_LIMIT_EXCEEDED" in text or "RESOURCE_EXHAUSTED" in text
-
-
-def run_gsheets_request(
-    operation: Callable[[], Any], *, retries: int = 3, base_delay: float = 1.0
-) -> Any:
-    for attempt in range(retries + 1):
-        try:
-            return operation()
-        except Exception as exc:
-            if not is_google_sheets_rate_limit_error(exc) or attempt >= retries:
-                raise
-            time.sleep(base_delay * (2**attempt))
-    raise RuntimeError("No se pudo completar la operación de Google Sheets.")
-
-
 def get_user_passwords(secret_source: Any | None = None) -> dict[str, str]:
     source = st.secrets if secret_source is None and hasattr(st, "secrets") else (secret_source or {})
     configured: dict[str, str] = {}
@@ -1075,7 +1063,7 @@ def _get_service_account_credentials() -> Credentials:
 
 
 def _get_gs_client():
-    return gspread.authorize(_get_service_account_credentials())
+    return limit_client(gspread.authorize(_get_service_account_credentials()))
 
 
 def get_service_account_email() -> str:
@@ -1198,13 +1186,16 @@ def canonical_header_key(value: Any) -> str:
     return " ".join(normalize_text(value).split())
 
 
+@lru_cache(maxsize=1)
+def _known_columns_by_key() -> dict[str, str]:
+    known = [*PRIMARY_COLUMNS, *TIMES_HEADERS, LAST_EDIT_COLUMN]
+    return {canonical_header_key(column): column for column in reversed(known)}
+
+
 def canonical_column_name(value: Any) -> str:
     cleaned = clean_cell(value).strip()
     key = canonical_header_key(cleaned)
-    for known in [*PRIMARY_COLUMNS, *TIMES_HEADERS, LAST_EDIT_COLUMN]:
-        if canonical_header_key(known) == key:
-            return known
-    return cleaned
+    return _known_columns_by_key().get(key, cleaned)
 
 
 def get_header_position(headers: list[str], column: str) -> int | None:

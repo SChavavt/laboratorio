@@ -5,18 +5,18 @@ import itertools
 import json
 import math
 import re
-import time
-import unicodedata
 from functools import lru_cache
 from pathlib import PurePosixPath
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
-from typing import Any, Callable
+from typing import Any
 
 import boto3
 import gspread
 import pandas as pd
+from google_access import is_google_sheets_rate_limit_error, limit_client, run_gsheets_request
 from order_identifiers import identifier_resolver
+from text_cache import normalize_key
 import streamlit as st
 import streamlit.components.v1 as components
 from connection_watchdog import install_connection_watchdog
@@ -716,12 +716,7 @@ def normalize_text(value: Any) -> str:
 
     if value is None:
         return ""
-    text = str(value).strip()
-    normalized = unicodedata.normalize("NFKD", text)
-    without_accents = "".join(
-        char for char in normalized if not unicodedata.combining(char)
-    )
-    return without_accents.upper()
+    return normalize_key(str(value))
 
 
 def parse_datetime_text(value: Any, *, dayfirst: bool = True) -> pd.Timestamp:
@@ -861,19 +856,17 @@ def build_selectbox_options(fixed_options: list[str], current_value: str) -> lis
     return options
 
 
+_VENDOR_BY_LABEL = {label: name for name, label in VENDEDOR_DISPLAY.items()}
+_DISPLAY_VALUES = {value for options in DISPLAY_OPTIONS_BY_COLUMN.values() for value in options.values()}
+
+
 def clean_display_value(value: Any) -> str:
     """Quita el emoji de una opción visual antes de guardar en Google Sheets."""
 
     text = clean_cell(value).strip()
-    vendor_values = {label: name for name, label in VENDEDOR_DISPLAY.items()}
-    if text in vendor_values:
-        return vendor_values[text]
-    display_values = {
-        display_value
-        for display_options in DISPLAY_OPTIONS_BY_COLUMN.values()
-        for display_value in display_options.values()
-    }
-    return text.split(" ", 1)[1] if text in display_values and " " in text else text
+    if text in _VENDOR_BY_LABEL:
+        return _VENDOR_BY_LABEL[text]
+    return text.split(" ", 1)[1] if text in _DISPLAY_VALUES and " " in text else text
 
 
 @lru_cache(maxsize=512)
@@ -1095,14 +1088,16 @@ def known_estatus_columns() -> set[str]:
     }
 
 
+@lru_cache(maxsize=1)
+def _known_columns_by_key() -> dict[str, str]:
+    return {canonical_header_key(column): column for column in known_estatus_columns()}
+
+
 def canonical_column_name(column: str) -> str:
     """Devuelve el nombre esperado de una columna aunque Sheets traiga espacios extra."""
 
-    column_key = canonical_header_key(column)
-    for known_column in known_estatus_columns():
-        if canonical_header_key(known_column) == column_key:
-            return known_column
-    return clean_cell(column).strip()
+    known_column = _known_columns_by_key().get(canonical_header_key(column))
+    return known_column if known_column is not None else clean_cell(column).strip()
 
 
 def values_equivalent_for_column(column: str, old_value: Any, new_value: Any) -> bool:
@@ -1315,15 +1310,17 @@ def business_hours_elapsed(start_datetime: datetime, now: datetime) -> float:
     return elapsed
 
 
+_STATUS_ALIAS_BY_KEY: dict[str, str] = {}
+for _old, _new in STATUS_ALIASES.items():
+    _STATUS_ALIAS_BY_KEY.setdefault(normalize_text(_old), _new)
+
+
 def normalize_status_alias(status: Any) -> str:
     """Normaliza status antiguos de ESTATUS APARATOS al nombre programado vigente."""
 
     cleaned_status = clean_display_value(clean_cell(status).strip())
     status_norm = normalize_text(cleaned_status)
-    for old_status, new_status in STATUS_ALIASES.items():
-        if normalize_text(old_status) == status_norm:
-            return new_status
-    return cleaned_status
+    return _STATUS_ALIAS_BY_KEY.get(status_norm, cleaned_status)
 
 
 # PROCESOS POR APARATO son notas manuales, no etapas: si algún día se agregan
@@ -2636,35 +2633,6 @@ def calculate_alert_state(
     return "En tiempo"
 
 
-def is_google_sheets_rate_limit_error(exc: Exception) -> bool:
-    """Detecta errores 429 de cuota/rate limit de Google Sheets."""
-
-    if not isinstance(exc, gspread.exceptions.APIError):
-        return False
-    response = getattr(exc, "response", None)
-    status_code = getattr(response, "status_code", None)
-    error_text = str(exc).upper()
-    return (
-        status_code == 429
-        or "RATE_LIMIT_EXCEEDED" in error_text
-        or "RESOURCE_EXHAUSTED" in error_text
-    )
-
-
-def run_gsheets_request(
-    operation: Callable[[], Any], *, retries: int = 3, base_delay: float = 1.0
-) -> Any:
-    """Ejecuta una operación de Google Sheets con reintentos ante cuota 429."""
-
-    for attempt in range(retries + 1):
-        try:
-            return operation()
-        except Exception as exc:
-            if not is_google_sheets_rate_limit_error(exc) or attempt >= retries:
-                raise
-            time.sleep(base_delay * (2 ** attempt))
-    raise RuntimeError("No se pudo completar la operación de Google Sheets.")
-
 # ==============================
 # 🔐 CLIENTE GOOGLE SHEETS
 # ==============================
@@ -2672,7 +2640,7 @@ def _get_gs_client():
     creds_str = st.secrets["gsheets"]["google_credentials"]
     creds_info = json.loads(creds_str)
     credentials = Credentials.from_service_account_info(creds_info, scopes=SCOPE)
-    return gspread.authorize(credentials)
+    return limit_client(gspread.authorize(credentials))
 
 
 @st.cache_resource

@@ -1,0 +1,285 @@
+"""Acceso a Google Sheets compartido por Aparatos, Alineadores y Guías.
+
+Reúne en un solo lugar los límites de espera, qué se reintenta, el texto que ve
+la persona cuando Google falla y la comprobación de que cada cambio quedó en el
+renglón de su folio.
+"""
+
+import re
+import time
+from typing import Any, Callable, Iterator
+
+import gspread
+import requests
+from google.auth.exceptions import TransportError
+from gspread.cell import Cell
+from gspread.utils import absolute_range_name, cell_list_to_rect, rowcol_to_a1
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+
+SHEETS_HOST = "https://sheets.googleapis.com/"
+# Segundos para conectar y para esperar la respuesta. Sin límite, una petición que
+# Google no contesta detenía a todas las personas.
+REQUEST_TIMEOUT = (10, 45)
+
+QUOTA_TEXT = ("Google pidió esperar porque hubo demasiadas consultas en un minuto. "
+              "Espera 1 minuto y vuelve a intentar.")
+DOWN_TEXT = "Google Sheets no contestó. Espera unos segundos y vuelve a intentar."
+
+
+class RowChanged(RuntimeError):
+    """El renglón ya no es el mismo que se leyó: no se escribió el cambio."""
+
+
+class UnconfirmedWrite(RuntimeError):
+    """Google no contestó y no se pudo comprobar si el cambio quedó guardado."""
+
+
+# ==============================
+# Cliente, reintentos y errores
+# ==============================
+def limit_client(client, *, timeout: tuple[float, float] = REQUEST_TIMEOUT, retry_reads: bool = True):
+    """Pone límite de espera y repite sólo lecturas (GET) ante una falla momentánea.
+
+    Una escritura nunca se repite sola: pudo aplicarse aunque la respuesta se perdiera.
+    """
+    client.set_timeout(timeout)
+    if retry_reads:
+        client.session.mount(SHEETS_HOST, HTTPAdapter(max_retries=Retry(
+            total=2, connect=2, read=1, status=2, backoff_factor=0.5,
+            status_forcelist=(500, 502, 503, 504), allowed_methods=("GET",),
+            raise_on_status=False, respect_retry_after_header=False)))
+    return client
+
+
+def is_google_sheets_rate_limit_error(exc: BaseException) -> bool:
+    """Detecta errores 429 de cuota/rate limit de Google Sheets."""
+
+    if not isinstance(exc, gspread.exceptions.APIError):
+        return False
+    text = str(exc).upper()
+    return _status_code(exc) == 429 or "RATE_LIMIT_EXCEEDED" in text or "RESOURCE_EXHAUSTED" in text
+
+
+def run_gsheets_request(operation: Callable[[], Any], *, retries: int = 3, base_delay: float = 1.0) -> Any:
+    """Ejecuta una operación de Google Sheets con reintentos sólo ante cuota 429.
+
+    Un 429 se rechaza antes de aplicarse, así que repetirlo nunca duplica.
+    """
+    for attempt in range(retries + 1):
+        try:
+            return operation()
+        except Exception as exc:
+            if not is_google_sheets_rate_limit_error(exc) or attempt >= retries:
+                raise
+            time.sleep(base_delay * (2 ** attempt))
+    raise RuntimeError("No se pudo completar la operación de Google Sheets.")
+
+
+def _status_code(exc: BaseException) -> int | None:
+    return getattr(getattr(exc, "response", None), "status_code", None)
+
+
+def _is_service_failure(exc: BaseException) -> bool:
+    """Corte, límite de espera o 5xx: Google no dijo que no, sólo no contestó bien."""
+    if isinstance(exc, gspread.exceptions.APIError):
+        return (_status_code(exc) or 0) >= 500
+    return isinstance(exc, (requests.exceptions.RequestException, TransportError, TimeoutError, ConnectionError))
+
+
+def _error_chain(exc: BaseException | None) -> Iterator[BaseException]:
+    """La excepción y sus causas; Streamlit envuelve los errores de cada fragmento."""
+    pending, seen = [exc], set()
+    while pending:
+        current = pending.pop(0)
+        if not isinstance(current, BaseException) or id(current) in seen:
+            continue
+        seen.add(id(current))
+        yield current
+        pending.extend([*current.args, current.__cause__, current.__context__])
+
+
+def google_error_kind(exc: BaseException) -> str:
+    """"quota", "down", "tab", "access" o "" si la falla no viene de Google Sheets."""
+    for error in _error_chain(exc):
+        if is_google_sheets_rate_limit_error(error):
+            return "quota"
+        if isinstance(error, gspread.exceptions.WorksheetNotFound):
+            return "tab"
+        if isinstance(error, gspread.exceptions.SpreadsheetNotFound) or (
+                isinstance(error, gspread.exceptions.APIError) and _status_code(error) in (401, 403, 404)):
+            return "access"
+        if _is_service_failure(error):
+            return "down"
+    return ""
+
+
+def google_error_text(exc: BaseException) -> str:
+    """Explicación sencilla de una falla de Google, o "" si es de otro tipo."""
+    kind = google_error_kind(exc)
+    if kind == "tab":
+        name = next((str(error) for error in _error_chain(exc)
+                     if isinstance(error, gspread.exceptions.WorksheetNotFound)), "")
+        return f"No encontré la pestaña «{name}» en Google Sheets. Revisa que no la hayan renombrado."
+    return {"quota": QUOTA_TEXT, "down": DOWN_TEXT,
+            "access": "La app no tiene acceso al archivo de Google Sheets, o ya no existe."}.get(kind, "")
+
+
+# ==============================
+# Escrituras comprobadas
+# ==============================
+def literal_text(value: str) -> str:
+    """Texto libre que Sheets no debe interpretar como fórmula ("- falta una pieza")."""
+    return f"'{value}" if value[:1] in {"=", "+", "-"} else value
+
+
+def confirmed_request(send: Callable[[], Any], confirm: Callable[[], bool], *, retries: int = 3,
+                      base_delay: float = 1.0) -> Any:
+    """Envía una escritura y, si la respuesta se pierde, comprueba si quedó antes de avisar.
+
+    ``confirm`` relee la hoja. Nunca se repite la escritura: si no se ve, puede
+    aplicarse después y repetirla dejaría dos.
+    """
+    try:
+        return run_gsheets_request(send, retries=retries, base_delay=base_delay)
+    except Exception as exc:
+        if not _is_service_failure(exc):
+            raise
+        time.sleep(base_delay)
+        try:
+            found = confirm()
+        except Exception:
+            found = False
+        if found:
+            return None
+        raise UnconfirmedWrite(
+            "Google no contestó y no se pudo confirmar si quedó guardado. "
+            "Pulsa Actualizar datos y revisa el pedido antes de volver a guardar.") from exc
+
+
+def _cell_text(row: list[Any], position: int) -> str:
+    value = row[position - 1] if 0 < position <= len(row) else ""
+    return "" if value is None else str(value).strip()
+
+
+def _rows_with_key(values: list[list[Any]], key: dict[int, str], first_row: int) -> list[int]:
+    return [number for number, row in enumerate(values[first_row - 1:], start=first_row)
+            if all(_cell_text(row, position) == text.strip() for position, text in key.items())]
+
+
+def _restorable(text: str) -> str:
+    """Una fecha mostrada día/mes/año se devuelve en ISO para que Sheets no la cambie."""
+    match = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{4})((?: .*)?)", text)
+    if match:
+        return f"{match[3]}-{int(match[2]):02d}-{int(match[1]):02d}{match[4]}"
+    return text if re.fullmatch(r"[+-]?\d+(?:[.,]\d+)*", text) else literal_text(text)
+
+
+def _send_row(worksheet, row_number: int, cells: dict[int, Any], key: dict[int, str],
+              header_cells: list[Cell], option: str) -> dict[int, str] | None:
+    """Escribe el renglón y devuelve el folio que Google dice que quedó en él.
+
+    El folio viaja vacío (None = no tocar) dentro del mismo rango; pedir los
+    valores en la respuesta no gasta otra consulta.
+    """
+    updates = [Cell(row_number, position, value) for position, value in cells.items()] + list(header_cells)
+    if not isinstance(worksheet, gspread.Worksheet):
+        worksheet.update_cells(updates, value_input_option=option)
+        return None
+    updates.extend(Cell(row_number, position, None) for position in key if position not in cells)
+    top, bottom = min(cell.row for cell in updates), max(cell.row for cell in updates)
+    left, right = min(cell.col for cell in updates), max(cell.col for cell in updates)
+    response = worksheet.spreadsheet.values_update(
+        absolute_range_name(worksheet.title, f"{rowcol_to_a1(top, left)}:{rowcol_to_a1(bottom, right)}"),
+        params={"valueInputOption": option, "includeValuesInResponse": "true"},
+        body={"values": cell_list_to_rect(updates)},
+    )
+    data = response.get("updatedData") if isinstance(response, dict) else None
+    if not isinstance(data, dict):
+        return None
+    rows = data.get("values") or []
+    written = rows[row_number - top] if row_number - top < len(rows) else []
+    return {position: _cell_text(written, position - left + 1) for position in key}
+
+
+def write_row(
+    worksheet,
+    row_number: int,
+    cells: dict[int, Any],
+    *,
+    key: dict[int, str],
+    values: list[list[Any]],
+    first_row: int,
+    header_cells: list[Cell] = (),
+    was_saved: Callable[[list[Any]], bool] = lambda row: False,
+    option: str = "USER_ENTERED",
+) -> tuple[int, str]:
+    """Escribe ``cells`` ({columna: valor}) en el renglón de ``key`` y comprueba que cayó ahí.
+
+    Sheets escribe por número de renglón. Si alguien borra, inserta u ordena
+    renglones entre la lectura (``values``) y la escritura, el cambio caería en
+    otro pedido: se vuelve a buscar el folio antes de cada reintento y se revisa
+    el folio que devuelve la propia escritura. Si cayó en otro, se le devuelven
+    sus valores y se escribe en el correcto. Devuelve el renglón final y un
+    aviso para la persona ("" si no pasó nada).
+    """
+    name = next(iter(key.values()), "")
+    original = values[row_number - 1] if row_number <= len(values) else []
+    warning = ""
+
+    def relocate() -> int:
+        nonlocal values
+        values = worksheet.get_all_values()
+        rows = _rows_with_key(values, key, first_row)
+        if len(rows) != 1:
+            raise RowChanged(f"{name} ya no está una sola vez en la hoja. Actualiza los datos antes de guardar.")
+        current = values[rows[0] - 1]
+        if any(_cell_text(current, position) != _cell_text(original, position) for position in cells):
+            raise RowChanged(f"Otra persona cambió {name} mientras se guardaba. Actualiza los datos antes de guardar.")
+        return rows[0]
+
+    def saved_after_all() -> bool:
+        rows = _rows_with_key(fresh := worksheet.get_all_values(), key, first_row)
+        return len(rows) == 1 and was_saved(fresh[rows[0] - 1])
+
+    for turn in range(3):
+        state = {"row": row_number, "first": turn == 0}
+
+        def send():
+            if not state["first"]:
+                state["row"] = relocate()
+            state["first"] = False
+            return _send_row(worksheet, state["row"], cells, key, list(header_cells), option)
+
+        landed = confirmed_request(send, saved_after_all)
+        row_number = state["row"]
+        if landed is None or all(landed[position] == text.strip() for position, text in key.items()):
+            return row_number, warning
+        other = next(iter(landed.values()), "")
+        _give_back(worksheet, row_number, cells, landed, values, first_row, name)
+        warning = (f"Alguien movió renglones en la hoja mientras se guardaba {name}. "
+                   f"El cambio cayó un momento en {other or 'un renglón vacío'} y se corrigió; revisa los dos.")
+    raise RowChanged(f"Los renglones de la hoja se están moviendo y {name} no se guardó. Vuelve a intentar.")
+
+
+def _give_back(worksheet, row_number: int, cells: dict[int, Any], landed: dict[int, str],
+               values: list[list[Any]], first_row: int, name: str) -> None:
+    """Regresa al pedido equivocado lo que tenía en las celdas que se acaban de escribir."""
+    other = next(iter(landed.values()), "")
+    previous: list[Any] = []
+    if any(landed.values()):
+        rows = _rows_with_key(values, landed, first_row)
+        previous = values[rows[0] - 1] if len(rows) == 1 else None
+    problem = (f"Alguien movió renglones en la hoja y el cambio de {name} quedó en "
+               f"{other or 'un renglón vacío'} (renglón {row_number}). Revisa los dos en Google Sheets.")
+    if previous is None:
+        raise RowChanged(problem)
+    restored = {position: _restorable(_cell_text(previous, position)) for position in cells}
+    try:
+        again = run_gsheets_request(
+            lambda: _send_row(worksheet, row_number, restored, landed, [], "USER_ENTERED"))
+    except Exception as exc:
+        raise RowChanged(problem) from exc
+    if again is not None and again != landed:
+        raise RowChanged(problem)

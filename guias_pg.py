@@ -16,7 +16,7 @@ import re
 import time
 import uuid
 from datetime import date, datetime, timedelta
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
@@ -24,6 +24,7 @@ import gspread
 import pandas as pd
 import streamlit as st
 from google.oauth2.service_account import Credentials
+from google_access import limit_client, run_gsheets_request
 from streamlit.errors import StreamlitAPIException
 from guias_clientes import SavedAddress, build_client_directory, saved_address_label
 from guias_lectura import UPLOAD_TYPES, Lectura, combinar_lecturas, leer_archivo, leer_texto, normalizar
@@ -173,25 +174,6 @@ def rerun_active_tab() -> None:
         st.rerun()
 
 
-def is_google_sheets_rate_limit_error(exc: Exception) -> bool:
-    if not isinstance(exc, gspread.exceptions.APIError):
-        return False
-    status_code = getattr(getattr(exc, "response", None), "status_code", None)
-    error_text = str(exc).upper()
-    return status_code == 429 or "RATE_LIMIT_EXCEEDED" in error_text or "RESOURCE_EXHAUSTED" in error_text
-
-
-def run_gsheets_request(operation: Callable[[], Any], *, retries: int = 3, base_delay: float = 1.0) -> Any:
-    for attempt in range(retries + 1):
-        try:
-            return operation()
-        except Exception as exc:
-            if not is_google_sheets_rate_limit_error(exc) or attempt >= retries:
-                raise
-            time.sleep(base_delay * (2 ** attempt))
-    raise RuntimeError("No se pudo completar la operación de Google Sheets.")
-
-
 # ==============================
 # Configuración y conexión
 # ==============================
@@ -230,7 +212,7 @@ def configured_credentials_info(secret_source: Any | None = None) -> dict[str, A
 
 def _get_gs_client():
     credentials = Credentials.from_service_account_info(configured_credentials_info(), scopes=SCOPE)
-    return gspread.authorize(credentials)
+    return limit_client(gspread.authorize(credentials))
 
 
 @st.cache_resource
