@@ -205,16 +205,18 @@ def test_payment_panel_that_cannot_be_read_lets_retry(book, payment):  # noqa: F
     assert not errors(at) and any("Guardar estado del pago" in button.label for button in at.button)
 
 
-@pytest.mark.parametrize("function, label", [("payment", "Guardar estado del pago"),
-                                             ("planning", "Guardar cambio de planeación")])
-def test_a_started_panel_save_never_runs_in_the_page_thread(request, book, monkeypatch, function, label):  # noqa: F811
-    """Streamlit corta el hilo de la página al recargar; el guardado va en otro."""
-    at = request.getfixturevalue(function)()
-    names = []
-    note = [lambda _: names.append(save_guard.threading.current_thread().name)] * 3
+@pytest.mark.parametrize("function, label, args", [
+    ("payment", "Guardar estado del pago", []), ("planning", "Guardar cambio de planeación", []),
+    ("batch", "Cambiar STATUS de seleccionados", ["Cambiar STATUS de seleccionados"]),
+    ("batch", "Marcar seleccionados como impresión", ["Marcar seleccionados como impresión"])])
+def test_a_started_panel_save_never_runs_in_the_page_thread(request, book, function, label, args):  # noqa: F811
+    """Streamlit corta el hilo de la página al recargar; todo el guardado va en otro."""
+    at = request.getfixturevalue(function)(*args)
+    threads = []
+    note = [lambda _: threads.append(save_guard.threading.current_thread())] * 9
     book.plan = {("write", ESTATUS): list(note), ("write", TIEMPOS): list(note)}
     press(at, label)
-    assert len(names) >= 2 and set(names) == {"guardado"}
+    assert len(threads) >= 2 and len(set(threads)) == 1 and threads[0].name == "guardado"
 
 
 # ==============================
@@ -357,3 +359,48 @@ def test_vero_comment_stays_with_its_order(book, vero):  # noqa: F811
     vero.mark(1)
     press(vero, "Cambiar a")
     assert all("platina" not in entry["COMENTARIOS_CAMBIO"] for entry in book.all("002", TIEMPOS))
+
+
+# ==============================
+# Impresión y avance por lote
+# ==============================
+@pytest.fixture
+def batch(book, panel):  # noqa: F811
+    """Tres pedidos marcados; ``button`` elige el formulario y todos sus pedidos."""
+    def choose(button):
+        printing = "impresión" in button
+        status, printed = ("LISTO P/SINTERIZADO", "") if printing else ("ELABORACIÓN PLATINA", "23/12/2026")
+        for number, row in enumerate(book.rows[ESTATUS][2:5], start=1):
+            row[2], row[HEADERS.index("FECHA IMPRESIÓN")] = status, printed
+            book.rows[TIEMPOS][number] = log(number, row[0], status)
+        at = panel("render_lesly_tab", "001", "002", "003")
+        at.multiselect[0 if printing else 1].set_value(["001", "002", "003"])
+        book.calls.clear()
+        return at
+    return choose
+
+
+BATCHES = [("Cambiar STATUS de seleccionados", {"001", "003"}, "→ EN SINTERIZADO Y HORNEADO"),
+           ("Marcar seleccionados como impresión", {"001", "003"}, "")]
+
+
+@pytest.mark.parametrize("button, kept, shown", BATCHES)
+def test_batch_tells_why_an_order_was_rejected_and_saves_the_rest(book, batch, button, kept, shown):  # noqa: F811
+    at = batch(button)
+    book.rows[ESTATUS][3][2] = "CANCELO"
+    press(at, button)
+    saved, problems = at.session_state["workbench_feedback"]
+    assert {text.split(" ")[0] for text in saved} == kept and all(text.endswith(shown) for text in saved)
+    assert len(problems) == 1 and "002: Otro usuario cambió STATUS" in problems[0]
+    assert book.find("002")["STATUS"] == "CANCELO"
+
+
+@pytest.mark.parametrize("button, kept, shown", BATCHES)
+def test_batch_stops_when_google_fails_and_names_what_was_not_tried(book, batch, button, kept, shown):  # noqa: F811
+    at = batch(button)
+    book.plan["write", ESTATUS] = [None, *[api_error(429)] * 9]
+    press(at, button)
+    saved, problems = at.session_state["workbench_feedback"]
+    assert [text.split(" ")[0] for text in saved] == ["001"]
+    assert problems[0].startswith("002: ") and google_access.QUOTA_TEXT in problems[0]
+    assert "No se intentó guardar: 003" in problems[1] and len(problems) == 2

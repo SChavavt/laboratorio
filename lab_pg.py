@@ -2404,6 +2404,7 @@ def mark_case_for_printing(identifier: str, row: pd.Series, current_user: str) -
             "success": False,
             "message": estatus_result["error"]
             or f"No se pudo guardar {ESTATUS_PRINT_DATE_COLUMN} en ESTATUS APARATOS.",
+            "service_error": estatus_result.get("service_error", False),
         }
 
     message = f"{identifier} marcado como impresión el {printed_at}."
@@ -6009,6 +6010,35 @@ def render_pagos_tab(current_user: str, selected_row: pd.Series | None = None) -
                     rerun_active_tab()
 
 
+@uninterrupted
+def save_printing_batch(identifiers: list[str], rows: dict[str, pd.Series], current_user: str) -> None:
+    """Marca varios pedidos como impresión con las reglas de cualquier lote de la tabla."""
+
+    def print_one(identifier: str) -> dict[str, Any]:
+        result = mark_case_for_printing(identifier, rows[identifier], current_user)
+        return {"error": "" if result["success"] else result["message"],
+                "service_error": result.get("service_error", False)}
+
+    st.session_state["workbench_feedback"] = save_order_batch(identifiers, print_one)
+
+
+@uninterrupted
+def save_printed_stage_batch(
+    identifiers: list[str], rows: dict[str, pd.Series], next_statuses: dict[str, str], current_user: str
+) -> None:
+    """Pasa varios pedidos a su siguiente etapa con las reglas de cualquier lote de la tabla."""
+
+    def advance_one(identifier: str) -> dict[str, Any]:
+        outcome: dict[str, Any] = {}
+        advance_case_status(identifier=identifier, row=rows[identifier], new_status=next_statuses[identifier],
+                            current_user=current_user, outcome=outcome)
+        return outcome
+
+    saved, errors = save_order_batch(identifiers, advance_one)
+    st.session_state["workbench_feedback"] = (
+        [f"{identifier} → {next_statuses[identifier]}" for identifier in saved], errors)
+
+
 def render_lesly_tab(current_user: str, selected_cases: pd.DataFrame | None = None) -> None:
     if selected_cases is None:  # En la ficha, el desplegable ya nombra la sección.
         st.subheader("🖨️ Impresión y Sinterizado")
@@ -6103,20 +6133,7 @@ def render_lesly_tab(current_user: str, selected_cases: pd.DataFrame | None = No
         if not selected_to_print:
             st.warning("Selecciona al menos un pedido para marcar como impresión.")
         else:
-            successes = []
-            failures = []
-            for identifier in selected_to_print:
-                result = mark_case_for_printing(identifier, row_by_id[identifier], current_user)
-                if result["success"]:
-                    successes.append(identifier)
-                else:
-                    failures.append(f"{identifier}: {result['message']}")
-            if successes:
-                st.success(f"Pedidos marcados como impresión: {', '.join(successes)}.")
-            if failures:
-                st.error("No se pudieron marcar: " + " | ".join(failures))
-            reset_workbench()
-            st.session_state["workbench_feedback"] = (successes, failures)
+            save_printing_batch(selected_to_print, row_by_id, current_user)
             rerun_active_tab()
 
     with st.form("lesly_advance_printed_form"):
@@ -6142,37 +6159,7 @@ def render_lesly_tab(current_user: str, selected_cases: pd.DataFrame | None = No
         if not selected_to_advance:
             st.warning("Selecciona al menos un pedido habilitado para cambiar STATUS.")
         else:
-            successes = []
-            failures = []
-            for identifier in selected_to_advance:
-                case_row = row_by_id[identifier]
-                current_status = normalize_status_alias(
-                    get_row_value_by_column(case_row, STATUS_COLUMN, "")
-                )
-                if transition_requires_print_mark(
-                    "Lesly", current_status, next_status_by_id.get(identifier, ""), case_row
-                ):
-                    failures.append(f"{identifier}: falta {ESTATUS_PRINT_DATE_COLUMN}.")
-                    continue
-                next_status = next_status_by_id.get(identifier, "")
-                if not next_status:
-                    failures.append(f"{identifier}: no tiene siguiente STATUS permitido.")
-                    continue
-                if advance_case_status(
-                    identifier=identifier,
-                    row=case_row,
-                    new_status=next_status,
-                    current_user=current_user,
-                ):
-                    successes.append(f"{identifier} → {next_status}")
-                else:
-                    failures.append(f"{identifier}: no se pudo cambiar STATUS.")
-            if successes:
-                st.success("Pedidos actualizados: " + " | ".join(successes))
-            if failures:
-                st.error("Revisa estos pedidos: " + " | ".join(failures))
-            reset_workbench()
-            st.session_state["workbench_feedback"] = (successes, failures)
+            save_printed_stage_batch(selected_to_advance, row_by_id, next_status_by_id, current_user)
             rerun_active_tab()
 
 
