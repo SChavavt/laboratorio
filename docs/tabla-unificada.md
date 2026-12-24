@@ -175,6 +175,16 @@ leer/escribir archivos (`s3:GetObject`, `s3:PutObject`) bajo el prefijo `factura
 No se habilitan permisos públicos al subir las facturas. Estos permisos y la
 configuración real del bucket se comprueban en el entorno desplegado.
 
+Los archivos de planeación (`estefano/<folio>/`) y los comprobantes de pago
+(`pagos/<folio>/`) usan el mismo bucket y los mismos dos permisos sobre los
+objetos de esos prefijos: `s3:PutObject` para subirlos y `s3:GetObject` para
+**Abrir archivo del pedido** y **Abrir comprobante**, que también son enlaces
+temporales de 30 minutos. Los enlaces `http` pegados a mano se abren tal cual.
+
+Si S3 no contesta, la app espera como máximo 5 segundos para conectarse y 20 por
+respuesta, con tres intentos (dos al consultar las facturas), y lo dice. Un
+archivo que no se pudo subir detiene el guardado: ni el pago ni la etapa cambian.
+
 ### Si no se pueden consultar las facturas
 
 Un fallo de consulta **no confirma que haya una factura subida ni que se haya

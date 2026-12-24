@@ -1,4 +1,6 @@
 """Paneles de la ficha y la pestaña de Vero: pago, planeación, lote de impresión y archivos."""
+from urllib.parse import quote
+
 import pytest
 from botocore.exceptions import EndpointConnectionError
 from streamlit.runtime.memory_uploaded_file_manager import MemoryUploadedFileManager
@@ -25,6 +27,9 @@ class Storage:
         if self.problem:
             raise self.problem
         self.objects[Key] = Body
+
+    def generate_presigned_url(self, _, *, Params, ExpiresIn):
+        return f"https://firmado.invalid/{quote(Params['Key'])}?{ExpiresIn}"
 
 
 @pytest.fixture
@@ -240,3 +245,32 @@ def test_two_files_with_the_same_name_are_both_kept(planning, storage):
     at.file_uploader[0].set_value([("arco.stl", b"superior", "model/stl"), ("arco.stl", b"inferior", "model/stl")])
     press(at, "Guardar cambio de planeación")
     assert sorted(storage.objects.values()) == [b"inferior", b"superior"]
+
+
+@pytest.mark.parametrize("saved, shown", [
+    ("https://example.invalid/plan.stl", ["https://example.invalid/plan.stl"]),
+    ("estefano/002/plan.stl\npagos/002/recibo.pdf", ["https://firmado.invalid/estefano/002/plan.stl?1800",
+                                                     "https://firmado.invalid/pagos/002/recibo.pdf?1800"]),
+    ("facturas/aparatos/001/ajena.pdf\nen la USB", [])])
+def test_files_stored_by_the_app_can_be_opened_from_the_order(book, storage, monkeypatch, saved, shown):  # noqa: F811
+    monkeypatch.setattr(app.st, "session_state", PAGE_STATE)
+    monkeypatch.setattr(app, "render_workbench_order_editor", lambda *_: None)
+    book.rows[TIEMPOS][2] = log(2, "002", "EN PLANEACIÓN", ARCHIVOS_ESTEFANO_URL=saved)
+    at = AppTest.from_string(f"""
+import sys
+sys.path.insert(0, {ROOT!r})
+import streamlit as st
+import lab_pg as app
+st.session_state["workbench_snapshot"] = {{"times": app.read_sheet_df(app.SHEET_TIEMPOS)}}
+table = app.canonical_workbench_df(app.read_sheet_df(app.SHEET_ESTATUS))
+app.render_workbench_case_actions(table[table[app.ID_COLUMN] == "002"], "Jime", False)
+""", default_timeout=20).run()
+    assert not at.exception
+    assert [link.proto.url for link in at.get("link_button")] == shown
+
+
+def test_saved_receipt_can_be_opened(book, payment):  # noqa: F811
+    at = payment()
+    book.rows[TIEMPOS][2] = log(2, "002", "PAGO CONFECCIÓN", PAGO_REQUERIDO="Sí", PAGO_COMPROBANTE="pagos/002/a b.pdf")
+    at.run()
+    assert any("[Abrir comprobante](https://firmado.invalid/pagos/002/a%20b.pdf" in text.value for text in at.markdown)

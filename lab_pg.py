@@ -11,6 +11,7 @@ from pathlib import PurePosixPath
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from typing import Any
+from urllib.parse import quote
 
 import gspread
 import pandas as pd
@@ -5345,8 +5346,31 @@ def upload_order_files(folder: str, identifier: str, uploaded_files: list[Any]) 
             Body=uploaded_file.getvalue(),
             ContentType=getattr(uploaded_file, "type", None) or "application/octet-stream",
         )
-        uploaded_locations.append(f"{base_url}{key}")
+        uploaded_locations.append(f"{base_url}{quote(key)}" if base_url else key)
     return uploaded_locations
+
+
+def order_file_url(location: str) -> str:
+    """Enlace para abrir un archivo guardado por la app, o "" si no lo es.
+
+    Con el bucket privado se guarda la clave de S3: el enlace se firma al
+    mostrarse y dura 30 minutos, como el de las facturas.
+    """
+
+    location = clean_cell(location).strip()
+    if location.startswith(("https://", "http://")):
+        return location
+    if not location.startswith(("estefano/", "pagos/")):
+        return ""
+    try:
+        store = case_invoices.get_store()
+        return store.client.generate_presigned_url("get_object", Params={
+            "Bucket": store.bucket, "Key": location,
+            "ResponseContentDisposition": f"inline; filename*=UTF-8''{quote(PurePosixPath(location).name)}",
+        }, ExpiresIn=1800)
+    except Exception as exc:
+        logging.getLogger("laboratorio").warning("Sin enlace para un archivo (%s)", type(exc).__name__)
+        return ""
 
 
 def upload_error_text(exc: Exception) -> str:
@@ -5787,8 +5811,9 @@ def render_payment_summary_card(active_payment: dict[str, Any]) -> None:
     columns = st.columns(2)
     for index, (label, value) in enumerate(visible_fields):
         with columns[index % 2]:
-            if value.startswith(("http://", "https://")):
-                st.markdown(f"**{label}:** [Abrir comprobante]({value})")
+            url = order_file_url(value)
+            if url:
+                st.markdown(f"**{label}:** [Abrir comprobante]({url})")
             else:
                 st.markdown(f"**{label}:** {value}")
 
@@ -7142,10 +7167,10 @@ def render_workbench_case_actions(selected: pd.DataFrame, current_user: str, pen
                 else:
                     st.error(result["message"])
         times = st.session_state.get("workbench_snapshot", {}).get("times", pd.DataFrame())
-        latest_files = latest_estefano_files_from_frame(identifier, times)
-        for url in latest_files.splitlines():
-            if url.strip().startswith(("https://", "http://")):
-                st.link_button("Abrir archivo del pedido", url.strip())
+        file_urls = list(filter(None, map(
+            order_file_url, latest_estefano_files_from_frame(identifier, times).splitlines())))
+        for number, url in enumerate(file_urls, start=1):
+            st.link_button("Abrir archivo del pedido" + (f" {number}" if len(file_urls) > 1 else ""), url)
         if not form_pending and row[STATUS_COLUMN] in PLANNING_STATUSES and user_can_edit_tab(current_user, "Jime"):
             with st.expander("Archivos de planeación y diseño", key=f"detail_files_{identifier}", on_change="rerun") as files:
                 if files.open:
