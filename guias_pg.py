@@ -29,6 +29,7 @@ from google_access import google_error_kind, google_error_text, limit_client, li
 from streamlit.errors import StreamlitAPIException
 from guias_clientes import SavedAddress, build_client_directory, parse_datetime_series, saved_address_label
 from guias_lectura import UPLOAD_TYPES, Lectura, combinar_lecturas, leer_archivo, leer_texto, normalizar
+from page_errors import show_load_error
 from save_guard import uninterrupted
 from user_permissions import can_edit_orders
 
@@ -1005,26 +1006,31 @@ def cached_client_directory(
     return build_client_directory(read_guides_sources(refresh_tokens))
 
 
-def load_client_directory() -> list[SavedAddress]:
+def load_client_directory() -> list[SavedAddress] | None:
+    """None si no se pudo armar: sin buscador, la solicitud se captura a mano como siempre."""
+
     try:
         return cached_client_directory(current_refresh_tokens())
-    except Exception:
-        return []  # sin buscador, la solicitud se captura a mano como siempre
+    except Exception as exc:
+        logging.getLogger("laboratorio").error("No se pudo armar la lista de clientes anteriores", exc_info=exc)
+        return None
 
 
-def render_quick_fill(version: int) -> None:
+def render_quick_fill(version: int, directory: Sequence[SavedAddress] | None) -> None:
     """Cliente anterior, texto pegado o archivo: llenan la dirección del formulario."""
 
     with st.container(border=True, key=f"guides_quick_fill_{version}"):
-        _render_quick_fill_tools(version)
+        _render_quick_fill_tools(version, directory)
 
 
-def _render_quick_fill_tools(version: int) -> None:
+def _render_quick_fill_tools(version: int, directory: Sequence[SavedAddress] | None) -> None:
     section_title("⚡ Llenado rápido de la dirección")
     st.caption("Busca a un cliente al que ya se le envió, pega los datos tal como te los mandaron o sube "
                "la factura o una captura. Después revisa el formulario y registra.")
-    directory = load_client_directory()
-    if directory:
+    if directory is None:
+        st.caption("🔎 No se pudo leer la lista de clientes anteriores. Mientras tanto pega los datos, "
+                   "sube un archivo o captura la dirección a mano.")
+    elif directory:
         entries = {entry.key: entry for entry in directory}
         st.selectbox(
             "🔎 Cliente anterior", list(entries), index=None, key=saved_client_key(version),
@@ -1058,8 +1064,11 @@ def _render_quick_fill_tools(version: int) -> None:
     render_autofill_note(version)
 
 
-def render_request_tab(current_user: str = "Admin") -> None:
-    """Formulario de solicitud de guía DHL a nombre de ARTTD JIMENA."""
+def render_request_tab(current_user: str = "Admin", lists_error: Exception | None = None) -> None:
+    """Formulario de solicitud de guía DHL a nombre de ARTTD JIMENA.
+
+    ``lists_error`` es la falla al leer las listas: se avisa, pero no impide registrar.
+    """
 
     if not can_edit_orders(current_user):
         st.info("Tu acceso a Guías es de sólo lectura.")
@@ -1070,12 +1079,19 @@ def render_request_tab(current_user: str = "Admin") -> None:
         f"Puedes seguirla en {GUIDES_TAB_LOADED}: queda en «{GUIDES_PENDING_LABEL}» hasta que "
         "almacén suba la guía."
     )
-    render_request_feedback()
+    # En un contenedor fijo: al aparecer o quitarse, los avisos no mueven el formulario.
+    with st.container():
+        render_request_feedback()
+        if lists_error is not None:
+            st.warning(" ".join(filter(None, (
+                "⚠️ No se pudieron leer las listas de solicitudes.", google_error_text(lists_error),
+                "Lo que escribiste sigue aquí y puedes registrar la solicitud como siempre."))))
     version = st.session_state.get("guides_form_version", 0)
     today = app_today()
     # País vive en session_state (no en value=) para que el llenado rápido lo cambie sin aviso.
     st.session_state.setdefault(form_key("pais", version), DEFAULT_COUNTRY)
-    render_quick_fill(version)
+    # Si las listas ya fallaron no se piden otra vez: sólo alargaría la espera.
+    render_quick_fill(version, load_client_directory() if lists_error is None else None)
 
     def field(label: str, key: str, *, area: bool = False, container=st, **kwargs) -> str:
         widget = container.text_area if area else container.text_input
@@ -1300,21 +1316,33 @@ def render_loaded_tab(dataset: pd.DataFrame, pending: pd.DataFrame) -> None:
 
 @st.fragment(key="lab_guides_tab_content")
 def render_guides_tabs(current_user: str) -> None:
-    """Ejecuta únicamente la pestaña visible, como las demás vistas del laboratorio."""
+    """El formulario se dibuja siempre; Guías cargadas, sólo mientras está abierta.
 
-    dataset, pending = load_guides_datasets()
-    render_guides_notice(dataset, pending)
+    Streamlit olvida los campos que no se dibujan y no atiende su botón: ni asomarse
+    a la otra pestaña ni una falla al leer las listas deben quitar el formulario.
+    """
+
+    lists_error = None
+    try:
+        dataset, pending = load_guides_datasets()
+    except Exception as exc:
+        lists_error = exc
+        logging.getLogger("laboratorio").error("No se pudieron leer las listas de guías", exc_info=exc)
+    with st.container():
+        if lists_error is None:
+            render_guides_notice(dataset, pending)
     labels = GUIDES_TAB_LABELS if can_edit_orders(current_user) else [GUIDES_TAB_LOADED]
     tabs = st.tabs(labels, key=f"guides_primary_tabs_{current_user}", on_change="rerun")
     for label, tab in zip(labels, tabs):
-        if not tab.open:
-            continue
         with tab:
             if label == GUIDES_TAB_REQUEST:
-                render_request_tab(current_user)
+                render_request_tab(current_user, lists_error)
+            elif not tab.open:
+                continue
+            elif lists_error is not None:
+                show_load_error(lists_error, "la lista de guías", source="el Excel de ventas (data_pedidos)")
             else:
                 render_loaded_tab(dataset, pending)
-        break
 
 
 def render_embedded_workspace(current_user: str) -> None:

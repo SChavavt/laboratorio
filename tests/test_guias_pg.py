@@ -645,6 +645,57 @@ def test_failed_registration_is_explained_and_pressing_again_does_not_duplicate(
     assert not at.error and [row["Cliente"] for row in book.current.rows()] == ["JUAN MEJIA"]
 
 
+def screen_texts(at):
+    return "\n".join(item.value for item in [
+        *at.error, *at.warning, *at.info, *at.success, *at.caption, *at.markdown, *at.subheader])
+
+
+@pytest.mark.parametrize("sheet", ["current", "history"])
+def test_failed_lists_do_not_take_away_the_form_nor_the_request(book, sheet):
+    at = open_guides()
+    fill_address(at)
+    guides.st.cache_data.clear()  # pasó más de un minuto llenando la solicitud
+    getattr(book, sheet).failures = [api_error(503), api_error(503)]
+    at.button(key="guides_submit_0").click().run()
+    # Las listas fallan antes y después de registrar: ni se pierde ni se deja de avisar.
+    assert not at.exception and [row["Cliente"] for row in book.current.rows()] == ["JUAN MEJIA"]
+    texts = screen_texts(at)
+    assert "Solicitud de guía registrada para JUAN MEJIA" in texts
+    assert "No se pudieron leer las listas de solicitudes. Google Sheets no contestó." in texts
+    assert "No se pudo leer la lista de clientes anteriores" in texts
+    assert "Todavía no hay clientes" not in texts and "APIError" not in texts
+
+
+def test_loaded_tab_says_it_could_not_read_and_offers_to_retry(book):
+    book.current.add("PED-A", Adjuntos_Guia="https://b/g1.pdf")
+    book.current.failures = [requests.exceptions.ReadTimeout("HTTPSConnectionPool")]
+    at = open_guides(guides.GUIDES_TAB_LOADED)
+    assert not at.exception and "No se pudo cargar la lista de guías. Google Sheets no contestó." in screen_texts(at)
+    # No haber leído no es lo mismo que no tener solicitudes.
+    assert "No hay solicitudes en espera" not in screen_texts(at) and not at.dataframe
+    button(on_tab(at, guides.GUIDES_TAB_LOADED), "🔄 Reintentar").click().run()
+    assert not at.error and at.dataframe[0].value["Destinatario"].tolist() == ["JUAN MEJIA"]
+
+
+def test_a_table_that_cannot_be_built_does_not_take_away_the_form(book, monkeypatch):
+    monkeypatch.setattr(guides, "build_pending_dataset", lambda sources: 1 / 0)
+    at = open_guides()
+    assert not at.exception and at.text_input(key="guides_nombre_0").value == ""
+    assert "No se pudieron leer las listas de solicitudes. Lo que escribiste sigue aquí" in screen_texts(at)
+
+
+def test_looking_at_loaded_guides_keeps_the_half_written_request(book):
+    at = open_guides()
+    fill_address(at)
+    at.text_area(key="guides_comentario_0").input("Mandar con seguro")
+    on_tab(at, guides.GUIDES_TAB_LOADED).run()
+    assert any(item.value == "📦 Solicitudes con guía cargada por almacén" for item in at.subheader)
+    on_tab(at, guides.GUIDES_TAB_REQUEST).run()
+    assert not at.exception
+    assert at.text_input(key="guides_calle_numero_0").value == ADDRESS["calle_numero"]
+    assert at.text_area(key="guides_comentario_0").value == "Mandar con seguro"
+
+
 CORREO_GUIA = """REMITENTE
 JUAN MEJIA
 Acapulco 36,
