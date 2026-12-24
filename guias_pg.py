@@ -1126,7 +1126,7 @@ def render_request_tab(current_user: str = "Admin", lists_error: Exception | Non
         if lists_error is not None:
             st.warning(" ".join(filter(None, (
                 "⚠️ No se pudieron leer las listas de solicitudes.", google_error_text(lists_error),
-                "Lo que escribiste sigue aquí y puedes registrar la solicitud como siempre."))))
+                "Lo que escribiste sigue aquí; puedes registrar la solicitud sin esperarlas."))))
     version = st.session_state.get("guides_form_version", 0)
     today = app_today()
     # País vive en session_state (no en value=) para que el llenado rápido lo cambie sin aviso.
