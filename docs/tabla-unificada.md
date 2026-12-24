@@ -437,15 +437,21 @@ la próxima fecha y la entrega estimada junto al semáforo.
   sigue igual, se detiene como con cualquier otra falla.
 - Si alguien borra, inserta u ordena renglones en Sheets mientras se guarda, la
   app busca el folio, corrige el renglón y avisa cuáles pedidos conviene revisar.
+  Con las columnas no puede hacerlo: no muevas, insertes ni borres columnas mientras
+  otros guardan.
 - `TIEMPOS_APARATOS` se lee antes de cambiar la etapa. Si no se puede leer, o le
-  falta el título del folio, `STATUS`, inicio o fin, no se guarda nada y se dice
-  cuál título corregir. Al cambiar de etapa se cierran todos los tiempos abiertos
+  falta (o está repetido) el título del folio, `STATUS`, inicio o fin, no se guarda
+  nada y se dice cuál título corregir. Si alguien le cambió el nombre a la pestaña,
+  la app lo dice en vez de crear otra vacía. Al cambiar de etapa se cierran todos los tiempos abiertos
   de ese pedido. `ENVÍO DE ENCUESTA` no abre otro tiempo: queda anotado con quién
   y cuándo en el registro que se cierra.
 - Sheets no ofrece una transacción entre las dos hojas. Si después de guardar la
   etapa falla su registro de tiempo, la app lo dice: no captures otra vez la
   etapa, el tiempo vuelve a contarse en la siguiente.
-- Recargar o cambiar de vista no corta un guardado que ya empezó. Si sólo cambiaste
+- Mientras guarda, la página se bloquea y dice «Guardando… Espera a que termine»:
+  lo que se escribiera en ese momento se perdería al redibujar la tabla.
+- Recargar o cambiar de vista no corta un guardado que ya empezó; una página recién
+  abierta espera a que termine el de esa persona antes de leer. Si sólo cambiaste
   de vista, el resultado aparece al volver a la tabla; pulsar otra vez **Guardar
   cambios** mientras tanto no lo repite.
 - Los colores de un lote se aplican juntos al final. Son sólo un adorno: si Google
@@ -462,7 +468,9 @@ la próxima fecha y la entrega estimada junto al semáforo.
   nuevos tengan las listas y formatos de los demás, y que la fórmula de `FECHA
   PARA ENTREGA` los incluya (su rango termina en un renglón fijo).
 - Si Google no contesta y no se sabe si quedó, vuelve a pulsar **Guardar nuevo
-  pedido** sin cambiar los datos: primero se busca ese pedido y no se duplica.
+  pedido** sin cambiar los datos: primero se busca ese pedido y no se duplica. Su
+  renglón y su folio quedan apartados 10 minutos para los demás, por si Google lo
+  escribe tarde.
 - Si la página se recarga a medio guardado y se vuelve a enviar el mismo
   formulario, la app espera al primero y no crea otro pedido.
 

@@ -320,7 +320,8 @@ python -m pytest -q tests/test_workbench.py tests/test_alineadores_pg.py tests/t
 - Cada pestaña explica la falla en su lugar, después de decir qué se guardó, y
   ofrece **🔄 Reintentar** sin recargar la página.
 - En Seguimiento General, la hoja que no se pudo leer se nombra y las otras siguen
-  disponibles. Si hay celdas sin guardar, la que faltó se vuelve a pedir hasta que
+  disponibles; también se nombra si le falta un título o lo tiene repetido. Si hay
+  celdas sin guardar, la que faltó se vuelve a pedir hasta que
   se guarden o descarten, para no mover la tabla.
 
 ### Guardado de pedidos existentes
@@ -340,14 +341,20 @@ python -m pytest -q tests/test_workbench.py tests/test_alineadores_pg.py tests/t
   nombra, sus celdas quedan de sólo lectura hasta corregir la hoja y los demás
   pedidos se guardan con normalidad.
 - La bitácora se lee antes de cambiar una etapa. Si alguien quitó o cambió el
-  título de una de sus columnas obligatorias (ORDEN, STATUS, inicio o fin), la app
-  dice cuál falta y no cambia la etapa; los demás campos sí se pueden guardar.
+  título de una de sus columnas obligatorias (ORDEN, STATUS, inicio o fin), o lo
+  repitió, la app dice cuál y no cambia la etapa; los demás campos sí se pueden
+  guardar. Si alguien le cambió el nombre a la pestaña de tiempos, la app lo dice en
+  vez de crear otra vacía.
+- Mientras guarda, la página se bloquea y dice «Guardando… Espera a que termine».
+- No muevas, insertes ni borres columnas en Google Sheets mientras otros guardan: la
+  app reconoce los renglones movidos por su número de orden, pero no las columnas.
 - Si otra persona cambió el pedido abierto en la ficha, se muestran sus datos
   nuevos y se conserva lo capturado; se revisa y se pulsa Guardar otra vez.
 - **Historial y opciones avanzadas › Iniciar conteo de esta etapa desde ahora**
   inicia o repara la medición. Comprueba antes que el pedido siga en esa etapa.
 - Comentarios y nombres se guardan tal como se escriben, aunque empiecen con `=`,
-  `+` o `-`; un rango de alineadores como `1-7` no se convierte en fecha.
+  `+` o `-` o parezcan un número o una fecha (`00123`, `3/7`); un rango de
+  alineadores como `1-7` no se convierte en fecha.
 
 ### Formulario AERIS
 
