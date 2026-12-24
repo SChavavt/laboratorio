@@ -2366,7 +2366,7 @@ def repair_hint(current_user: str = "") -> str:
     return f"Para corregirlo, {steps}."
 
 
-def apply_status_style(worksheet: gspread.Worksheet, cells: list[tuple[int, int, str]]) -> None:
+def apply_status_style(sheet_name: str, cells: list[tuple[int, int, str]]) -> None:
     """Pinta la etapa de cada pedido [(renglón, columna, etapa)] en una sola petición."""
 
     def color(hex_value: str) -> dict[str, float]:
@@ -2389,6 +2389,7 @@ def apply_status_style(worksheet: gspread.Worksheet, cells: list[tuple[int, int,
             },
         })
     try:
+        worksheet = get_worksheet(sheet_name)
         run_gsheets_request(lambda: worksheet.batch_format(formats))
     except Exception:
         # El formato es complementario; nunca invalida un guardado de datos exitoso.
@@ -2543,7 +2544,7 @@ def update_order_row(
         if status_position:
             painted = (row_number, status_position, str(changes[STATUS_COLUMN]))
             if styles is None:
-                apply_status_style(worksheet, [painted])
+                apply_status_style(current_order_sheet(), [painted])
             else:
                 styles.append(painted)
     result["success"] = True
@@ -3127,7 +3128,7 @@ def save_workbench_changes(
     if outcome["stopped"] and changes[index + 1:]:
         errors.append(not_tried_text(item for item, _ in changes[index + 1:]))
     if styles:
-        apply_status_style(get_worksheet(current_order_sheet()), styles)
+        apply_status_style(current_order_sheet(), styles)
     clear_sheet_data_cache()
     reset_workbench()
     return saved, errors
@@ -3138,14 +3139,18 @@ def initialize_order_timer(
     row: pd.Series,
     current_user: str,
     definitions: dict[str, ProcessDefinition],
-) -> None:
+) -> str:
+    """Abre la medición de la etapa actual; devuelve un aviso o ""."""
     if not can_edit_orders(current_user):
         raise ValueError("Tu usuario no tiene permiso para reparar la medición de pedidos.")
     identifier = clean_cell(row.get(ID_COLUMN, "")).strip()
     status = canonical_status(row.get(STATUS_COLUMN, ""), configured_statuses(definitions))
     # La ficha pudo quedarse abierta mientras otra persona avanzaba el pedido.
     read_order_values.clear(current_order_sheet())
-    current = saved_order(identifier)
+    try:
+        current = saved_order(identifier)
+    except Exception as exc:
+        raise ValueError(save_error_text(exc)) from exc
     if current is None:
         raise ValueError(f"{identifier} ya no aparece una sola vez en {current_order_sheet()}. "
                          "Pulsa Actualizar datos y revisa el pedido.")
@@ -3153,15 +3158,18 @@ def initialize_order_timer(
         raise ValueError(f"{identifier} ya no está en {status}: ahora está en {current[STATUS_COLUMN]}. "
                          "Pulsa Actualizar datos y revisa el pedido antes de iniciar el conteo.")
     product = clean_cell(row.get(PRODUCT_COLUMN, "")).strip()
-    register_status_change(
-        identifier=identifier,
-        product=product,
-        previous_status=status,
-        new_status=status,
-        current_user=current_user,
-        definitions=definitions,
-        comment="Medición iniciada o reparada manualmente sin cambiar el status.",
-    )
+    try:
+        return register_status_change(
+            identifier=identifier,
+            product=product,
+            previous_status=status,
+            new_status=status,
+            current_user=current_user,
+            definitions=definitions,
+            comment="Medición iniciada o reparada manualmente sin cambiar el status.",
+        )
+    except Exception as exc:
+        raise ValueError(save_error_text(exc)) from exc
 
 
 def grid_stage_options(
@@ -4357,11 +4365,11 @@ def render_case_actions(
                     help="No cambia el status; cierra mediciones incoherentes y comienza a contar desde ahora.",
                 ):
                     try:
-                        initialize_order_timer(row, current_user, definitions)
+                        warning = initialize_order_timer(row, current_user, definitions)
                         reset_workbench()
                         st.session_state[tracking_key("aligners_feedback")] = (
                             [identifier],
-                            [],
+                            [f"{identifier}: {warning}"] if warning else [],
                             "Medición iniciada en la etapa actual.",
                         )
                         rerun_active_tab()
@@ -5053,9 +5061,9 @@ def refresh_general_sources(sources: list[dict[str, Any]]) -> None:
     read_order_form_catalogs.clear(configured_spreadsheet_id())
     for source in sources:
         with order_sheet_scope(source["sheet"]):
-            # Si alguien reemplazó la pestaña, la guardada en memoria apunta a la vieja.
-            for sheet_name in (current_order_sheet(), current_times_sheet()):
-                get_worksheet.clear(sheet_name)
+            # Las órdenes nuevas se insertan por el número interno de la pestaña: si
+            # alguien la reemplazó, el guardado en memoria es el de la vieja.
+            get_worksheet.clear(current_order_sheet())
             clear_sheet_data_cache()
             reset_workbench()
 

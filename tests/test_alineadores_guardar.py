@@ -189,6 +189,27 @@ def test_batch_shares_the_log_and_paints_the_stages_together(book):
     assert numbers == [str(number) for number in range(1, 9)]
 
 
+def test_saved_orders_are_reported_even_if_the_tab_cannot_be_found_to_paint_them(book, monkeypatch):
+    find, register = app.get_worksheet, app.register_status_change
+
+    def register_and_lose_the_tab(**kwargs):
+        warning = register(**kwargs)
+        monkeypatch.setattr(app, "get_worksheet", lambda name: (_ for _ in ()).throw(api_error(503)))
+        return warning
+
+    monkeypatch.setattr(app, "register_status_change", register_and_lose_the_tab)
+    assert save(book, stage("002")) == (["002"], [])
+    monkeypatch.setattr(app, "get_worksheet", find)
+    assert open_stages(book, "002") == [SECOND]
+
+
+def test_old_log_rows_without_id_are_closed_by_their_start(book):
+    for row in book.tabs[LOG][1:]:
+        row[app.TIMES_HEADERS.index("ID_LOG")] = ""
+    assert save(book, stage("002", "003")) == (["002", "003"], [])
+    assert [open_stages(book, identifier) for identifier in ORDERS] == [[FIRST], [SECOND], [SECOND], [FIRST]]
+
+
 def test_quota_or_lost_answer_does_not_leave_the_stage_without_timer(book):
     book.on("append", LOG, error=api_error(429), times=5)
     assert save(book, stage("002")) == (["002"], [])
@@ -475,6 +496,9 @@ def test_timer_starts_in_the_stage_shown_and_not_in_one_already_left(book):
     book.tabs[MAIN].pop(3)
     with pytest.raises(ValueError, match="002 ya no aparece una sola vez"):
         app.initialize_order_timer(row, "Jime", definitions())
+    book.on("read", MAIN, error=api_error(503))
+    with pytest.raises(ValueError, match="Google Sheets no contestó"):
+        app.initialize_order_timer(row, "Jime", definitions())
     assert book.tabs[LOG] == before
 
 
@@ -539,11 +563,9 @@ def test_card_keeps_what_was_typed_after_a_conflict(book, monkeypatch, typed, ot
 
 
 def test_refresh_button_finds_the_tab_someone_replaced(book):
-    for name in (MAIN, LOG):
-        app.get_worksheet(name)
-        # Guardan la pestaña original como respaldo y siguen trabajando en la copia.
-        book.tabs = {(f"RESPALDO {name}" if title == name else title): rows for title, rows in book.tabs.items()}
-        book.tabs[name] = [list(row) for row in book.tabs[f"RESPALDO {name}"]]
+    app.get_worksheet(MAIN)
+    # Guardan la pestaña original como respaldo y siguen trabajando en la copia.
+    book.tabs = {("RESPALDO" if name == MAIN else name): rows for name, rows in book.tabs.items()}
+    book.tabs[MAIN] = [list(row) for row in book.tabs["RESPALDO"]]
     app.refresh_general_sources([{"sheet": MAIN}])
-    assert [app.get_worksheet(name).id for name in (MAIN, LOG)] == [list(book.tabs).index(name) for name in (MAIN, LOG)]
     assert create() == (new_folio(), "")
