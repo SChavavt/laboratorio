@@ -15,9 +15,9 @@ from typing import Any
 import boto3
 import gspread
 import pandas as pd
-from google_access import (RowChanged, UnconfirmedWrite, google_error_text, limit_client,
-                           run_gsheets_request, write_row)
-from order_identifiers import identifier_resolver
+from google_access import (RowChanged, UnconfirmedWrite, confirmed_request, google_error_text,
+                           limit_client, run_gsheets_request, write_row)
+from order_identifiers import identifier_resolver, matches_identifier
 from page_errors import show_load_error
 from text_cache import normalize_key
 import streamlit as st
@@ -114,6 +114,11 @@ TIEMPOS_HEADERS = [
     "HORA_IMPRESION",
     "USUARIO_IMPRESION",
 ]
+# Sin ellas no se puede saber qué tiempo sigue abierto.
+TIEMPOS_REQUIRED_COLUMNS = ("Columna 1", "STATUS", "FECHA_INICIO", "HORA_INICIO", "FECHA_FIN", "HORA_FIN")
+# Los tiempos se escriben fuera del candado de todos: ante la cuota de Google
+# pueden esperar alrededor de un minuto en vez de dejar la etapa sin reloj.
+TIEMPOS_RETRIES = 6
 
 ACTIVE_USER_LABEL = "Usuario Streamlit"
 LAB_VIEW_APPARATUS = "⚙️ Aparatos"
@@ -669,7 +674,8 @@ TEXT_AREA_COLUMNS = {
 # rango (incluso con USER_ENTERED) rompe la fórmula (#REF!) y deja en blanco
 # todas las fechas de entrega: la app sólo la lee y nunca la escribe.
 ESTATUS_FORMULA_COLUMNS = ("FECHA PARA ENTREGA",)
-FREE_TEXT_COLUMNS = {"NOMBRE DOCTOR", "NOMBRE PACIENTE", "DETALLE COMENTARIOS", "DETALLES & COMENTARIOS FINALES"}
+FREE_TEXT_COLUMNS = {"NOMBRE DOCTOR", "NOMBRE PACIENTE", "DETALLE COMENTARIOS", "DETALLES & COMENTARIOS FINALES",
+                     "COMENTARIOS_CAMBIO", "MOTIVO_BLOQUEO"}
 FORMULA_DELIVERY_HELP = (
     "La calcula la hoja: FECHA/HORA ENVÍO STEFANO + 6 días hábiles. La app no la "
     "modifica; la salida proyectada por etapas está en ENTREGA ESTIMADA."
@@ -1039,8 +1045,8 @@ def prepare_sheet_value(value: Any) -> str:
     return str(value)
 
 
-def estatus_cell_value(column: str, value: Any) -> str:
-    """Valor para ESTATUS APARATOS; el texto libre queda tal como se escribió.
+def sheet_cell_value(column: str, value: Any) -> str:
+    """Valor de una celda; el texto libre queda tal como se escribió.
 
     Google interpreta lo que recibe como si se tecleara: «3/7» sería una fecha,
     «00123» un número y «- falta STL» un error. El apóstrofo inicial lo evita y
@@ -2267,52 +2273,63 @@ def get_payment_defaults(status: str) -> dict[str, str]:
     }
 
 
+def open_tiempo_rows(values: list[list[str]], identifier: str) -> list[tuple[int, dict[str, Any]]]:
+    """Registros sin cerrar de un folio en TIEMPOS_APARATOS: (renglón, valores por columna)."""
+
+    headers = canonical_tiempos_headers(values[0]) if values else []
+    if ID_COLUMN not in headers or "FECHA_FIN" not in headers:
+        return []
+    id_position, end_position = headers.index(ID_COLUMN) + 1, headers.index("FECHA_FIN") + 1
+    return [
+        (row_number, {header: row[index] if index < len(row) else "" for index, header in enumerate(headers)})
+        for row_number, row in enumerate(values[1:], start=2)
+        if not row_cell(row, end_position)
+        and matches_identifier(row_cell(row, id_position), clean_cell(identifier), apparatus_log_identifier_resolver)
+    ]
+
+
 def get_active_tiempo_row(identifier: str) -> tuple[int | None, dict[str, Any]]:
     """Busca el registro activo de TIEMPOS_APARATOS para Columna 1."""
 
     worksheet = get_worksheet(SHEET_TIEMPOS)
-    values = run_gsheets_request(lambda: worksheet.get_all_values())
-    if len(values) <= 1:
-        return None, {}
-    headers = values[0]
-    id_position = get_header_position(headers, ID_COLUMN)
-    fecha_fin_position = get_header_position(headers, "FECHA_FIN")
-    if id_position is None or fecha_fin_position is None:
-        return None, {}
-    resolve_id = apparatus_log_identifier_resolver()
-    for row_number, row in enumerate(values[1:], start=2):
-        row_identifier = row[id_position - 1] if id_position - 1 < len(row) else ""
-        fecha_fin = row[fecha_fin_position - 1] if fecha_fin_position - 1 < len(row) else ""
-        if resolve_id(row_identifier) == clean_cell(identifier).strip() and not clean_cell(fecha_fin).strip():
-            return row_number, {
-                header: row[index] if index < len(row) else ""
-                for index, header in enumerate(headers)
-            }
-    return None, {}
+    rows = open_tiempo_rows(run_gsheets_request(lambda: worksheet.get_all_values()), identifier)
+    return rows[0] if rows else (None, {})
 
 
-def update_active_tiempo_row(identifier: str, changes: dict[str, Any]) -> bool:
-    """Actualiza columnas del registro activo en TIEMPOS_APARATOS."""
+def write_tiempo_row(values: list[list[str]], row_number: int, changes: dict[str, Any]) -> bool:
+    """Escribe en un registro de TIEMPOS_APARATOS y comprueba que sea el de ese folio."""
 
-    ensure_tiempos_headers()
-    worksheet = get_worksheet(SHEET_TIEMPOS)
-    values = run_gsheets_request(lambda: worksheet.get_all_values())
-    if len(values) <= 1:
+    headers = canonical_tiempos_headers(values[0])
+    columns = {headers.index(column) + 1: column for column in changes if column in headers}
+    if not columns:
         return False
-    headers = values[0]
-    row_number, _ = get_active_tiempo_row(identifier)
-    if row_number is None:
+    current_row = values[row_number - 1]
+    _, warning = write_row(
+        get_worksheet(SHEET_TIEMPOS), row_number,
+        {position: sheet_cell_value(column, changes[column]) for position, column in columns.items()},
+        # Un folio tiene un renglón por etapa: ID_LOG distingue cuál es.
+        key={headers.index(column) + 1: row_cell(current_row, headers.index(column) + 1)
+             for column in (ID_COLUMN, "ID_LOG") if column in headers},
+        values=values, first_row=2, retries=TIEMPOS_RETRIES,
+        was_saved=lambda row: all(values_equivalent_for_column(column, changes[column], row_cell(row, position))
+                                  for position, column in columns.items()))
+    if warning:
+        add_status_change_note(warning)
+    return True
+
+
+def update_active_tiempo_row(
+    identifier: str, changes: dict[str, Any], *, values: list[list[str]] | None = None
+) -> bool:
+    """Actualiza columnas del registro activo en TIEMPOS_APARATOS.
+
+    ``values`` evita releer la hoja si el llamador la acaba de leer.
+    """
+
+    values = read_tiempos_values() if values is None else values
+    rows = open_tiempo_rows(values, identifier)
+    if not rows or not write_tiempo_row(values, rows[0][0], changes):
         return False
-    updates = []
-    for column, value in changes.items():
-        column_position = get_header_position(headers, column)
-        if column_position is not None:
-            updates.append(Cell(row_number, column_position, prepare_sheet_value(value)))
-    if not updates:
-        return False
-    run_gsheets_request(
-        lambda: worksheet.update_cells(updates, value_input_option="USER_ENTERED")
-    )
     clear_sheet_data_cache()
     return True
 
@@ -2322,9 +2339,11 @@ def sync_active_time_for_apparatus(
 ) -> bool:
     """Alinea el registro activo y su plazo al cambiar la combinación de aparatos."""
 
-    _, active_row = get_active_tiempo_row(identifier)
-    if not active_row:
+    values = read_tiempos_values()
+    rows = open_tiempo_rows(values, identifier)
+    if not rows:
         return False
+    active_row = rows[0][1]
     canonical_apparatus = canonical_apparatus_value(apparatus)
     time_limit = get_time_limit(canonical_apparatus, status)
     maximum_hours = parse_time_limit_to_business_hours(time_limit)
@@ -2346,6 +2365,7 @@ def sync_active_time_for_apparatus(
             if maximum_hours is None
             else "En tiempo",
         },
+        values=values,
     )
 
 
@@ -2892,9 +2912,24 @@ def save_forms_notice_states(current_user: str, states: dict[str, dict[str, Any]
     read_forms_notice_rows.clear()
 
 
+def canonical_tiempos_headers(headers: list[str]) -> list[str]:
+    """Títulos de TIEMPOS_APARATOS con su nombre oficial aunque cambien espacios o mayúsculas."""
+
+    names = list(headers)
+    for column in TIEMPOS_HEADERS:
+        if column not in headers and (position := get_header_position(headers, column)):
+            names[position - 1] = column
+    return names
+
+
 @st.cache_data(ttl=3600)
 def ensure_tiempos_headers() -> None:
-    """Asegura encabezados de TIEMPOS_APARATOS sin borrar datos existentes."""
+    """Asegura encabezados de TIEMPOS_APARATOS sin borrar datos existentes.
+
+    Una columna indispensable que falta habiendo registros es un título que
+    alguien cambió: no se agrega otra vacía, porque todos los tiempos
+    parecerían abiertos. ``read_tiempos_values`` lo avisa antes de guardar.
+    """
 
     worksheet = get_worksheet(SHEET_TIEMPOS)
     headers = run_gsheets_request(lambda: worksheet.row_values(1))
@@ -2903,10 +2938,28 @@ def ensure_tiempos_headers() -> None:
         clear_sheet_data_cache()
         return
 
-    missing_headers = [header for header in TIEMPOS_HEADERS if header not in headers]
+    known_headers = canonical_tiempos_headers(headers)
+    missing_headers = [header for header in TIEMPOS_HEADERS if header not in known_headers]
+    if any(header in TIEMPOS_REQUIRED_COLUMNS for header in missing_headers) and any(
+            any(row) for row in run_gsheets_request(lambda: worksheet.get_all_values())[1:]):
+        missing_headers = [header for header in missing_headers if header not in TIEMPOS_REQUIRED_COLUMNS]
     if missing_headers:
         run_gsheets_request(lambda: worksheet.update("A1", [headers + missing_headers]))
         clear_sheet_data_cache()
+
+
+def read_tiempos_values() -> list[list[str]]:
+    """Lee TIEMPOS_APARATOS sin caché para escribir en ella; falla si no se puede seguir un tiempo."""
+
+    ensure_tiempos_headers()
+    worksheet = get_worksheet(SHEET_TIEMPOS)
+    values = run_gsheets_request(lambda: worksheet.get_all_values(), retries=TIEMPOS_RETRIES)
+    headers = canonical_tiempos_headers(values[0]) if values else []
+    missing = [column for column in TIEMPOS_REQUIRED_COLUMNS if column not in headers]
+    if missing:
+        raise ValueError(f"En la hoja {SHEET_TIEMPOS} no encontré el título {', '.join(missing)}. "
+                         "Corrígelo en Google Sheets (fila 1) y vuelve a guardar.")
+    return values
 
 
 @st.cache_data(ttl=30)
@@ -2929,6 +2982,8 @@ def read_sheet_df(sheet_name: str) -> pd.DataFrame:
     if not headers:
         return pd.DataFrame(columns=TIEMPOS_HEADERS if sheet_name == SHEET_TIEMPOS else [])
 
+    if sheet_name == SHEET_TIEMPOS:
+        headers = canonical_tiempos_headers(headers)
     unique_headers = ensure_unique_column_names(headers)
     width = len(unique_headers)
     normalized_rows = [
@@ -3291,7 +3346,7 @@ def update_row_by_columna_1(
         if column_position in protected_positions:
             result["protected_columns"].append(column)
             continue
-        cells[column_position] = estatus_cell_value(column, value)
+        cells[column_position] = sheet_cell_value(column, value)
         result["updated_columns"].append(column)
         canonical_changes[canonical_column_name(column)] = value
 
@@ -3454,15 +3509,11 @@ def columna_1_exists(identifier: str) -> bool:
     return False
 
 
-def get_next_log_id(tiempos_df: pd.DataFrame) -> int:
+def get_next_log_id(log_ids: list[str]) -> int:
     """Devuelve el siguiente ID_LOG consecutivo."""
 
-    if tiempos_df.empty or "ID_LOG" not in tiempos_df.columns:
-        return 1
-    numeric_ids = pd.to_numeric(tiempos_df["ID_LOG"], errors="coerce").dropna()
-    if numeric_ids.empty:
-        return 1
-    return int(numeric_ids.max()) + 1
+    numeric_ids = pd.to_numeric(pd.Series(log_ids, dtype=object), errors="coerce").dropna()
+    return 1 if numeric_ids.empty else int(numeric_ids.max()) + 1
 
 
 def find_tiempo_maximo_horas(apparatus: str, status: str) -> str:
@@ -3471,50 +3522,30 @@ def find_tiempo_maximo_horas(apparatus: str, status: str) -> str:
     return_value = parse_time_limit_to_business_hours(get_time_limit(apparatus, status))
     return "" if return_value is None else f"{return_value:g}"
 
-def close_previous_active_time(identifier: str) -> bool:
-    """Cierra el registro activo anterior de TIEMPOS_APARATOS, si existe."""
+def close_previous_active_time(
+    identifier: str, values: list[list[str]], *, next_status: str = "", comment: str = ""
+) -> bool:
+    """Cierra todos los registros abiertos de un folio en TIEMPOS_APARATOS.
 
-    worksheet = get_worksheet(SHEET_TIEMPOS)
-    values = run_gsheets_request(lambda: worksheet.get_all_values())
-    if len(values) <= 1:
-        return False
-
-    headers = values[0]
-    required = [ID_COLUMN, "FECHA_INICIO", "HORA_INICIO", "FECHA_FIN", "HORA_FIN", "DURACION_HORAS"]
-    if any(column not in headers for column in required):
-        return False
-
-    id_index = headers.index(ID_COLUMN)
-    fecha_fin_index = headers.index("FECHA_FIN")
-    target_row_number: int | None = None
-    target_row: list[str] | None = None
-    resolve_id = apparatus_log_identifier_resolver()
-
-    for row_number, row in enumerate(values[1:], start=2):
-        row_identifier = row[id_index] if id_index < len(row) else ""
-        fecha_fin = row[fecha_fin_index] if fecha_fin_index < len(row) else ""
-        if resolve_id(row_identifier) == clean_cell(identifier).strip() and not clean_cell(fecha_fin).strip():
-            target_row_number = row_number
-            target_row = row
-            break
-
-    if target_row_number is None or target_row is None:
-        return False
+    Con ``next_status`` y ``comment`` el cierre también deja escrito el paso a
+    una etapa que no abre otro tiempo.
+    """
 
     end_dt = app_now()
-    start_dt = parse_start_datetime(
-        target_row[headers.index("FECHA_INICIO")] if headers.index("FECHA_INICIO") < len(target_row) else "",
-        target_row[headers.index("HORA_INICIO")] if headers.index("HORA_INICIO") < len(target_row) else "",
-    )
-    updates = [
-        Cell(target_row_number, headers.index("FECHA_FIN") + 1, end_dt.strftime("%Y-%m-%d")),
-        Cell(target_row_number, headers.index("HORA_FIN") + 1, end_dt.strftime("%H:%M:%S")),
-        Cell(target_row_number, headers.index("DURACION_HORAS") + 1, calculate_duration_hours(start_dt, end_dt)),
-    ]
-    run_gsheets_request(
-        lambda: worksheet.update_cells(updates, value_input_option="USER_ENTERED")
-    )
-    return True
+    rows = open_tiempo_rows(values, identifier)
+    for row_number, row in rows:
+        start_dt = parse_start_datetime(row.get("FECHA_INICIO", ""), row.get("HORA_INICIO", ""))
+        changes = {
+            "FECHA_FIN": end_dt.strftime("%Y-%m-%d"),
+            "HORA_FIN": end_dt.strftime("%H:%M:%S"),
+            "DURACION_HORAS": calculate_duration_hours(start_dt, end_dt),
+        }
+        if next_status:
+            changes["STATUS_SIGUIENTE"] = next_status
+            changes["COMENTARIOS_CAMBIO"] = "\n".join(
+                filter(None, (clean_cell(row.get("COMENTARIOS_CAMBIO", "")).strip(), comment)))
+        write_tiempo_row(values, row_number, changes)
+    return bool(rows)
 
 
 def register_status_change(
@@ -3525,27 +3556,19 @@ def register_status_change(
     new_status: str,
     previous_identifier: str | None = None,
     change_comment: str = "",
+    values: list[list[str]] | None = None,
 ) -> None:
-    """Registra el cambio de STATUS y abre un nuevo tiempo activo."""
+    """Registra el cambio de STATUS y abre un nuevo tiempo activo.
+
+    ``values`` es TIEMPOS_APARATOS recién leída con ``read_tiempos_values``;
+    leerla antes de escribir STATUS evita dejar la etapa sin su tiempo.
+    """
 
     new_status = normalize_status_alias(new_status)
     previous_status = normalize_status_alias(previous_status)
-
-    ensure_tiempos_headers()
-    close_previous_active_time(previous_identifier or identifier)
-    clear_sheet_data_cache()
-
-    if normalize_text(new_status) in {normalize_text(status) for status in TERMINAL_STATUSES}:
-        return
-
-    tiempos_df = read_sheet_df(SHEET_TIEMPOS)
+    values = read_tiempos_values() if values is None else values
     now = app_now()
-    tiempo_configurado = get_time_limit(apparatus, new_status)
-    tiempo_maximo = parse_time_limit_to_business_hours(tiempo_configurado)
-    fecha_limite, hora_limite = add_business_time(now, tiempo_configurado)
-    estado_alerta = (
-        "Sin tiempo configurado" if tiempo_maximo is None else "En tiempo"
-    )
+    current_user = get_current_user()
     default_comment = (
         f"Cambio de status desde app: {previous_status or 'Sin status'} → {new_status}"
     )
@@ -3555,37 +3578,65 @@ def register_status_change(
         if extra_comment
         else default_comment
     )
-    row = {
-        "ID_LOG": get_next_log_id(tiempos_df),
-        ID_COLUMN: identifier,
-        "APARATO": apparatus,
-        "FASE_ORDEN": "",
-        "STATUS": new_status,
-        "STATUS_SIGUIENTE": "",
-        "RESPONSABLE": get_process_responsible(new_status),
-        "USUARIO": get_current_user(),
-        "FECHA_INICIO": now.strftime("%Y-%m-%d"),
-        "HORA_INICIO": now.strftime("%H:%M:%S"),
-        "FECHA_LIMITE": fecha_limite,
-        "HORA_LIMITE": hora_limite,
-        "FECHA_FIN": "",
-        "HORA_FIN": "",
-        "DURACION_HORAS": "",
-        "TIEMPO_CONFIGURADO": tiempo_configurado or "",
-        "TIEMPO_MAXIMO_HORAS": "" if tiempo_maximo is None else f"{tiempo_maximo:g}",
-        "ESTADO_ALERTA": estado_alerta,
-        "COMENTARIOS_CAMBIO": combined_comment,
-        "FECHA_REGISTRO_LOG": now.strftime("%Y-%m-%d %H:%M:%S"),
-        **get_payment_defaults(new_status),
-    }
-    tiempos_worksheet = get_worksheet(SHEET_TIEMPOS)
-    # Las hojas existentes pueden tener los mismos encabezados en otro orden.
-    current_headers = run_gsheets_request(lambda: tiempos_worksheet.row_values(1))
-    # Preserve numeric-looking folios and avoid duplicate timers on a timeout.
-    tiempos_worksheet.append_row(
-        [prepare_sheet_value(row.get(column, "")) for column in current_headers],
-        value_input_option="RAW", insert_data_option="INSERT_ROWS",
-    )
+    try:
+        is_terminal = normalize_text(new_status) in {normalize_text(status) for status in TERMINAL_STATUSES}
+        # La encuesta no abre tiempo, pero sí queda registrado quién y cuándo.
+        is_survey = new_status == "ENVÍO DE ENCUESTA"
+        closed = close_previous_active_time(
+            previous_identifier or identifier, values,
+            next_status=new_status if is_survey else "",
+            comment=f"{combined_comment}\nRegistró {current_user}, {now:%Y-%m-%d %H:%M:%S}")
+        if is_terminal and (closed or not is_survey):
+            return
+
+        tiempo_configurado = get_time_limit(apparatus, new_status)
+        tiempo_maximo = parse_time_limit_to_business_hours(tiempo_configurado)
+        fecha_limite, hora_limite = add_business_time(now, tiempo_configurado)
+        # Las hojas existentes pueden tener los mismos encabezados en otro orden.
+        headers = canonical_tiempos_headers(values[0])
+        id_position = headers.index(ID_COLUMN) + 1
+        log_position = headers.index("ID_LOG") + 1 if "ID_LOG" in headers else None
+        log_id = get_next_log_id([row_cell(row, log_position) for row in values[1:]])
+        row = {
+            "ID_LOG": log_id,
+            ID_COLUMN: identifier,
+            "APARATO": apparatus,
+            "FASE_ORDEN": "",
+            "STATUS": new_status,
+            "STATUS_SIGUIENTE": "",
+            "RESPONSABLE": get_process_responsible(new_status),
+            "USUARIO": current_user,
+            "FECHA_INICIO": now.strftime("%Y-%m-%d"),
+            "HORA_INICIO": now.strftime("%H:%M:%S"),
+            "FECHA_LIMITE": fecha_limite,
+            "HORA_LIMITE": hora_limite,
+            "FECHA_FIN": now.strftime("%Y-%m-%d") if is_terminal else "",
+            "HORA_FIN": now.strftime("%H:%M:%S") if is_terminal else "",
+            "DURACION_HORAS": calculate_duration_hours(now, now) if is_terminal else "",
+            "TIEMPO_CONFIGURADO": tiempo_configurado or "",
+            "TIEMPO_MAXIMO_HORAS": "" if tiempo_maximo is None else f"{tiempo_maximo:g}",
+            "ESTADO_ALERTA": "Sin tiempo configurado" if tiempo_maximo is None else "En tiempo",
+            "COMENTARIOS_CAMBIO": combined_comment
+            + (f"\nRegistró {current_user}, {now:%Y-%m-%d %H:%M:%S}" if is_terminal else ""),
+            "FECHA_REGISTRO_LOG": now.strftime("%Y-%m-%d %H:%M:%S"),
+            **get_payment_defaults(new_status),
+        }
+        worksheet = get_worksheet(SHEET_TIEMPOS)
+
+        def was_logged() -> bool:
+            return any(row_cell(logged, id_position) == clean_cell(identifier).strip()
+                       and row_cell(logged, log_position) == str(log_id)
+                       for logged in worksheet.get_all_values()[1:])
+
+        # Preserve numeric-looking folios and avoid duplicate timers on a timeout.
+        confirmed_request(
+            lambda: worksheet.append_row(
+                [prepare_sheet_value(row.get(column, "")) for column in headers],
+                value_input_option="RAW", insert_data_option="INSERT_ROWS",
+            ),
+            was_logged, retries=TIEMPOS_RETRIES)
+    finally:
+        clear_sheet_data_cache()
 
 
 def build_tiempos_runtime_df() -> pd.DataFrame:
@@ -4997,8 +5048,8 @@ def chosen_stefano_sent_problem(identifier: str, previous_status: str, sent_valu
     """stefano_sent_problem para el envío elegido en el mismo cambio de etapa.
 
     Al salir de otra etapa de Stefano su ronda cierra con este mismo cambio. Si
-    no, se lee TIEMPOS justo después de register_status_change, que la deja en
-    caché (sin otra llamada a Sheets); si falla, se confirma lo escrito.
+    no, se lee TIEMPOS después de register_status_change (queda en caché para la
+    tabla que se vuelve a dibujar); si falla, se confirma lo escrito.
     """
 
     now = app_now()
@@ -5080,10 +5131,18 @@ def advance_case_status(
     if expected_values is None:
         # La pantalla puede tener horas abierta: sólo avanza desde la etapa que se ve.
         expected_values = {STATUS_COLUMN: get_row_value_by_column(row, STATUS_COLUMN, "")}
+    try:
+        # Antes de tocar STATUS: si TIEMPOS_APARATOS no se puede leer, no queda nada a medias.
+        tiempos_values = read_tiempos_values()
+    except Exception as exc:
+        st.error(f"No se guardó nada de {identifier}. {save_error_text(exc)}")
+        return False
     result = update_row_by_columna_1(identifier, estatus_changes, expected_values=expected_values)
     if not result["success"]:
         st.error(result["error"] or "No se pudo actualizar STATUS.")
         return False
+    if result.get("warning"):
+        add_status_change_note(result["warning"])
     skipped_datetime_columns = [
         column
         for column in [
@@ -5098,19 +5157,27 @@ def advance_case_status(
             "El STATUS se actualizó, pero no encontré estas columnas de fecha para autollenar: "
             + ", ".join(skipped_datetime_columns)
         )
-    register_status_change(
-        identifier=identifier,
-        apparatus=apparatus,
-        previous_status=previous_status,
-        new_status=new_status,
-        change_comment=comment,
-    )
+    try:
+        register_status_change(
+            identifier=identifier,
+            apparatus=apparatus,
+            previous_status=previous_status,
+            new_status=new_status,
+            change_comment=comment,
+            values=tiempos_values,
+        )
+    except Exception as exc:
+        reset_workbench()
+        st.error(
+            f"El pedido {identifier} sí quedó en {new_status}, pero faltó su registro de tiempo. "
+            f"{save_error_text(exc)} No captures otra vez la etapa: el tiempo vuelve a contarse en la siguiente."
+        )
+        return False
     # Un envío elegido en el mismo guardado se confirma con la regla de la tabla.
     sent_problem = ""
     if STEFANO_SENT_COLUMN in extra_changes and STEFANO_SENT_COLUMN in autofill:
         sent_problem = chosen_stefano_sent_problem(
             identifier, previous_status, estatus_changes[STEFANO_SENT_COLUMN])
-    clear_sheet_data_cache()
     reset_workbench()
     # Se confirma lo que quedó escrito para Stefano (autollenado o capturado).
     skipped = set(result.get("skipped_columns", []))

@@ -174,6 +174,7 @@ def test_stefano_selected_day_survives_stage_autofill(monkeypatch):
                         lambda identifier, changes, **kwargs: writes.append(changes) or
                         {'success': True, 'skipped_columns': []})
     monkeypatch.setattr(app, 'register_status_change', lambda **kwargs: None)
+    monkeypatch.setattr(app, 'read_tiempos_values', lambda: [])
     monkeypatch.setattr(app, 'clear_sheet_data_cache', lambda: None)
     monkeypatch.setattr(app, 'reset_workbench', lambda: None)
     assert app.advance_case_status(
@@ -317,6 +318,7 @@ def test_manual_stage_save_records_its_own_comment(monkeypatch):
     monkeypatch.setattr(app, 'update_row_by_columna_1', lambda identifier, changes, **kwargs:
                         writes.append((identifier, changes, kwargs)) or {'success': True, 'skipped_columns': []})
     monkeypatch.setattr(app, 'register_status_change', lambda **kwargs: logs.append(kwargs))
+    monkeypatch.setattr(app, 'read_tiempos_values', lambda: [])
     assert app.save_workbench_changes(source, edited, 'Admin', manual_stage=True) == (['001'], [])
     assert writes[0][0] == '001'
     assert writes[0][1] == {'STATUS': 'ORDEN RECIBIDA'}
@@ -354,6 +356,7 @@ def test_case_without_stage_records_the_start_of_its_initial_stage(monkeypatch):
     monkeypatch.setattr(app, 'update_row_by_columna_1', lambda identifier, changes, **kwargs:
                         writes.append(changes) or {'success': True, 'skipped_columns': []})
     monkeypatch.setattr(app, 'register_status_change', lambda **kwargs: logs.append(kwargs))
+    monkeypatch.setattr(app, 'read_tiempos_values', lambda: [])
     assert app.save_workbench_changes(source, edited, 'Jime') == (['001'], [])
     assert writes[0]['APARATO'] == 'MSE' and writes[0]['STATUS'] == 'ORDEN RECIBIDA'
     assert (logs[0]['apparatus'], logs[0]['previous_status'], logs[0]['new_status']) == ('MSE', '', 'ORDEN RECIBIDA')
@@ -415,6 +418,7 @@ def test_status_submenu_saves_manual_and_regular_rows_together_with_normal_field
     monkeypatch.setattr(app, 'update_row_by_columna_1', lambda identifier, changes, **kwargs:
                         writes.append((identifier, changes, kwargs)) or {'success': True, 'skipped_columns': []})
     monkeypatch.setattr(app, 'register_status_change', lambda **kwargs: logs.append(kwargs))
+    monkeypatch.setattr(app, 'read_tiempos_values', lambda: [])
     assert app.save_workbench_changes(source, edited, 'Admin') == (['001', '002'], [])
     assert writes[0][1] == {'STATUS': 'ORDEN RECIBIDA', 'NOMBRE DOCTOR': 'Cliente corregido'}
     assert writes[1][1]['STATUS'] == 'EN PLANEACIÓN'
@@ -714,6 +718,7 @@ with patch.multiple(
     clear_sheet_data_cache=lambda: None,
     read_sheet_df=lambda name: pd.DataFrame(st.session_state.demo_rows) if name == app.SHEET_ESTATUS else pd.DataFrame(),
     register_status_change=lambda **kwargs: st.session_state.demo_logs.append(kwargs),
+    read_tiempos_values=lambda: [],
     update_row_by_columna_1=update,
 ):
     app.main()
@@ -1037,18 +1042,17 @@ def test_final_write_checks_fresh_values_and_accepts_aliases(monkeypatch,live_st
 
 def test_new_log_respects_actual_header_order(monkeypatch):
     headers = ["ID_LOG",app.ID_COLUMN,"STATUS","FECHA_FIN","FECHA_INICIO","TIEMPO_MAXIMO_HORAS",
-               "USUARIO","PUEDE_AVANZAR","PUEDE_AVANZAR"]
+               "USUARIO","PUEDE_AVANZAR","PUEDE_AVANZAR","HORA_INICIO","HORA_FIN"]
     saved=[]
     options=[]
     class Sheet:
-        def row_values(self, _): return headers
+        def get_all_values(self): return [headers]
         def append_row(self, row, **kwargs):
             saved.append(row)
             options.append(kwargs)
     monkeypatch.setattr(app,"ensure_tiempos_headers",lambda: None)
-    monkeypatch.setattr(app,"close_previous_active_time",lambda _: True)
+    monkeypatch.setattr(app,"close_previous_active_time",lambda *_, **__: True)
     monkeypatch.setattr(app,"clear_sheet_data_cache",lambda: None)
-    monkeypatch.setattr(app,"read_sheet_df",lambda _: pd.DataFrame())
     monkeypatch.setattr(app,"get_worksheet",lambda _: Sheet())
     monkeypatch.setattr(app,"get_current_user",lambda: "Jime")
     app.register_status_change(identifier="001",apparatus="MSE",previous_status="ORDEN RECIBIDA",new_status="REVISIÓN DE ARCHIVOS")
@@ -1829,6 +1833,7 @@ def stage_writes(live_mse, monkeypatch):
         logs.append(stage_log(new_status, STEFANO_CLOCK, f"{hours:g}" if hours else "", configured, identifier))
 
     monkeypatch.setattr(app, "register_status_change", register)
+    monkeypatch.setattr(app, "read_tiempos_values", lambda: [])
     monkeypatch.setattr(app, "read_sheet_df", lambda name: pd.DataFrame(logs) if name == app.SHEET_TIEMPOS
                         else pd.DataFrame())
     monkeypatch.setattr(app, "read_sheet_values", lambda name: [["titulo"], [app.ID_COLUMN], ["001"]])

@@ -23,3 +23,12 @@ def identifier_resolver(identifiers):
         return identifier
 
     return resolve
+
+
+def matches_identifier(logged, identifier, resolver) -> bool:
+    """Compara un folio de la bitácora; sólo consulta la hoja si pudo perder ceros iniciales."""
+    logged, identifier = str(logged or "").strip(), str(identifier or "").strip()
+    if logged == identifier:
+        return True
+    both_numeric = re.fullmatch(r"[0-9]+", logged) and re.fullmatch(r"[0-9]+", identifier)
+    return bool(both_numeric and logged.lstrip("0") == identifier.lstrip("0") and resolver()(logged) == identifier)

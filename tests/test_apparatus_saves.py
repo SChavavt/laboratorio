@@ -284,3 +284,99 @@ def test_printing_says_when_its_time_could_not_be_logged(book):
     assert result["success"] and book.find("002")["FECHA IMPRESIÓN"]
     assert "historial" in result["message"]
     assert any("historial" in note for note in app.st.session_state["status_change_notes"])
+
+
+def open_stages(book, folio):
+    return [row["STATUS"] for row in book.all(folio, TIEMPOS) if not row["FECHA_FIN"]]
+
+
+def test_stage_change_reads_each_sheet_once(book):
+    app.ensure_tiempos_headers()
+    book.calls.clear()
+    assert advance(book, "002", "EN PLANEACIÓN")
+    # Los tiempos se leen antes de tocar STATUS: si Google pide esperar, no queda nada a medias.
+    assert book.calls == [("read", TIEMPOS), ("read", ESTATUS), ("write", ESTATUS), ("colour", ESTATUS),
+                          ("write", TIEMPOS), ("append", TIEMPOS)]
+    assert open_stages(book, "002") == ["EN PLANEACIÓN"]
+    closed, opened = book.all("002", TIEMPOS)
+    assert (closed["STATUS"], closed["FECHA_FIN"], closed["HORA_FIN"]) == ("REVISIÓN DE ARCHIVOS", "2026-12-24", "10:00:00")
+    assert (opened["ID_LOG"], opened["USUARIO"]) == ("5", "Jime")
+
+
+def test_every_open_time_of_the_order_is_closed(book):
+    book.rows[TIEMPOS].append(log(9, "002", "PULIDO (EN CONFECCIÓN)"))
+    assert advance(book, "002", "EN PLANEACIÓN")
+    assert open_stages(book, "002") == ["EN PLANEACIÓN"]
+    assert open_stages(book, "003") == ["REVISIÓN DE ARCHIVOS"]
+
+
+def test_time_row_moved_while_closing_is_found_again(book):
+    book.plan["write", TIEMPOS] = [lambda rows: rows.pop(1)]
+    assert advance(book, "002", "EN PLANEACIÓN")
+    assert open_stages(book, "002") == ["EN PLANEACIÓN"]
+    assert open_stages(book, "003") == ["REVISIÓN DE ARCHIVOS"]
+
+
+def test_quota_on_the_time_log_waits_up_to_a_minute_without_blocking_others(book, monkeypatch):
+    from order_activity import _write_lock
+    held = []
+    monkeypatch.setattr(google_access.time, "sleep", lambda seconds: held.append((seconds, _write_lock._is_owned())))
+    book.plan["append", TIEMPOS] = [api_error(429)] * 6
+    assert advance(book, "002", "EN PLANEACIÓN")
+    assert open_stages(book, "002") == ["EN PLANEACIÓN"]
+    assert sum(seconds for seconds, _ in held) > 55 and not any(owned for _, owned in held)
+
+
+def test_lost_reply_of_the_time_log_is_not_repeated(book):
+    book.lose = [("append", TIEMPOS)]
+    assert advance(book, "002", "EN PLANEACIÓN")
+    assert open_stages(book, "002") == ["EN PLANEACIÓN"]
+
+
+def test_stage_saved_without_its_time_is_told_as_it_is(book, monkeypatch):
+    shown = []
+    monkeypatch.setattr(app.st, "error", shown.append)
+    book.plan["append", TIEMPOS] = [api_error(503)]
+    assert not advance(book, "002", "EN PLANEACIÓN")
+    assert book.find("002")["STATUS"] == "EN PLANEACIÓN"
+    assert "sí quedó en EN PLANEACIÓN" in shown[0] and "registro de tiempo" in shown[0]
+
+
+@pytest.mark.parametrize("title", ["FECHA_FIN ", "Fecha_fin"])
+def test_small_title_differences_do_not_open_two_times(book, title):
+    book.rows[TIEMPOS][0] = [title if name == "FECHA_FIN" else name for name in app.TIEMPOS_HEADERS]
+    assert advance(book, "002", "EN PLANEACIÓN")
+    assert len(book.rows[TIEMPOS][0]) == len(app.TIEMPOS_HEADERS)
+    end = app.TIEMPOS_HEADERS.index("FECHA_FIN")
+    assert [row[4] for row in book.rows[TIEMPOS][1:] if row[1] == "002" and not row[end]] == ["EN PLANEACIÓN"]
+
+
+def test_missing_time_column_is_named_before_touching_the_stage(book, monkeypatch):
+    shown = []
+    monkeypatch.setattr(app.st, "error", shown.append)
+    book.rows[TIEMPOS][0] = ["CIERRE" if name == "FECHA_FIN" else name for name in app.TIEMPOS_HEADERS]
+    assert not advance(book, "002", "EN PLANEACIÓN")
+    assert "FECHA_FIN" in shown[0] and TIEMPOS in shown[0]
+    assert not book.count("write", "append") and "FECHA_FIN" not in book.rows[TIEMPOS][0]
+
+
+@pytest.mark.parametrize("has_open_time", [True, False])
+def test_survey_from_sent_orders_is_logged_without_opening_a_time(book, has_open_time):
+    book.rows[ESTATUS][3][2] = "PRODUCTO ENVIADO"
+    book.rows[TIEMPOS][2] = log(2, "002", "PRODUCTO ENVIADO", COMENTARIOS_CAMBIO="Enviado",
+                                **({} if has_open_time else {"FECHA_FIN": "2026-12-23"}))
+    assert advance(book, "002", "ENVÍO DE ENCUESTA", from_sent_archive=True, comment="Desde Enviados.")
+    last = book.all("002", TIEMPOS)[-1]
+    assert not open_stages(book, "002")
+    assert all(text in last["COMENTARIOS_CAMBIO"] for text in ("ENVÍO DE ENCUESTA", "Desde Enviados.", "Jime"))
+    assert len(book.all("002", TIEMPOS)) == (1 if has_open_time else 2)
+
+
+def test_time_log_writes_only_the_open_row_of_the_order(book):
+    assert app.update_active_tiempo_row("002", {"PAGO_ESTADO": "Aprobado"})
+    book.calls.clear()
+    book.plan["write", TIEMPOS] = [lambda rows: rows.pop(1)]
+    assert app.update_active_tiempo_row("003", {"PAGO_ESTADO": "Pendiente"})
+    assert [row["PAGO_ESTADO"] for folio in ("002", "003", "004") for row in book.all(folio, TIEMPOS)] == [
+        "Aprobado", "Pendiente", ""]
+    assert not app.update_active_tiempo_row("999", {"PAGO_ESTADO": "Aprobado"})

@@ -283,6 +283,7 @@ with patch.multiple(app,
     clear_sheet_data_cache=lambda: None,
     update_row_by_columna_1=update,
     register_status_change=lambda **kwargs: st.session_state['logs'].append(kwargs),
+    read_tiempos_values=lambda: [],
 ):
     app.main()
 '''
