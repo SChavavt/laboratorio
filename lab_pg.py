@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import itertools
 import json
+import logging
 import math
 import re
 from functools import lru_cache
@@ -1199,8 +1200,14 @@ def apply_estatus_row_styles(
             }
         )
 
-    if formats:
-        worksheet.batch_format(formats)
+    if not formats:
+        return
+    try:
+        # Corre con el candado de todos tomado: un solo reintento breve.
+        run_gsheets_request(lambda: worksheet.batch_format(formats), retries=1)
+    except Exception as exc:
+        # El color es un adorno: nunca invalida datos que ya quedaron guardados.
+        logging.getLogger("laboratorio").warning("No se pintó el renglón %s", row_number, exc_info=exc)
 
 
 
