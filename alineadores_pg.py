@@ -2153,7 +2153,7 @@ def save_error_text(exc: BaseException) -> str:
     if isinstance(exc, (RowChanged, UnconfirmedWrite, ValueError)):
         return str(exc)
     logging.getLogger("laboratorio").error("Falló un guardado de alineadores", exc_info=exc)
-    return google_error_text(exc) or f"Google Sheets no aceptó el cambio ({type(exc).__name__})."
+    return google_error_text(exc) or f"No se pudo guardar el cambio ({type(exc).__name__}); avisa a quien da soporte."
 
 
 def get_next_log_id(values: list[list[str]]) -> int:
@@ -2281,6 +2281,8 @@ def register_status_change(
             and not can_change_status_here(current_user)):
         raise ValueError("Tu usuario no tiene permiso para modificar pedidos existentes.")
     values = read_times_log() if log_values is None else log_values
+    worksheet = get_worksheet(current_times_sheet())
+    complete_times_headers(worksheet, values, current_times_sheet())
     configured = configured_statuses(definitions)
     previous = canonical_status(previous_status, configured)
     new = canonical_status(new_status, configured)
@@ -2289,7 +2291,6 @@ def register_status_change(
     finally:
         clear_sheet_data_cache()
 
-    worksheet = get_worksheet(current_times_sheet())
     headers = values[0]
     now = app_now()
     configured_time = get_time_limit(product, new, definitions)
@@ -3275,6 +3276,7 @@ def tracking_columns(available_columns: Iterable[str]) -> list[str]:
     return visible
 
 
+NEW_ORDER_REQUIRED_COLUMNS = (PRODUCT_COLUMN, "NOMBRE DOCTOR", "NOMBRE PACIENTE")
 NEW_ORDER_SELECT_COLUMNS = (
     "PRODUCTO", "TIPO", "ETAPA SOLICITUD", "VENDEDOR", "SERVICIO",
     "PAQUETE MARCA BLANCA", "ARCHIVOS RECIBIDOS",
@@ -3390,18 +3392,54 @@ def order_creation_lock():
     return threading.RLock()
 
 
+@uninterrupted
 def create_order(values: dict[str, Any], current_user: str,
                  definitions: dict[str, ProcessDefinition], *,
                  catalog: dict[str, list[str]] | None = None) -> tuple[str, str]:
-    with order_creation_lock():
-        return _create_order(values, current_user, definitions, catalog=catalog)
+    """Añade una orden en la hoja activa e inicia su medición; devuelve el folio y un aviso o "".
+
+    La medición se inicia ya sin los candados, porque puede esperar la cuota un minuto.
+    """
+    try:
+        with order_creation_lock():
+            identifier, unmeasured, log_values, notices = _create_order(
+                values, current_user, definitions, catalog=catalog)
+    except Exception as exc:
+        raise ValueError(save_error_text(exc)) from exc
+    for row in unmeasured:
+        try:
+            notices.append(register_status_change(
+                identifier=row[ID_COLUMN], product=row[PRODUCT_COLUMN], previous_status="",
+                new_status=row[STATUS_COLUMN], current_user=current_user, definitions=definitions,
+                comment="Registro inicial desde la app.", log_values=log_values))
+        except Exception as exc:
+            notices.append(f"La orden {row[ID_COLUMN]} sí se guardó, pero falta iniciar su medición. "
+                           f"{save_error_text(exc)} {repair_hint(current_user)}")
+    clear_sheet_data_cache()
+    reset_workbench()
+    return identifier, " ".join(filter(None, notices))
+
+
+def locate_new_order(values: list[list[Any]], headers: list[str], order: dict[str, str]) -> int:
+    """Renglón donde quedó ``order``: su folio una sola vez y con los mismos datos; 0 si no está."""
+    def cell(item: list[Any], column: str) -> str:
+        index = headers.index(column)
+        return clean_cell(item[index]).strip() if index < len(item) else ""
+
+    found = [number for number, item in enumerate(values[ORDER_HEADER_ROW:], start=ORDER_HEADER_ROW + 1)
+             if cell(item, ID_COLUMN) == order[ID_COLUMN]]
+    if len(found) != 1 or any(cell(values[found[0] - 1], column) != order[column].strip()
+                              for column in NEW_ORDER_REQUIRED_COLUMNS):
+        return 0
+    return found[0]
 
 
 @serialized_order_write
 def _create_order(values: dict[str, Any], current_user: str,
                   definitions: dict[str, ProcessDefinition], *,
-                  catalog: dict[str, list[str]] | None = None) -> tuple[str, str]:
-    """Añade una orden en la hoja activa y reporta por separado un fallo de bitácora."""
+                  catalog: dict[str, list[str]] | None = None
+                  ) -> tuple[str, list[dict[str, str]], list[list[str]], list[str]]:
+    """Escribe la orden; devuelve su folio, las órdenes sin medición, la bitácora leída y avisos."""
     if not can_create_orders(current_user):
         raise ValueError("Tu usuario no tiene permiso para agregar pedidos.")
     row = {key: prepare_sheet_value(value).strip() for key, value in values.items()}
@@ -3414,7 +3452,7 @@ def _create_order(values: dict[str, Any], current_user: str,
                 row[column] = (dropdown_fields.join_values(dropdown_fields.split_values(selected, catalog[column]))
                                if column in MULTI_SELECT_COLUMNS else selected)
 
-    for column in (PRODUCT_COLUMN, "NOMBRE DOCTOR", "NOMBRE PACIENTE"):
+    for column in NEW_ORDER_REQUIRED_COLUMNS:
         if not row.get(column):
             raise ValueError(f"Completa {column}.")
     if current_order_sheet() == SHEET_AERIS and product_key(row[PRODUCT_COLUMN]) != product_key(SHEET_AERIS):
@@ -3429,7 +3467,7 @@ def _create_order(values: dict[str, Any], current_user: str,
         raise ValueError(f"No encontré los encabezados de {sheet_name} en la fila 2.")
     headers = [canonical_column_name(item) for item in
                ensure_unique_column_names(existing[ORDER_HEADER_ROW - 1])]
-    for column in (ID_COLUMN, STATUS_COLUMN, PRODUCT_COLUMN, "NOMBRE DOCTOR", "NOMBRE PACIENTE"):
+    for column in (ID_COLUMN, STATUS_COLUMN, *NEW_ORDER_REQUIRED_COLUMNS):
         if column not in headers:
             raise ValueError(f"Falta la columna {column} en {sheet_name}.")
     # A missing order may still have history. Never recycle its folio.
@@ -3437,6 +3475,20 @@ def _create_order(values: dict[str, Any], current_user: str,
     log_id_position = get_header_position(log_values[0], ID_COLUMN) if log_values else None
     reserved = [item[log_id_position - 1] for item in log_values[1:]
                 if log_id_position and len(item) >= log_id_position]
+    unmeasured: list[dict[str, str]] = []
+    notices: list[str] = []
+    # Si Google no contestó el intento anterior, aquella orden pudo quedar guardada.
+    pending_key = tracking_key("aligners_unconfirmed_order")
+    pending = st.session_state.pop(pending_key, None)
+    if pending and locate_new_order(existing, headers, pending):
+        if pending[ID_COLUMN] not in reserved:
+            unmeasured.append(pending)
+        if all(row[column].strip() == pending[column].strip() for column in NEW_ORDER_REQUIRED_COLUMNS):
+            if any(value != pending.get(column, "") for column, value in row.items()):
+                notices.append(f"La orden {pending[ID_COLUMN]} ya se había guardado con lo que capturaste primero; "
+                               "ábrela y revisa los demás datos.")
+            return pending[ID_COLUMN], unmeasured, log_values, notices
+        notices.append(f"La orden {pending[ID_COLUMN]} del intento anterior también quedó guardada.")
     identifier = generate_order_identifier(existing, headers, reserved)
     row.update({ID_COLUMN: identifier, STATUS_COLUMN: definition.normal_statuses[0],
                 "FECHA DE RECEPCIÓN": app_today().isoformat()})
@@ -3450,39 +3502,55 @@ def _create_order(values: dict[str, Any], current_user: str,
     # values.append detects logical tables and can insert above later cases.
     # appendCells uses the last populated row of the whole sheet, atomically.
     # Explicit string values preserve folios and literal user-entered text.
-    # No se reintenta una inserción: un timeout ambiguo podría duplicar la orden.
-    worksheet.spreadsheet.batch_update({"requests": [{"appendCells": {
-        "sheetId": worksheet.id,
-        "rows": [{"values": [
-            {"userEnteredValue": {"stringValue": row.get(header, "")}}
-            for header in headers
-        ]}],
-        "fields": "userEnteredValue",
-    }}]})
-    clear_sheet_data_cache()
-    reset_workbench()
-    confirmed = run_gsheets_request(lambda: worksheet.get_all_values())
-    id_index = headers.index(ID_COLUMN)
-    matches = [item for item in confirmed[ORDER_HEADER_ROW:]
-               if len(item) > id_index and clean_cell(item[id_index]).strip() == identifier]
-    if len(matches) != 1 or any(
-        len(matches[0]) <= headers.index(column)
-        or clean_cell(matches[0][headers.index(column)]).strip() != row[column]
-        for column in (PRODUCT_COLUMN, "NOMBRE DOCTOR", "NOMBRE PACIENTE")
-    ):
-        raise ValueError(f"No se pudo verificar la orden {identifier}. Actualiza la tabla antes de reintentar.")
-    warning = ""
+    # Sólo se repite un rechazo por cuota: tras una respuesta perdida, insertar
+    # otra vez podría duplicar la orden, así que se busca su folio.
+    fresh: list[list[str]] = []
+
+    def is_saved() -> bool:
+        fresh[:] = run_gsheets_request(lambda: worksheet.get_all_values())
+        return bool(locate_new_order(fresh, headers, row))
+
     try:
-        register_status_change(identifier=identifier, product=row[PRODUCT_COLUMN],
-                               previous_status="", new_status=row[STATUS_COLUMN],
-                               current_user=current_user, definitions=definitions,
-                               comment="Registro inicial desde la app.")
+        confirmed_request(lambda: worksheet.spreadsheet.batch_update({"requests": [{"appendCells": {
+            "sheetId": worksheet.id,
+            "rows": [{"values": [
+                {"userEnteredValue": {"stringValue": row.get(header, "")}}
+                for header in headers
+            ]}],
+            "fields": "userEnteredValue",
+        }}]}), is_saved)
+    except UnconfirmedWrite as exc:
+        st.session_state[pending_key] = row
+        raise ValueError(
+            f"Google no contestó y todavía no aparece la orden {identifier}. No borres lo capturado: espera unos "
+            "segundos y pulsa otra vez Guardar nueva orden. La app busca primero esa orden para no duplicarla."
+        ) from exc
+    except gspread.exceptions.APIError:
+        get_worksheet.clear(sheet_name)
+        raise
+    finally:
+        clear_sheet_data_cache()
+    try:
+        row_number = locate_new_order(fresh, headers, row) if fresh or is_saved() else 0
     except Exception as exc:
-        warning = (f"La orden {identifier} sí se guardó, pero falta iniciar su medición. "
-                   f"{save_error_text(exc)} {repair_hint(current_user)}")
-    clear_sheet_data_cache()
-    reset_workbench()
-    return identifier, warning
+        # Google sí contestó la inserción: la orden existe aunque no se pueda releer.
+        notices.append(f"La orden {identifier} se guardó, pero no se pudo comprobar. {save_error_text(exc)} "
+                       "Pulsa Actualizar datos y revisa que aparezca.")
+        return identifier, [*unmeasured, row], log_values, notices
+    if not row_number:
+        # La insertó en otra pestaña: la guardada en memoria pudo ser reemplazada.
+        get_worksheet.clear(sheet_name)
+        raise ValueError(f"No se pudo verificar la orden {identifier}. Actualiza la tabla antes de reintentar.")
+    # La inserción guarda texto para no alterar folios ni comentarios. La fecha y
+    # el adeudo se vuelven a teclear para que la hoja los ordene y sume.
+    typed = {headers.index(column) + 1: row[column] for column in ("FECHA DE RECEPCIÓN", "ADEUDO")
+             if column in headers and row.get(column)}
+    try:
+        write_row(worksheet, row_number, typed, key={headers.index(ID_COLUMN) + 1: identifier}, values=fresh,
+                  first_row=ORDER_HEADER_ROW + 1, was_saved=lambda _: True)
+    except Exception as exc:
+        logging.getLogger("laboratorio").warning("Fecha y adeudo de %s quedaron como texto", identifier, exc_info=exc)
+    return identifier, [*unmeasured, row], log_values, notices
 
 
 def render_new_order(current_user: str, snapshot: dict[str, Any]) -> None:

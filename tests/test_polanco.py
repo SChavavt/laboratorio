@@ -67,7 +67,10 @@ def sheets(monkeypatch):
     data = {name: Sheet([[], headers, order]) for name in (app.SHEET_ORDERS, app.SHEET_POLANCO)}
     data.update({name: Sheet([app.TIMES_HEADERS]) for name in (app.SHEET_TIMES, app.SHEET_POLANCO_TIMES)})
     monkeypatch.setattr(app.st, 'session_state', {})
-    monkeypatch.setattr(app, 'get_worksheet', data.__getitem__)
+    def get_worksheet(name):
+        return data[name]
+    get_worksheet.clear = lambda *_: None
+    monkeypatch.setattr(app, 'get_worksheet', get_worksheet)
     app.read_order_values.clear()
     app.read_times_values.clear()
     app._ensure_times_headers.clear()

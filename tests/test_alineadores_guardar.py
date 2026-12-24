@@ -2,7 +2,6 @@
 import sys
 from pathlib import Path
 
-import pandas as pd
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -281,6 +280,7 @@ if "terminado" not in st.session_state:
 @pytest.mark.parametrize("operation, action, folios", [
     ("write", "prueba.save(book, prueba.stage('001', '002'))", ["001", "002"]),
     ("write", "prueba.save_general(book)", ["001", "002"]),
+    ("append", "prueba.create()", None),
 ])
 def test_reloading_in_the_middle_never_leaves_a_save_half_way(book, monkeypatch, operation, action, folios):
     from streamlit.testing.v1 import AppTest
@@ -289,9 +289,10 @@ def test_reloading_in_the_middle_never_leaves_a_save_half_way(book, monkeypatch,
                                 operation=operation, action=action)
     at = AppTest.from_string(script, default_timeout=20).run()
     assert not at.exception and at.session_state["terminado"] is False
-    for identifier in folios:
-        assert book.column(MAIN, app.STATUS_COLUMN, identifier) == SECOND
-        assert open_stages(book, identifier) == [SECOND]
+    for identifier in folios or [new_folio()]:
+        expected = SECOND if folios else FIRST
+        assert book.column(MAIN, app.STATUS_COLUMN, identifier) == expected
+        assert open_stages(book, identifier) == [expected]
 
 
 def save_general(book):
@@ -319,3 +320,142 @@ def test_messages_name_the_real_button(book):
     # Juan no tiene ese botón: el aviso le dice a quién pedirlo.
     assert "pide" in app.repair_hint("Juan").lower() and "Iniciar conteo" in app.repair_hint("Juan")
     assert "pide" not in app.repair_hint("Jime").lower()
+
+
+# ==============================
+# Nueva orden: create_order
+# ==============================
+def new_folio(number=1):
+    return f"{app.app_today():%d%m%Y}-{number:03d}"
+
+
+def create(patient="Paciente nuevo", user="Jime", **values):
+    return app.create_order({app.PRODUCT_COLUMN: "Graphy", "NOMBRE DOCTOR": "Dra. Nueva",
+                             "NOMBRE PACIENTE": patient, **values}, user, definitions())
+
+
+def created(book, sheet=MAIN):
+    return [(row[0], row[4]) for row in book.tabs[sheet][2 + len(ORDERS):]]
+
+
+def test_new_order_uses_fewer_requests_and_keeps_date_and_amount_as_such(book):
+    assert create(ADEUDO=1500.5) == (new_folio(), "")
+    assert book.count("read") == 3 and book.count("append", "write") == 3
+    assert open_stages(book, new_folio()) == [FIRST]
+    assert book.column(MAIN, "FECHA DE RECEPCIÓN", new_folio()) == app.app_today()
+    assert book.column(MAIN, "ADEUDO", new_folio()) == 1500.5
+
+    book.on("write", MAIN, error=api_error(400))
+    assert create("Otro") == (new_folio(2), "")
+    assert book.column(MAIN, "FECHA DE RECEPCIÓN", new_folio(2)) == app.app_today().isoformat()
+
+
+@pytest.mark.parametrize("failure", [LOST, api_error(500)])
+def test_lost_answer_does_not_duplicate_the_order_nor_lose_its_timer(book, failure):
+    book.on("append", MAIN, error=failure, after=True)
+    assert create() == (new_folio(), "")
+    assert created(book) == [(new_folio(), "Paciente nuevo")]
+    assert open_stages(book, new_folio()) == [FIRST]
+
+
+def test_quota_on_the_new_order_waits_instead_of_failing(book):
+    book.on("append", MAIN, error=api_error(429), times=2)
+    assert create() == (new_folio(), "")
+    assert len(created(book)) == 1
+
+
+def test_order_already_saved_goes_on_when_it_cannot_be_read_again(book):
+    book.on("read", MAIN, error=api_error(503), skip=1, times=1)
+    identifier, warning = create()
+    assert identifier == new_folio() and open_stages(book, identifier) == [FIRST]
+    assert identifier in warning and "Actualizar datos" in warning
+
+
+def test_order_that_arrives_late_is_found_by_the_next_click(book):
+    book.on("append", MAIN, error=LOST)
+    with pytest.raises(ValueError, match=f"{new_folio()}.*otra vez"):
+        create()
+    # Google sí la aplica, pero después de que la app la buscó.
+    order = app.st.session_state["aligners_unconfirmed_order"]
+    book.tabs[MAIN].append([order.get(header, "") for header in HEADERS])
+    identifier, warning = create(**{"DETALLE COMENTARIOS": "agregado después"})
+    assert identifier == new_folio() and "revisa" in warning
+    assert created(book) == [(new_folio(), "Paciente nuevo")]
+    assert open_stages(book, new_folio()) == [FIRST]
+    assert create("Segundo")[0] == new_folio(2)
+
+
+def test_order_that_never_arrived_is_created_once_by_the_next_click(book):
+    book.on("append", MAIN, error=LOST)
+    book.on("read", MAIN, error=api_error(503), skip=1)
+    with pytest.raises(ValueError, match="otra vez"):
+        create()
+    assert create() == (new_folio(), "")
+    assert created(book) == [(new_folio(), "Paciente nuevo")]
+
+
+def test_another_patient_after_an_unconfirmed_order_keeps_both(book):
+    book.on("append", MAIN, error=LOST, after=True)
+    book.on("read", MAIN, error=api_error(503), skip=1)
+    with pytest.raises(ValueError, match="otra vez"):
+        create()
+    identifier, warning = create("Otra persona")
+    assert identifier == new_folio(2) and new_folio() in warning
+    assert created(book) == [(new_folio(), "Paciente nuevo"), (new_folio(2), "Otra persona")]
+    assert [open_stages(book, new_folio(number)) for number in (1, 2)] == [[FIRST], [FIRST]]
+
+
+def test_catalog_value_with_trailing_space_is_recognized(book):
+    catalog = {column: [] for column in app.NEW_ORDER_SELECT_COLUMNS} | {app.PRODUCT_COLUMN: ["Graphy "]}
+    assert app.create_order({app.PRODUCT_COLUMN: "Graphy ", "NOMBRE DOCTOR": "Dra.", "NOMBRE PACIENTE": "Ana"},
+                            "Jime", definitions(), catalog=catalog) == (new_folio(), "")
+
+
+def test_order_goes_to_the_current_tab_after_someone_replaced_it(book):
+    app.get_worksheet(MAIN)
+    # Guardan la pestaña original como respaldo y siguen trabajando en la copia.
+    book.tabs = {("RESPALDO" if name == MAIN else name): rows for name, rows in book.tabs.items()}
+    book.tabs[MAIN] = [list(row) for row in book.tabs["RESPALDO"]]
+    with pytest.raises(ValueError, match="No se pudo verificar"):
+        create()
+    assert create() == (new_folio(), "")
+    assert created(book) == [(new_folio(), "Paciente nuevo")]
+
+
+def test_first_order_starts_its_timer_on_an_empty_log(book):
+    book.tabs[LOG] = []
+    assert create() == (new_folio(), "")
+    assert book.tabs[LOG][0] == app.TIMES_HEADERS and open_stages(book, new_folio()) == [FIRST]
+
+
+def test_order_is_saved_with_a_notice_when_a_log_title_is_missing(book):
+    book.tabs[LOG][0] = ["FIN" if title == "FECHA_FIN" else title for title in app.TIMES_HEADERS]
+    identifier, warning = create()
+    assert identifier == new_folio() and created(book) == [(identifier, "Paciente nuevo")]
+    assert "sí se guardó" in warning and "FECHA_FIN" in warning
+
+
+def test_timer_waits_without_holding_the_lock_everyone_shares(book, monkeypatch):
+    import threading
+
+    import order_activity
+
+    free = []
+
+    def try_locks():
+        for lock in (order_activity._write_lock, app.order_creation_lock()):
+            taken = lock.acquire(blocking=False)
+            free.append(taken)
+            if taken:
+                lock.release()
+
+    def register(**kwargs):
+        thread = threading.Thread(target=try_locks)
+        thread.start()
+        thread.join()
+        raise api_error(429)
+
+    monkeypatch.setattr(app, "register_status_change", register)
+    identifier, warning = create(user="Juan")
+    assert free == [True, True]
+    assert "sí se guardó" in warning and "Pide a quien puede editar" in warning and "Google pidió esperar" in warning
