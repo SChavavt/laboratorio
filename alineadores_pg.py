@@ -1276,6 +1276,8 @@ def _read_tabs(sheet_names: list[str]) -> dict[str, list[list[str]]]:
     for name in sheet_names:
         try:
             ranges[name] = absolute_range_name(get_worksheet(name).title)
+        except TabMissing:  # Existía y la renombraron: decirlo, no contar cero.
+            raise
         except gspread.WorksheetNotFound:
             continue
     if not ranges:
@@ -3749,9 +3751,12 @@ def _create_order(values: dict[str, Any], current_user: str,
     typed = {headers.index(column) + 1: row[column] for column in ("FECHA DE RECEPCIÓN", "ADEUDO")
              if column in headers and row.get(column)}
     try:
-        write_row(worksheet, row_number, typed, key={headers.index(ID_COLUMN) + 1: identifier}, values=fresh,
-                  first_row=ORDER_HEADER_ROW + 1, was_saved=lambda _: True)
+        _, moved = write_row(worksheet, row_number, typed, key={headers.index(ID_COLUMN) + 1: identifier},
+                             values=fresh, first_row=ORDER_HEADER_ROW + 1, was_saved=lambda _: True)
+        notices.append(moved)
     except Exception as exc:
+        if isinstance(exc, RowChanged):  # Pudo quedar en otro pedido: hay que nombrarlo.
+            notices.append(str(exc))
         logging.getLogger("laboratorio").warning("Fecha y adeudo de %s quedaron como texto", identifier, exc_info=exc)
     return identifier, [*unmeasured, row], log_values, notices
 
@@ -4358,6 +4363,8 @@ def render_case_search(current_user: str) -> None:
         for sheet_name in ORDER_TIME_SHEETS:
             try:
                 orders = read_orders_df(sheet_name)
+            except TabMissing:
+                raise
             except gspread.WorksheetNotFound:
                 continue
             frames.append(case_search.source_cases(orders, invoice_case_type(sheet_name), ID_COLUMN))
@@ -6179,6 +6186,8 @@ def read_board_sources(source_filter: str) -> list[tuple[str, pd.DataFrame, pd.D
             continue
         try:
             sources.append((label, read_orders_df(orders_sheet), read_times_df(times_sheet)))
+        except TabMissing:
+            raise
         except gspread.WorksheetNotFound:
             continue
     return sources

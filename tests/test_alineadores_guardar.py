@@ -526,6 +526,19 @@ def test_new_order_uses_fewer_requests_and_keeps_date_and_amount_as_such(book):
     assert book.column(MAIN, "FECHA DE RECEPCIÓN", new_folio(2)) == app.app_today().isoformat()
 
 
+@pytest.mark.parametrize("cannot_return", [False, True])
+def test_new_order_names_the_order_that_got_its_date_when_rows_move(book, cannot_return):
+    def move(rows):
+        rows.append(rows.pop(2))  # Ordenan la hoja: el alta queda un renglón arriba y otro ocupa su lugar.
+    book.on("write", MAIN, do=move)
+    if cannot_return:
+        book.on("write", MAIN, error=api_error(503), times=9)
+    identifier, warning = create(ADEUDO=1500.5)
+    assert identifier in warning and "001" in warning and "evisa" in warning
+    if not cannot_return:
+        assert book.column(MAIN, "ADEUDO", identifier) == 1500.5 and not book.column(MAIN, "ADEUDO", "001")
+
+
 @pytest.mark.parametrize("failure", [LOST, api_error(500)])
 def test_lost_answer_does_not_duplicate_the_order_nor_lose_its_timer(book, failure):
     book.on("append", MAIN, error=failure, after=True)

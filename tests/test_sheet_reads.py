@@ -252,6 +252,29 @@ def test_the_board_skips_a_tab_that_does_not_exist(google):
     assert [kind for _, kind in google.calls].count("values:batchGet") == 1
 
 
+@pytest.mark.parametrize("renamed", [align.SHEET_POLANCO, align.SHEET_TIMES])
+def test_the_board_and_the_search_never_leave_out_a_renamed_tab_in_silence(google, monkeypatch, renamed):
+    now, searches = [1000.0], []
+    monkeypatch.setattr(access.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(align.case_search, "render", lambda *_, load_cases, **__: searches.append(load_cases))
+    align.render_case_search("Jime")
+    readers = [lambda: align.load_board_model(align.BOARD_ALL_SOURCES, screen=True), *searches]
+    if renamed == align.SHEET_TIMES:
+        readers.pop()  # La búsqueda no usa las bitácoras.
+    for read in readers:
+        clear()
+        tabs = board_sheets(google)
+        read()
+        tabs["RENOMBRADA"] = tabs.pop(renamed)
+        for _ in range(3):  # El primer ciclo descubre el cambio; los siguientes ya no la encuentran.
+            for cache in (align.read_order_values, align.read_times_values):
+                cache.clear()
+            now[0] += 600
+            with pytest.raises((gspread.exceptions.APIError, access.TabMissing)) as failure:
+                read()
+        assert f"«{renamed}»" in access.google_error_text(failure.value)
+
+
 # --- La campana de Forms es un extra: nunca detiene a nadie ---
 
 def test_bell_client_waits_little_and_never_repeats(monkeypatch):
