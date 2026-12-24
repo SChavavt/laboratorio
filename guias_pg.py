@@ -24,7 +24,7 @@ import gspread
 import pandas as pd
 import streamlit as st
 from google.oauth2.service_account import Credentials
-from google_access import limit_client, run_gsheets_request
+from google_access import limit_client, literal_text, run_gsheets_request
 from streamlit.errors import StreamlitAPIException
 from guias_clientes import SavedAddress, build_client_directory, parse_datetime_series, saved_address_label
 from guias_lectura import UPLOAD_TYPES, Lectura, combinar_lecturas, leer_archivo, leer_texto, normalizar
@@ -268,7 +268,8 @@ def build_guide_request_values(
     """Arma el renglón exactamente como lo guarda app_v para ARTTD JIMENA.
 
     Las columnas de pago, crédito y casos especiales quedan vacías porque una
-    solicitud de guía no es una venta.
+    solicitud de guía no es una venta. Lo escrito a mano va como texto: Sheets
+    tomaba por fórmula una indicación como "- 2 cajas" y almacén veía #ERROR!.
     """
 
     values_by_header = {
@@ -276,14 +277,14 @@ def build_guide_request_values(
         "Hora_Registro": hora_registro,
         "Vendedor": GUIDE_VENDOR_NAME,
         "Vendedor_Registro": GUIDE_VENDOR_NAME,
-        "Cliente": cliente,
-        "RegistroCliente": cliente,
-        "Folio_Factura": folio_factura,
+        "Cliente": literal_text(cliente),
+        "RegistroCliente": literal_text(cliente),
+        "Folio_Factura": literal_text(folio_factura),
         "Tipo_Venta": "Venta TD",
         "TD_Leal_Etapa": "NO APLICA",
         "Tipo_Envio": TIPO_ENVIO_GUIA,
         "Fecha_Entrega": fecha_entrega.strftime("%Y-%m-%d"),
-        "Comentario": comentario,
+        "Comentario": literal_text(comentario),
         "Estado": ESTADO_INICIAL,
         "Aplica_Pago": "No",
         "Direccion_Guia_Retorno": direccion_guia,

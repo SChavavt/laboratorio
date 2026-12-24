@@ -44,6 +44,22 @@ def test_request_row_matches_what_app_v_saves_for_arttd_jimena():
     }
 
 
+def test_text_that_looks_like_a_formula_is_saved_as_text():
+    def saved(text):
+        return dict(zip([*ORDER_HEADERS, "RegistroCliente"], guides.build_guide_request_values(
+            [*ORDER_HEADERS, "RegistroCliente"], pedido_id="PED-1", hora_registro="2026-09-24 12:00:00",
+            cliente=text, folio_factura=text, comentario=text, direccion_guia="Nombre: X",
+            fecha_entrega=date(2026, 9, 24))))
+
+    typed = ("Cliente", "RegistroCliente", "Folio_Factura", "Comentario")
+    for text in ("- 2 cajas\n- Mandar por Estafeta", "= urgente", "+ 1 bolsa"):
+        row = saved(text)
+        assert [row[name] for name in typed] == [f"'{text}"] * 4
+        assert row["Fecha_Entrega"] == "2026-09-24" and row["Estado"] == "🟡 Pendiente"
+    # Lo demás queda igual que en app_v, también un folio con ceros.
+    assert [saved("00123")[name] for name in typed] == ["00123"] * 4
+
+
 def test_dhl_address_uses_app_v_labels_and_skips_empty_fields():
     assert guides.build_dhl_mexico_address_payload(ADDRESS) == "\n".join([
         "Nombre: JUAN MEJIA", "Calle y número: Av. Reforma 10", "Colonia: Centro",
