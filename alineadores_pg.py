@@ -42,8 +42,8 @@ from user_permissions import (APP_USERS, VIEW_AND_CREATE_USERS, can_change_statu
 from grid_interactions import response_frame
 import dropdown_fields
 from google_access import (RowChanged, UnconfirmedWrite, confirmed_request, forget_tabs, google_error_kind,
-                           google_error_text, is_google_sheets_rate_limit_error, limit_client, literal_text,
-                           open_workbook, run_gsheets_request, write_row)
+                           google_error_text, limit_client, literal_text, open_workbook,
+                           run_gsheets_request, write_row)
 from page_errors import show_load_error
 from save_guard import uninterrupted, wait_out_quota
 from text_cache import clean_column, normalize_key
@@ -117,6 +117,7 @@ GENERAL_ALL_ORIGINS = "Todos los orígenes"
 GENERAL_EDITOR_KEY_STATE = "general_aligners_editor_key"
 GENERAL_EDITOR_BASELINE_STATE = "general_aligners_editor_baseline"
 GENERAL_REVISION_KEY = "general_aligners_revision"
+GENERAL_FAILED_KEY = "general_failed_origins"
 # Ocultar las pestañas por hoja: se recuerda en la sesión y en el enlace.
 GENERAL_HIDE_STATE_KEY = "aligners_hide_individual_tracking"
 GENERAL_HIDE_PARAM = "seguimiento"
@@ -1846,10 +1847,10 @@ def load_forms_inbox_sources(
                 read_forms_responses_df(form["sheet_id"], form["worksheet"])
             )
         except Exception as exc:
-            problems.append(
-                f"{form['label']}: no pude leer su Google Sheet de respuestas. Verifica que "
-                f"`{get_service_account_email()}` tenga acceso. Detalle: {exc}"
-            )
+            logging.getLogger("laboratorio").error("No se pudo leer el formulario %s", form["label"], exc_info=exc)
+            reason = google_error_text(exc) if google_error_kind(exc) not in {"", "access"} else (
+                f"Verifica que `{get_service_account_email()}` tenga acceso.")
+            problems.append(f"{form['label']}: no se pudieron leer sus respuestas. {reason}")
             continue
         sources.append({
             "form": form,
@@ -2989,6 +2990,17 @@ def display_workbench_df(
     return displayed
 
 
+def repeated_order_ids(frame: pd.DataFrame) -> list[str]:
+    if ID_COLUMN not in frame:
+        return []
+    return list(dict.fromkeys(frame.loc[frame[ID_COLUMN].duplicated(keep=False), ID_COLUMN]))
+
+
+def repeated_orders_text(identifiers: Iterable[str]) -> str:
+    return (f"Número de orden repetido en la hoja {current_order_sheet()}: {', '.join(identifiers)}. "
+            "No se puede cambiar desde la app hasta corregirlo en la hoja; los demás pedidos sí se guardan.")
+
+
 def grid_changes(
     original: pd.DataFrame,
     edited: pd.DataFrame,
@@ -3098,12 +3110,16 @@ def save_workbench_changes(
     """
     outcome = {} if outcome is None else outcome
     outcome.update(stopped=False, conflicts=[])
+    # Un folio repetido no se puede escribir, pero no detiene a los demás.
+    repeated = repeated_order_ids(baseline)
+    notes = [repeated_orders_text(repeated)] if repeated else []
+    baseline, edited = without_repeated_orders(baseline, edited)
     try:
         changes = grid_changes(baseline, edited, definitions)
     except ValueError as exc:
-        return [], [str(exc)]
+        return [], [*notes, str(exc)]
     if not changes:
-        return [], []
+        return [], notes
     # Filas cuya etapa se eligió desde «Ver todas las etapas…» (tabla o ficha).
     manual_targets = {clean_cell(key).strip(): value
                       for key, value in edited.attrs.get("manualStageTargets", {}).items()}
@@ -3118,10 +3134,8 @@ def save_workbench_changes(
 
     if not can_edit_orders(current_user) and (reactivate or not can_change_status_here(current_user)):
         return [], ["Tu usuario no tiene permiso para editar pedidos."]
-    if source[ID_COLUMN].duplicated().any():
-        return [], ["Hay números de orden duplicados; corrige la hoja antes de guardar."]
 
-    source_by_id = source.set_index(ID_COLUMN, drop=False)
+    source_by_id = without_repeated_orders(source, source)[0].set_index(ID_COLUMN, drop=False)
     saved: list[str] = []
     errors: list[str] = []
     # Prevalidar todo el lote antes del primer write evita aplicar sólo la parte válida.
@@ -3137,7 +3151,8 @@ def save_workbench_changes(
                     previous=source_by_id.loc[identifier].get(column, "")):
                     errors.append(f"{identifier}: valor no permitido para {column}.")
     if errors:
-        return [], errors
+        return [], [*notes, *errors]
+    errors = notes
     log_values: list[list[str]] | None = None
     log_problem = ""
     styles: dict[str, tuple[int, int, str]] = {}
@@ -3332,7 +3347,8 @@ def grid_configuration_parts(
         editable_columns = ({STATUS_COLUMN} & editable_columns
                             if status_only_here(current_user) and not reactivate else set())
     return {"stages": stages, "manual_stages": manual_stages, "selections": selections,
-            "multiple": multiple, "dates": dates, "palettes": palettes, "editable": editable_columns}
+            "multiple": multiple, "dates": dates, "palettes": palettes, "editable": editable_columns,
+            "duplicates": duplicates}
 
 
 def decorate_order_grid(options: dict, selections: dict, grid: pd.DataFrame, multiple) -> dict:
@@ -3368,6 +3384,8 @@ def build_grid_configuration(
         time_zone=APP_TIMEZONE_NAME,
         hidden_columns=hidden_columns,
         manual_stage_options=parts["manual_stages"],
+        row_editable={identifier: [] if identifier in parts["duplicates"] else sorted(parts["editable"])
+                      for identifier in source[ID_COLUMN]} if parts["duplicates"] else None,
     )
     return decorate_order_grid(options, parts["selections"], grid, parts["multiple"])
 
@@ -3691,12 +3709,13 @@ def _create_order(values: dict[str, Any], current_user: str,
     return identifier, [*unmeasured, row], log_values, notices
 
 
-def render_new_order(current_user: str, snapshot: dict[str, Any]) -> None:
+def render_new_order(current_user: str, snapshot: dict[str, Any], *, blocked: bool = False) -> None:
+    """Formulario de alta. Con ``blocked`` sigue a la vista: Streamlit olvida lo escrito en lo que no dibuja."""
     definitions = snapshot["definitions"]
     try:
         catalog = get_order_form_catalog()
     except Exception as exc:
-        st.error(f"No se pudieron cargar las opciones de Sheets: {exc}")
+        show_load_error(exc, "las opciones de Nueva orden", source="Control ALINEADORES")
         return
     # AERIS tiene su propio esquema, sin TIPO ni ETAPA SOLICITUD.
     select_columns = list(NEW_ORDER_SELECT_COLUMNS)
@@ -3752,13 +3771,18 @@ def render_new_order(current_user: str, snapshot: dict[str, Any]) -> None:
                                                  step=100.0, format="%.2f", placeholder="Opcional")
         else:
             row["DETALLE COMENTARIOS"] = st.text_area("📝 DETALLE COMENTARIOS", height=80)
-        submitted = st.form_submit_button("💾 Guardar nueva orden")
-    if submitted:
+        submitted = st.form_submit_button("💾 Guardar nueva orden", disabled=blocked)
+        if blocked:
+            st.info("Guarda o descarta los cambios de la tabla antes de crear la orden. Lo que escribiste sigue aquí.")
+    if submitted and not blocked:
         try:
             save_new_order(row, current_user, definitions, version, catalog=catalog)
         except Exception as exc:
-            st.error(f"No se pudo confirmar el guardado: {exc}")
-            st.info("Si hubo un error de conexión, actualiza la tabla y verifica la orden antes de reintentar.")
+            if google_error_kind(exc):
+                st.error(f"No se pudo confirmar el guardado: {exc}")
+                st.info("Si hubo un error de conexión, actualiza la tabla y verifica la orden antes de reintentar.")
+            else:  # Falta un dato o no es válido: no se intentó guardar.
+                st.error(str(exc))
             return
         rerun_active_tab()
 
@@ -3809,10 +3833,10 @@ def discard_archive_changes(kind: str) -> None:
 def without_repeated_orders(
     baseline: pd.DataFrame, edited: pd.DataFrame
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Los folios repetidos se muestran en el archivo, pero no se pueden reactivar."""
-    if ID_COLUMN not in baseline or ID_COLUMN not in edited:
+    """Los folios repetidos se muestran, pero no se pueden cambiar desde la app."""
+    repeated = repeated_order_ids(baseline)
+    if not repeated or ID_COLUMN not in edited:
         return baseline, edited
-    repeated = set(baseline.loc[baseline[ID_COLUMN].duplicated(keep=False), ID_COLUMN])
     return (
         baseline[~baseline[ID_COLUMN].isin(repeated)],
         edited[~edited[ID_COLUMN].isin(repeated)],
@@ -3855,7 +3879,7 @@ def archive_change_count(definitions: dict[str, ProcessDefinition]) -> int:
 
 def pending_change_count(definitions: dict[str, ProcessDefinition]) -> int:
     """Suma la mesa, sus fichas y los archivos para proteger las ediciones al refrescar."""
-    return (editor_change_count("aligners", definitions) + archive_change_count(definitions)
+    return (editor_change_count("aligners", definitions, skip_repeated=True) + archive_change_count(definitions)
             + order_detail.pending_count(tracking_key("aligners")))
 
 
@@ -4573,10 +4597,7 @@ def render_workbench(current_user: str) -> None:
     with st.expander("➕ Nueva orden", expanded=False,
                      key=tracking_key("aligners_new_expander"), on_change="rerun") as new_order:
         if new_order.open:
-            if pending_before_grid:
-                st.info("Guarda o descarta los cambios de la tabla antes de crear una orden.")
-            else:
-                render_new_order(current_user, snapshot)
+            render_new_order(current_user, snapshot, blocked=pending_before_grid)
 
     signal = render_metrics(table, interactive=True, disabled=pending_before_grid)
     st.caption(
@@ -4720,9 +4741,12 @@ def render_active_orders(
     options = deepcopy(cached[1])
     form_pending = bool(order_detail.pending_count(tracking_key("aligners")))
     order_detail.lock_grid(options, form_pending)
+    if repeated := repeated_order_ids(grid):
+        st.warning(repeated_orders_text(repeated))
     edited = render_aligners_grid(grid, options, key)
+    baseline, changed = without_repeated_orders(grid, edited)
     try:
-        changes = grid_changes(grid, edited, definitions)
+        changes = grid_changes(baseline, changed, definitions)
     except ValueError as exc:
         st.error(str(exc))
         changes = []
@@ -4744,7 +4768,7 @@ def render_active_orders(
         ),
     ):
         saved, errors = save_workbench_changes(
-            filtered, grid, edited, current_user, definitions, select_catalog=catalog
+            filtered, baseline, changed, current_user, definitions, select_catalog=catalog
         )
         st.session_state[tracking_key("aligners_feedback")] = (saved, errors, "")
         rerun_active_tab()
@@ -4915,7 +4939,7 @@ def render_order_archive_body(
     prefix = f"aligners_{kind}"
     archive_pending = editor_change_count(prefix, definitions, skip_repeated=True) > 0
     other_kind = "sent" if kind == "paused" else "paused"
-    main_pending = (other_pending or editor_change_count("aligners", definitions) > 0
+    main_pending = (other_pending or editor_change_count("aligners", definitions, skip_repeated=True) > 0
                     or order_detail.pending_count(tracking_key("aligners")) > 0
                     or editor_change_count(f"aligners_{other_kind}", definitions, skip_repeated=True) > 0)
     if table.empty:
@@ -4975,6 +4999,8 @@ def render_order_archive_body(
 
     options = build_grid_configuration(grid, source_grid, definitions, reactivate=True, current_user=current_user)
     order_detail.lock_grid(options, main_pending)
+    if repeated := repeated_order_ids(grid):
+        st.warning(repeated_orders_text(repeated))
     edited = render_aligners_grid(grid, options, key)
     baseline, reactivated = without_repeated_orders(grid, edited)
     try:
@@ -5088,25 +5114,29 @@ def render_processes(current_user: str) -> None:
 def load_general_sources(current_user: str) -> tuple[list[dict[str, Any]], list[str]]:
     """Lee las tres hojas con el mismo snapshot que usan sus pestañas.
 
-    Una hoja que falla queda fuera con su motivo, sin tapar a las demás.
+    Una hoja que falla queda fuera con su motivo, sin tapar a las demás. Con
+    celdas sin guardar no se vuelve a pedir: sus renglones moverían la tabla.
     """
 
     sources: list[dict[str, Any]] = []
-    problems: list[str] = []
+    failed = st.session_state.setdefault(GENERAL_FAILED_KEY, {})
+    pending = general_grid_change_count() > 0
     for origin, sheet in GENERAL_ORIGINS:
+        if pending and origin in failed:
+            continue
         with order_sheet_scope(sheet):
             try:
                 ensure_times_headers()
                 snapshot = get_snapshot(current_user)
-            except gspread.WorksheetNotFound:
-                problems.append(f"{origin}: no se encontró la hoja {sheet} en Control ALINEADORES.")
-                continue
             except Exception as exc:
-                problems.append(f"{origin}: no se pudo leer la hoja {sheet} ({exc}).")
+                logging.getLogger("laboratorio").error("No se pudo leer %s", sheet, exc_info=exc)
+                failed[origin] = (f"{origin}: no se pudieron cargar sus pedidos. " + (
+                    google_error_text(exc) or f"Avisa a quien da soporte ({type(exc).__name__})."))
                 continue
+            failed.pop(origin, None)
             columns = tracking_columns(snapshot["table"].columns)
         sources.append({"origin": origin, "sheet": sheet, "snapshot": snapshot, "columns": columns})
-    return sources, problems
+    return sources, [failed[origin] for origin, _ in GENERAL_ORIGINS if origin in failed]
 
 
 def merge_column_orders(orders: Iterable[list[str]]) -> list[str]:
@@ -5154,19 +5184,19 @@ def build_general_table(sources: list[dict[str, Any]], key: str = "table") -> pd
     return table.fillna({column: "" for column in table if column not in hours})
 
 
-def show_general_feedback(sources: list[dict[str, Any]]) -> None:
+def show_general_feedback() -> None:
     """Los guardados de la ficha y de Nueva orden avisan en la hoja donde ocurrieron."""
 
-    for source in sources:
-        with order_sheet_scope(source["sheet"]):
+    for origin, sheet in GENERAL_ORIGINS:
+        with order_sheet_scope(sheet):
             feedback = st.session_state.pop(tracking_key("aligners_feedback"), None)
         if not feedback:
             continue
         saved, errors, message = feedback
         if saved:
-            st.toast(f"{source['origin']} · " + (message or "Guardado: " + ", ".join(saved)), icon="✅")
+            st.toast(f"{origin} · " + (message or "Guardado: " + ", ".join(saved)), icon="✅")
         for error in errors:
-            st.error(f"{source['origin']} · {error}")
+            st.error(f"{origin} · {error}")
 
 
 def general_pending_count(sources: list[dict[str, Any]]) -> int:
@@ -5217,9 +5247,6 @@ def render_general_new_order(current_user: str, sources: list[dict[str, Any]], p
                      key=f"{GENERAL_KEY_PREFIX}new_expander", on_change="rerun") as new_order:
         if not new_order.open:
             return
-        if pending:
-            st.info("Guarda o descarta los cambios de la tabla antes de crear una orden.")
-            return
         origins = [source["origin"] for source in sources]
         origin = st.segmented_control(
             "¿A qué seguimiento pertenece la orden?",
@@ -5235,7 +5262,7 @@ def render_general_new_order(current_user: str, sources: list[dict[str, Any]], p
             return
         source = next(source for source in sources if source["origin"] == origin)
         with order_sheet_scope(source["sheet"]):
-            render_new_order(current_user, source["snapshot"])
+            render_new_order(current_user, source["snapshot"], blocked=pending > 0)
 
 
 def general_grid_change_count() -> int:
@@ -5289,7 +5316,8 @@ def general_grid_options(
             stages[row_key] = (parts["stages"].get(identifier, [])
                                if STATUS_COLUMN in parts["editable"] else [])
             manual_stages[row_key] = parts["manual_stages"].get(identifier, [])
-            row_editable[row_key] = sorted(parts["editable"] & set(own))
+            row_editable[row_key] = ([] if identifier in parts["duplicates"]
+                                     else sorted(parts["editable"] & set(own)))
         for column, values in parts["selections"].items():
             selections[column] = list(dict.fromkeys([*selections.get(column, []), *values]))
         multiple |= set(parts["multiple"])
@@ -5332,9 +5360,9 @@ def split_general_changes(
         if not mask.any():
             continue
         own = [column for column in source["columns"] if column in grid.columns]
-        baseline = grid.loc[mask, own].reset_index(drop=True)
         part = edited.loc[edited[ORIGIN_COLUMN] == source["origin"]]
-        changed = part[own].reset_index(drop=True)
+        baseline, changed = without_repeated_orders(
+            grid.loc[mask, own].reset_index(drop=True), part[own].reset_index(drop=True))
         keys = dict(zip(part[GENERAL_ROW_KEY_COLUMN].astype(str), part[ID_COLUMN]))
         changed.attrs["manualStageTargets"] = {
             keys[row_key]: target for row_key, target in manual_targets.items() if row_key in keys
@@ -5504,7 +5532,7 @@ def render_general_orders(current_user: str, sources: list[dict[str, Any]], stor
             revisions.append(st.session_state.get(tracking_key("aligners_revision"), 0))
     # Con datos o filtros nuevos la tabla se vuelve a dibujar con lo marcado guardado.
     signature = hashlib.sha256(json.dumps(
-        [current_user, revisions, origin_filter, search, signal, products, statuses, order_mode,
+        [current_user, revisions, [source["origin"] for source in sources], origin_filter, search, signal, products, statuses, order_mode,
          hide_automatic],
         ensure_ascii=False, sort_keys=True,
     ).encode()).hexdigest()[:16]
@@ -5525,6 +5553,10 @@ def render_general_orders(current_user: str, sources: list[dict[str, Any]], stor
             namespaces.append(tracking_key("aligners"))
     form_pending = any(order_detail.pending_count(namespace) for namespace in namespaces)
     order_detail.lock_grid(options, form_pending)
+    for source in sources:
+        if repeated := repeated_order_ids(grid.loc[grid[ORIGIN_COLUMN] == source["origin"]]):
+            with order_sheet_scope(source["sheet"]):
+                st.warning(repeated_orders_text(repeated))
     edited = render_aligners_grid(grid, options, key, id_column=GENERAL_ROW_KEY_COLUMN)
     batches, change_errors = split_general_changes(grid, edited, filtered, sources, definitions)
     for error in change_errors:
@@ -5608,8 +5640,14 @@ def render_general_workbench(current_user: str) -> None:
              "Desactívalo aquí para mostrarlas otra vez.",
     )
     sources, problems = load_general_sources(current_user)
+    show_general_feedback()
+    notice = st.warning if sources else st.error
     for problem in problems:
-        st.warning(problem)
+        notice(problem)
+    if problems:
+        blocked = general_grid_change_count() > 0
+        st.button("🔄 Reintentar", key=f"{GENERAL_KEY_PREFIX}retry", disabled=blocked,
+                  help="Primero guarda o descarta los cambios de la tabla." if blocked else None)
     if not sources:
         return
     pending = general_pending_count(sources)
@@ -5629,7 +5667,6 @@ def render_general_workbench(current_user: str) -> None:
                       key=f"{GENERAL_KEY_PREFIX}refresh"):
         refresh_general_sources(sources)
         rerun_active_tab()
-    show_general_feedback(sources)
     if not can_edit_orders(current_user):
         st.caption(STATUS_ONLY_CAPTION if any_status_access(current_user, sources) else
                    "👁️ Puedes consultar los pedidos y agregar nuevos; los pedidos existentes son de sólo lectura.")
@@ -6118,14 +6155,11 @@ def render_board_live(source_filter: str, screen: bool) -> None:
         model = load_board_model(source_filter, screen=screen)
         cache[source_filter] = model
     except Exception as exc:
+        logging.getLogger("laboratorio").error("No se pudo leer el tablero", exc_info=exc)
         previous = cache.get(source_filter)
-        if previous is None and not is_google_sheets_rate_limit_error(exc):
-            raise
-        reason = (
-            "Google Sheets alcanzó el límite temporal de lecturas"
-            if is_google_sheets_rate_limit_error(exc)
-            else f"No se pudieron leer las hojas ({type(exc).__name__})"
-        )
+        reason = {"quota": "Google Sheets alcanzó el límite temporal de lecturas",
+                  "down": "Google Sheets no contestó"}.get(google_error_kind(exc)) or (
+            google_error_text(exc).rstrip(".") or f"No se pudieron leer las hojas ({type(exc).__name__})")
         if previous is None:
             st.warning(f"{reason}. El tablero se reintentará en {BOARD_REFRESH_SECONDS} s.")
             return
@@ -6178,6 +6212,16 @@ def aligners_tab_labels() -> tuple[str, ...]:
     return tuple(label for label in ALIGNERS_TAB_LABELS if label not in TRACKING_TAB_SHEETS)
 
 
+@contextmanager
+def tab_load_errors(label: str) -> Iterator[None]:
+    """Una lectura que falla se explica en su pestaña, después de lo que ya se guardó."""
+    try:
+        yield
+    except Exception as exc:
+        show_general_feedback()
+        show_load_error(exc, f"la pestaña {label.split(' ', 1)[-1]}", source="Control ALINEADORES")
+
+
 @st.fragment(key="aligners_active_tab_content")
 def render_app_tabs(current_user: str) -> None:
     """Ejecuta únicamente el contenido de la pestaña visible."""
@@ -6209,18 +6253,14 @@ def render_app_tabs(current_user: str) -> None:
     for label, tab in zip(labels, tabs):
         if not tab.open:
             continue
-        with tab:
+        with tab, tab_load_errors(label):
             st.session_state["aligners_active_tab"] = label
             st.session_state["aligners_order_sheet"] = (
                 TRACKING_TAB_SHEETS.get(label, SHEET_ORDERS)
             )
             if label in TRACKING_TAB_SHEETS:
-                try:
-                    ensure_times_headers()
-                    render_workbench(current_user)
-                except gspread.WorksheetNotFound:
-                    st.error(f"No se encontró la hoja {current_order_sheet()} en Control ALINEADORES. "
-                             "Revisa su nombre y recarga la página después de agregarla.")
+                ensure_times_headers()
+                render_workbench(current_user)
             elif label == GENERAL_TAB_LABEL:
                 render_general_workbench(current_user)
             elif label == "🚨 Alertas y pausas":

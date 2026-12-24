@@ -301,6 +301,8 @@ python -m pytest -q tests/test_workbench.py tests/test_alineadores_pg.py tests/t
   se leen de las tablas nativas de cada hoja, incluidas las opciones aún no usadas.
   Los colores individuales de chips no están expuestos por la API de Sheets:
   los indicadores visuales son de la app y no alteran los valores guardados.
+- Si la tabla tiene cambios sin guardar, el formulario conserva lo escrito y sólo se
+  apaga **Guardar nueva orden** hasta guardarlos o descartarlos.
 - El catálogo se lee al abrir el formulario por primera vez y se conserva durante
   la sesión. Actualizar datos vuelve a consultar las opciones de Sheets.
 - Cada seguimiento conserva su fotografía de datos y su editor por separado. Los
@@ -312,6 +314,14 @@ python -m pytest -q tests/test_workbench.py tests/test_alineadores_pg.py tests/t
   nueva orden** busca primero esa orden, para no duplicarla.
 - Si la página se recarga a medio guardado y se vuelve a enviar el mismo
   formulario, la app espera al primero y no crea otra orden.
+
+### Si Google falla al cargar
+
+- Cada pestaña explica la falla en su lugar, después de decir qué se guardó, y
+  ofrece **🔄 Reintentar** sin recargar la página.
+- En Seguimiento General, la hoja que no se pudo leer se nombra y las otras siguen
+  disponibles. Si hay celdas sin guardar, la que faltó se vuelve a pedir hasta que
+  se guarden o descarten, para no mover la tabla.
 
 ### Guardado de pedidos existentes
 
@@ -326,6 +336,9 @@ python -m pytest -q tests/test_workbench.py tests/test_alineadores_pg.py tests/t
   vuelve a revisar el pedido y continúa con él. Si tras poco más de un minuto
   sigue igual, se detiene como con cualquier otra falla.
 - Los colores de STATUS de un lote se aplican juntos al final.
+- Un número de orden repetido en la hoja sólo se bloquea a sí mismo: un aviso lo
+  nombra, sus celdas quedan de sólo lectura hasta corregir la hoja y los demás
+  pedidos se guardan con normalidad.
 - La bitácora se lee antes de cambiar una etapa. Si alguien quitó o cambió el
   título de una de sus columnas obligatorias (ORDEN, STATUS, inicio o fin), la app
   dice cuál falta y no cambia la etapa; los demás campos sí se pueden guardar.

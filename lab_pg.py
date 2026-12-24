@@ -937,11 +937,11 @@ def canonical_apparatus_value(value: Any) -> str:
     return _canonical_apparatus_from_text(clean_cell(value).strip())
 
 
-def is_valid_apparatus_combination(value: Any) -> bool:
-    """Acepta una o varias opciones del catálogo, sin texto libre."""
+def is_valid_apparatus_combination(value: Any, previous: Any = "") -> bool:
+    """Acepta opciones del catálogo y las que el pedido ya tenía, sin texto libre nuevo."""
 
     components = apparatus_components(value)
-    valid = {normalize_text(option) for option in APARATO_OPTIONS}
+    valid = {normalize_text(option) for option in [*APARATO_OPTIONS, *apparatus_components(previous)]}
     return bool(components) and all(normalize_text(option) in valid for option in components)
 
 
@@ -6811,7 +6811,7 @@ def validate_workbench_changes(
         multiple = dropdown_fields.multiple_columns(select_catalog or {}, original)
         for column, value in delta.items():
             if column == APARATO_COLUMN:
-                if not is_valid_apparatus_combination(value):
+                if not is_valid_apparatus_combination(value, old.get(APARATO_COLUMN, "")):
                     errors.append(
                         f"{identifier}: selecciona al menos un aparato válido del catálogo."
                     )

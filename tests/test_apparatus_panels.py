@@ -451,6 +451,7 @@ def test_card_actions_wait_for_the_stages_chosen_in_the_archives(book, monkeypat
     monkeypatch.setattr(app.st, "session_state", PAGE_STATE)
     monkeypatch.setattr(app, "get_workbench_form_catalog", lambda: {})
     monkeypatch.setattr(app, "workbench_sent_pending_count", lambda: int(archive == "sent"))
+    monkeypatch.setattr(app, "workbench_paused_pending_count", lambda: int(archive == "paused"))
     for row in book.rows[ESTATUS][2:]:
         row[2] = status
     at = AppTest.from_string(f"""
@@ -458,7 +459,6 @@ import sys
 sys.path.insert(0, {ROOT!r})
 import streamlit as st
 import lab_pg as app
-st.session_state["workbench_paused_pending"] = {archive == "paused"}
 table = app.build_workbench_table(app.read_sheet_df(app.SHEET_ESTATUS), app.read_sheet_df(app.SHEET_TIEMPOS))
 app.render_workbench_case_actions(table[table[app.ID_COLUMN].isin({folios!r})], "Jime", False)
 """, default_timeout=20).run()

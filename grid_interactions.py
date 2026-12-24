@@ -6,6 +6,11 @@ import pandas as pd
 from st_aggrid import JsCode
 
 MANUAL_STAGE_FIELD = "__manualStageTarget"
+# El editor de una línea pega los renglones de un comentario; éste los conserva y,
+# si no se le dice otra cosa, corta a 200 caracteres.
+LONG_TEXT_EDITOR = {"cellEditor": "agLargeTextCellEditor", "cellEditorPopup": True,
+                    "cellEditorParams": {"maxLength": 50_000},
+                    "headerTooltip": "Enter termina; Mayús + Enter agrega un renglón."}
 
 
 @lru_cache(maxsize=1)
@@ -19,7 +24,12 @@ COLLECT_ROWS = JsCode("""function(params) {
     const idColumn = api.getGridOption('context').idColumn;
     const state = api.__orderEvents || (api.__orderEvents = {edits: {}, sequence: 0});
     if (event.type === 'cellValueChanged' && event.colDef.field !== 'SELECCIONAR') {
-        state.edits[String(event.data[idColumn])] = {...event.data};
+        // Sólo viaja lo que la persona editó. Con la fila completa, si la sesión se
+        // reinicia, los datos viejos de esta pantalla pisarían los que otra persona guardó.
+        const id = String(event.data[idColumn]), field = event.colDef.field;
+        const edit = state.edits[id] || (state.edits[id] = {[idColumn]: event.data[idColumn]});
+        edit[field] = event.data[field] ?? null;
+        if (field === 'STATUS') edit.__manualStageTarget = event.data.__manualStageTarget ?? null;
     }
     const selectedIds = [];
     api.forEachNode(node => {
@@ -62,6 +72,15 @@ def configure_selection(options, grid, id_column):
     options["context"]["idColumn"] = id_column
     if id_column in grid and not grid[id_column].duplicated().any():
         options["getRowId"] = JsCode("function(p) { return String(p.data[p.context.idColumn]); }")
+    # El cuadro de comentarios flota sobre la tabla: al tocar fuera de ella seguía
+    # abierto y lo escrito no contaba como cambio.
+    options["onCellEditingStarted"] = JsCode("""function(params) {
+        if (params.colDef.cellEditor !== 'agLargeTextCellEditor') return;
+        window.addEventListener('blur', () => {
+            const same = cell => cell.rowIndex === params.rowIndex && cell.colId === params.column.getColId();
+            if (params.api.getEditingCells().some(same)) params.api.stopEditing();
+        }, {once: true});
+    }""")
     options["rowClassRules"] = {"lab-row-open": JsCode("function(p) { return p.data && p.data.SELECCIONAR === true; }")}
     for column in options["columnDefs"]:
         if column["field"] == "SELECCIONAR":

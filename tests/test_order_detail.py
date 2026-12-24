@@ -137,6 +137,15 @@ def test_sheet_catalog_allows_new_option_and_rejects_arbitrary_value(monkeypatch
     assert lab.validate_workbench_changes(source, source, [('001', {'SERVICIO': 'INVALIDO'})], 'Jime', select_catalog=catalog)
 
 
+def test_an_unlisted_apparatus_already_in_the_order_does_not_block_choosing_another():
+    source = pd.DataFrame([{lab.ID_COLUMN: '001', lab.APARATO_COLUMN: 'LEONE + APARATO ESPECIAL',
+                            lab.STATUS_COLUMN: 'REVISIÓN DE ARCHIVOS'}])
+    check = lambda value: lab.validate_workbench_changes(source, source, [('001', {lab.APARATO_COLUMN: value})], 'Jime')
+    assert check('MSE + LEONE + APARATO ESPECIAL') == []
+    assert 'aparato válido' in check('LEONE + OTRO ESCRITO A MANO')[0]
+    assert 'aparato válido' in check('')[0]
+
+
 def button(at, label):
     return next(item for item in at.button if item.label == label)
 

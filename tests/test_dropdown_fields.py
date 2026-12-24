@@ -129,6 +129,64 @@ console.log(JSON.stringify({first, last, bytes: JSON.stringify(first).length}));
     assert edited.loc[1, 'notes'] == 'Otro'
 
 
+@pytest.mark.parametrize('id_column', ['Columna 1', 'No. Orden'])
+def test_only_edited_cells_travel_so_a_colleagues_changes_survive_a_restart(id_column):
+    import lab_pg as lab
+    # La app se reinicia con una edición pendiente: la pantalla sigue con los datos
+    # viejos, pero el servidor compara contra la hoja que otra persona ya corrigió.
+    old = {id_column: '001', 'STATUS': 'REVISIÓN DE ARCHIVOS', 'NOMBRE PACIENTE': 'Nombre mal escrito',
+           'NOMBRE DOCTOR': 'Doctora', 'DETALLE COMENTARIOS': ''}
+    payload = run_js('''
+const collect = eval('(' + data.collect + ')');
+const row = {...data.row};
+const api = {getGridOption: () => ({idColumn: data.id}), forEachNode: callback => callback({data: row}),
+             getColumnState: () => []};
+const edit = (field, value, extra = {}) => { Object.assign(row, {[field]: value}, extra); return collect({eventData: {
+    api, data: row, colDef: {field}, type: 'cellValueChanged', newValue: value}}); };
+edit('STATUS', 'PLANEACIÓN', {__manualStageTarget: 'PLANEACIÓN'});
+edit('NOMBRE DOCTOR', undefined);
+console.log(JSON.stringify(edit('DETALLE COMENTARIOS', 'Nota mía')));
+''', collect=javascript(interactions.COLLECT_ROWS), row=old, id=id_column)
+    assert payload['editedRows'] == [{id_column: '001', 'STATUS': 'PLANEACIÓN', '__manualStageTarget': 'PLANEACIÓN',
+                                      'NOMBRE DOCTOR': None, 'DETALLE COMENTARIOS': 'Nota mía'}]
+    fresh = pd.DataFrame([{**old, 'NOMBRE PACIENTE': 'Nombre corregido por otra persona'}])
+    edited = interactions.response_frame(fresh, payload, id_column)
+    assert edited.attrs['manualStageTargets'] == {'001': 'PLANEACIÓN'}
+    changes = (lab.workbench_changes(fresh, edited) if id_column == lab.ID_COLUMN
+               else align.grid_changes(fresh, edited, {}))
+    assert changes == [('001', {'STATUS': 'PLANEACIÓN', 'NOMBRE DOCTOR': '',
+                                 'DETALLE COMENTARIOS': 'Nota mía'})]
+
+
+@pytest.mark.parametrize('id_column,build', [
+    ('Columna 1', lambda grid: apparatus_grid.build_grid_options(
+        grid, editable={'DETALLE COMENTARIOS'}, automatic=set(), stage_options={}, select_options={},
+        date_values={}, datetime_columns=set(), palettes={}, time_zone='America/Mexico_City')),
+    ('No. Orden', lambda grid: aligners_grid.build_aligners_grid_options(
+        grid, editable={'DETALLE COMENTARIOS'}, automatic=set(), stage_options={}, select_options={},
+        date_values={}, palettes={}, time_zone='America/Mexico_City')),
+])
+def test_comments_keep_their_lines_and_count_when_leaving_the_table(id_column, build):
+    grid = pd.DataFrame([{'SELECCIONAR': False, id_column: '001', 'DETALLE COMENTARIOS': 'Uno\nDos'}])
+    options = interactions.configure_selection(build(grid), grid, id_column)
+    column = next(item for item in options['columnDefs'] if item['field'] == 'DETALLE COMENTARIOS')
+    # El editor de una línea pega los renglones; el de varias corta a 200 si no se le dice otra cosa.
+    assert column.get('cellEditor') == 'agLargeTextCellEditor' and column['cellEditorPopup']
+    assert column['cellEditorParams']['maxLength'] == 50_000
+    # Al tocar fuera de la tabla se confirma lo escrito, sólo si sigue abierta esa misma celda.
+    stops = run_js('''
+let leave; const window = {addEventListener: (name, fn) => { leave = fn; }};
+const started = eval('(' + data.started + ')'); let open = 'DETALLE COMENTARIOS', stops = 0;
+const start = editor => started({rowIndex: 3, column: {getColId: () => 'DETALLE COMENTARIOS'}, colDef: {cellEditor: editor},
+    api: {getEditingCells: () => [{rowIndex: 3, colId: open}], stopEditing: () => stops++}});
+start(undefined); const plain = Boolean(leave);
+start('agLargeTextCellEditor'); leave(); const comment = stops;
+open = 'FECHA'; leave();
+console.log(JSON.stringify([plain, comment, stops]));
+''', started=javascript(options['onCellEditingStarted']))
+    assert stops == [False, 1, 1]
+
+
 FAKE_DOM = '''
 class Element {
  constructor(tag) { this.tag = tag; this.children = []; this.style = {}; this.listeners = {}; this.attrs = {}; this.value = ''; }
@@ -251,6 +309,26 @@ for (const checked of [true, false, true]) {
 console.log(JSON.stringify(writes));
 ''', renderer=javascript(interactions.selection_renderer()))
     assert result == [['SELECCIONAR', True], ['SELECCIONAR', False], ['SELECCIONAR', True]]
+
+
+def test_apparatus_list_changes_nothing_until_chosen_and_keeps_unlisted_apparatus():
+    result = run_js(FAKE_DOM.replace('class Element {', '''class Element {
+ append(...children) { this.children.push(...children); }
+ querySelector(name) { return this.children.find(child => '.' + child.className === name); }
+ get dataset() { return this.data ||= {}; }''') + '''
+const Editor = eval('(' + data.editor + ')');
+const open = value => { const editor = new Editor(); editor.init({value, context: {apparatusOptions: ['MSE', 'TIGER', 'LEONE']},
+    stopEditing() {}}); return editor; };
+const press = (editor, name) => editor.options.find(button => button.dataset.option === name)
+    .listeners.click({preventDefault() {}});
+const looked = ['LEONE + APARATO ESPECIAL', 'LEONE + MSE', ''].map(value => open(value).getValue());
+const more = open('LEONE + APARATO ESPECIAL'); press(more, 'MSE');
+const less = open('LEONE + APARATO ESPECIAL'); press(less, 'APARATO ESPECIAL');
+console.log(JSON.stringify({looked, more: more.getValue(), less: less.getValue()}));
+''', editor=javascript(apparatus_grid.apparatus_editor()))
+    assert result['looked'] == ['LEONE + APARATO ESPECIAL', 'LEONE + MSE', '']
+    assert result['more'] == 'MSE + LEONE + APARATO ESPECIAL'
+    assert result['less'] == 'LEONE'
 
 
 def test_multiselect_editor_keeps_checked_options_until_apply_and_can_cancel():
