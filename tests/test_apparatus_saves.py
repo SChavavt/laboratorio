@@ -14,6 +14,7 @@ from streamlit.testing.v1 import AppTest
 
 import google_access
 import lab_pg as app
+import order_activity
 import save_guard
 from order_activity import LAST_EDIT_COLUMN
 
@@ -184,6 +185,7 @@ def book(monkeypatch):
     waits = []
     monkeypatch.setattr(google_access.time, "sleep", waits.append)
     made.waits = waits
+    order_activity._last_log_ids.clear()
     app.st.cache_data.clear()
     yield made
     app.st.cache_data.clear()
@@ -309,6 +311,15 @@ def test_stage_change_reads_each_sheet_once(book):
     assert (opened["ID_LOG"], opened["USUARIO"]) == ("5", "Jime")
 
 
+def test_two_stages_saved_at_once_get_their_own_log_number(book):
+    app.ensure_tiempos_headers()
+    meet = threading.Barrier(2, timeout=5)
+    book.plan["read", TIEMPOS] = [lambda _: meet.wait()] * 2
+    people = [threading.Thread(target=advance, args=(book, folio, "EN PLANEACIÓN")) for folio in ("001", "002")]
+    [person.start() for person in people], [person.join() for person in people]
+    assert sorted(row[0] for row in book.rows[TIEMPOS][1:]) == ["1", "2", "3", "4", "5", "6"]
+
+
 def test_every_open_time_of_the_order_is_closed(book):
     book.rows[TIEMPOS].append(log(9, "002", "PULIDO (EN CONFECCIÓN)"))
     assert advance(book, "002", "EN PLANEACIÓN")
@@ -324,9 +335,8 @@ def test_time_row_moved_while_closing_is_found_again(book):
 
 
 def test_quota_on_the_time_log_waits_up_to_a_minute_without_blocking_others(book, monkeypatch):
-    from order_activity import _write_lock
     held = []
-    monkeypatch.setattr(google_access.time, "sleep", lambda seconds: held.append((seconds, _write_lock._is_owned())))
+    monkeypatch.setattr(google_access.time, "sleep", lambda seconds: held.append((seconds, order_activity._write_lock._is_owned())))
     book.plan["append", TIEMPOS] = [api_error(429)] * 6
     assert advance(book, "002", "EN PLANEACIÓN")
     assert open_stages(book, "002") == ["EN PLANEACIÓN"]

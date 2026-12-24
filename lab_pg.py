@@ -35,7 +35,8 @@ import guias_pg
 import order_detail
 from order_activity import (LAST_EDIT_COLUMN, ORDER_MODES, RECENT_FIRST, URGENT_FIRST,
                             ACTIVITY_ORDER_VERSION, edit_timestamp, initialize_recent_order,
-                            prepare_activity_column, recent_first, serialized_order_write, with_history_activity)
+                            prepare_activity_column, recent_first, reserve_log_id, serialized_order_write,
+                            with_history_activity)
 from grid_interactions import response_frame
 import dropdown_fields
 from copy import deepcopy
@@ -3618,7 +3619,7 @@ def get_next_log_id(log_ids: list[str]) -> int:
     """Devuelve el siguiente ID_LOG consecutivo."""
 
     numeric_ids = pd.to_numeric(pd.Series(log_ids, dtype=object), errors="coerce").dropna()
-    return 1 if numeric_ids.empty else int(numeric_ids.max()) + 1
+    return reserve_log_id(SHEET_TIEMPOS, 0 if numeric_ids.empty else int(numeric_ids.max()))
 
 
 def find_tiempo_maximo_horas(apparatus: str, status: str) -> str:

@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from collections import Counter
 from functools import lru_cache, wraps
-from threading import RLock
+from threading import Lock, RLock
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -20,6 +20,8 @@ URGENT_FIRST = "Atender urgentes primero"
 ORDER_MODES = [RECENT_FIRST, SHEET_ORDER, URGENT_FIRST]
 APP_TIMEZONE = ZoneInfo("America/Mexico_City")
 _write_lock = RLock()
+_log_id_lock = Lock()
+_last_log_ids: dict[str, int] = {}
 
 
 def serialized_order_write(function):
@@ -29,6 +31,17 @@ def serialized_order_write(function):
         with _write_lock:
             return function(*args, **kwargs)
     return save
+
+
+def reserve_log_id(history: str, last_id: int) -> int:
+    """Siguiente ID_LOG de una bitácora sin repetirlo entre dos guardados a la vez.
+
+    Cada uno leyó la hoja (``last_id``) antes de que el otro escribiera; el
+    último número entregado se recuerda aquí, común a todas las sesiones.
+    """
+    with _log_id_lock:
+        _last_log_ids[history] = max(_last_log_ids.get(history, 0), last_id) + 1
+        return _last_log_ids[history]
 
 
 def edit_timestamp(now: datetime) -> str:
