@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pandas as pd
 from st_aggrid import AgGrid, JsCode
-from grid_interactions import COLLECT_ROWS, configure_selection, response_frame
+from grid_interactions import COLLECT_ROWS, LONG_TEXT_EDITOR, configure_selection, response_frame
 
 BUSINESS_ORDER = ["APARATO", "STATUS", "NOMBRE DOCTOR", "NOMBRE PACIENTE", "DETALLE COMENTARIOS"]
 # Ayuda de las fechas de Stefano que la app registra sola; la ficha (lab_pg) la reutiliza.
@@ -234,6 +234,8 @@ def build_grid_options(grid, *, editable, automatic, stage_options, select_optio
             config.update(cellEditor=date_editor(), cellEditorPopup=True,
                           cellEditorParams={"withTime": column in datetime_columns,
                                             "initialValues": date_values[column], "timeZone": time_zone})
+        elif can_edit and "COMENTARIO" in column:
+            config.update(LONG_TEXT_EDITOR)
         if can_edit and column == "STATUS":
             config["cellClass"] = JsCode(r"""function(p) {
                 const identifier = p.data['Columna 1'];

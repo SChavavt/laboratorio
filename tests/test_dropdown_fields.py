@@ -158,6 +158,35 @@ console.log(JSON.stringify(edit('DETALLE COMENTARIOS', 'Nota mía')));
                                  'DETALLE COMENTARIOS': 'Nota mía'})]
 
 
+@pytest.mark.parametrize('id_column,build', [
+    ('Columna 1', lambda grid: apparatus_grid.build_grid_options(
+        grid, editable={'DETALLE COMENTARIOS'}, automatic=set(), stage_options={}, select_options={},
+        date_values={}, datetime_columns=set(), palettes={}, time_zone='America/Mexico_City')),
+    ('No. Orden', lambda grid: aligners_grid.build_aligners_grid_options(
+        grid, editable={'DETALLE COMENTARIOS'}, automatic=set(), stage_options={}, select_options={},
+        date_values={}, palettes={}, time_zone='America/Mexico_City')),
+])
+def test_comments_keep_their_lines_and_count_when_leaving_the_table(id_column, build):
+    grid = pd.DataFrame([{'SELECCIONAR': False, id_column: '001', 'DETALLE COMENTARIOS': 'Uno\nDos'}])
+    options = interactions.configure_selection(build(grid), grid, id_column)
+    column = next(item for item in options['columnDefs'] if item['field'] == 'DETALLE COMENTARIOS')
+    # El editor de una línea pega los renglones; el de varias corta a 200 si no se le dice otra cosa.
+    assert column.get('cellEditor') == 'agLargeTextCellEditor' and column['cellEditorPopup']
+    assert column['cellEditorParams']['maxLength'] == 50_000
+    # Al tocar fuera de la tabla se confirma lo escrito, sólo si sigue abierta esa misma celda.
+    stops = run_js('''
+let leave; const window = {addEventListener: (name, fn) => { leave = fn; }};
+const started = eval('(' + data.started + ')'); let open = 'DETALLE COMENTARIOS', stops = 0;
+const start = editor => started({rowIndex: 3, column: {getColId: () => 'DETALLE COMENTARIOS'}, colDef: {cellEditor: editor},
+    api: {getEditingCells: () => [{rowIndex: 3, colId: open}], stopEditing: () => stops++}});
+start(undefined); const plain = Boolean(leave);
+start('agLargeTextCellEditor'); leave(); const comment = stops;
+open = 'FECHA'; leave();
+console.log(JSON.stringify([plain, comment, stops]));
+''', started=javascript(options['onCellEditingStarted']))
+    assert stops == [False, 1, 1]
+
+
 FAKE_DOM = '''
 class Element {
  constructor(tag) { this.tag = tag; this.children = []; this.style = {}; this.listeners = {}; this.attrs = {}; this.value = ''; }

@@ -7,7 +7,7 @@ import pandas as pd
 from st_aggrid import AgGrid, JsCode
 
 from workbench_grid import GRID_CSS, date_editor
-from grid_interactions import COLLECT_ROWS, configure_selection, response_frame
+from grid_interactions import COLLECT_ROWS, LONG_TEXT_EDITOR, configure_selection, response_frame
 
 
 @lru_cache(maxsize=1)
@@ -213,6 +213,8 @@ def build_aligners_grid_options(
                     "timeZone": time_zone,
                 },
             )
+        elif can_edit and "COMENTARIO" in column:
+            config.update(LONG_TEXT_EDITOR)
 
         if can_edit and column == "STATUS":
             config["cellClass"] = JsCode(
