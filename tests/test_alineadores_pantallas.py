@@ -6,11 +6,14 @@ from streamlit.testing.v1 import AppTest
 
 import aligners_grid
 import alineadores_pg as app
-from test_alineadores_guardar import FIRST, MAIN, PAGE_STATE, SECOND, book, open_stages, order_row  # noqa: F401
+import test_alineadores_guardar
+from libro_falso import api_error
+from test_alineadores_guardar import FIRST, MAIN, PAGE_STATE, SECOND, open_stages, order_row
 from test_polanco import FORM_CATALOG
 
 GENERAL, TRACKING = app.GENERAL_TAB_LABEL, "📋 Seguimiento"
 VIEWS = [GENERAL, TRACKING]
+book = test_alineadores_guardar.book
 PAGE = f'''
 import sys
 sys.path[:0] = [{str(Path(app.__file__).parent)!r}]
@@ -21,12 +24,15 @@ app.render_app_tabs("Jime")
 
 
 @pytest.fixture
-def page(book, monkeypatch):  # noqa: F811
+def page(book, monkeypatch):
     """Abre una pestaña real; lo que devolvería la tabla del navegador se pone con ``browser``."""
     monkeypatch.setattr(app.st, "session_state", PAGE_STATE)
     monkeypatch.setattr(app, "get_order_form_catalog", lambda: FORM_CATALOG)
-    monkeypatch.setattr(aligners_grid, "AgGrid",
-                        lambda grid, *, key, **_: app.st.session_state.get(key) or {})
+
+    def table(grid, *, key, gridOptions, **_):
+        app.st.session_state["shown_rows"] = gridOptions["context"]["rowEditable"]
+        return app.st.session_state.get(key) or {}
+    monkeypatch.setattr(aligners_grid, "AgGrid", table)
 
     def open_tab(label):
         at = AppTest.from_string(PAGE, default_timeout=20)
@@ -41,15 +47,15 @@ def editor_key(at):
     return at.session_state[app.GENERAL_EDITOR_KEY_STATE if general else "aligners_editor_key"]
 
 
-def row_key(at, identifier):
+def row_key(at, identifier, origin=TRACKING):
     general = at.session_state["aligners_active_tab"] == GENERAL
-    return {app.GENERAL_ROW_KEY_COLUMN: f"📋 Seguimiento|{identifier}"} if general else {app.ID_COLUMN: identifier}
+    return {app.GENERAL_ROW_KEY_COLUMN: f"{origin}|{identifier}"} if general else {app.ID_COLUMN: identifier}
 
 
-def browser(at, edits=None, selected=()):
+def browser(at, edits=None, selected=(), origin=TRACKING):
     """Lo que manda la tabla: celdas editadas por folio y pedidos marcados en Abrir."""
     at.session_state[editor_key(at)] = {
-        "editedRows": [{**row_key(at, identifier), **cells} for identifier, cells in (edits or {}).items()],
+        "editedRows": [{**row_key(at, identifier, origin), **cells} for identifier, cells in (edits or {}).items()],
         "selectedIds": [next(iter(row_key(at, identifier).values())) for identifier in selected]}
 
 
@@ -66,7 +72,7 @@ def press_save(at):
 
 
 @pytest.mark.parametrize("view", VIEWS)
-def test_a_repeated_folio_blocks_only_itself_and_is_named(page, book, view):  # noqa: F811
+def test_a_repeated_folio_blocks_only_itself_and_is_named(page, book, view):
     book.tabs[MAIN].append(order_row("002"))  # Alguien copió y pegó un renglón.
     at = page(view)
     assert not at.exception
@@ -104,9 +110,58 @@ def test_cells_of_a_repeated_folio_are_read_only(general):
     assert "NOMBRE PACIENTE" in editable["001"] and editable["002"] == []
 
 
-def test_bulk_stage_change_skips_the_repeated_folio_and_says_so(book):  # noqa: F811
+def test_bulk_stage_change_skips_the_repeated_folio_and_says_so(book):
     from test_alineadores_guardar import save, stage
     book.tabs[MAIN].append(order_row("002"))
     saved, errors = save(book, stage("001", "002", "003"))
     assert saved == ["001", "003"]
     assert len(errors) == 1 and ": 002." in errors[0]
+
+
+@pytest.mark.parametrize("view, failure, words", [
+    (TRACKING, 503, "Google Sheets no contestó"), (TRACKING, 429, "Google pidió esperar"),
+    (GENERAL, 503, "Google Sheets no contestó"), (GENERAL, 403, "no tiene acceso"),
+])
+def test_a_failed_reading_is_explained_after_what_was_saved_and_can_be_retried(page, book, view, failure, words):
+    at = page(view)
+    at.session_state["aligners_feedback"] = (["001"], [], "")
+    for sheet in [MAIN] if view == TRACKING else app.ORDER_TIME_SHEETS:
+        book.on("read", sheet, error=api_error(failure), times=99)
+    button(at, "Actualizar datos").click().run()
+    assert not at.exception
+    assert any("Guardado: 001" in item.value for item in at.toast)
+    for text in [item.value for item in at.error]:
+        assert words in text and "APIError" not in text and str(failure) not in text
+    assert at.error
+    book.rules.clear()
+    button(at, "🔄 Reintentar").click().run()
+    assert not at.exception and not at.error
+    assert button(at, "Guardar cambios")
+
+
+def test_one_sheet_that_fails_does_not_hide_the_others_nor_erase_edits_when_it_returns(page, book):
+    book.on("read", MAIN, error=api_error(503), times=99)
+    at = page(GENERAL)
+    notice, = [item.value for item in at.warning]
+    assert notice.startswith("Seguimiento: ") and "Google Sheets no contestó" in notice and "503" not in notice
+    assert {key.split("|")[0] for key in at.session_state["shown_rows"]} == {"🏢 Polanco", "🌬️ AERIS"}
+
+    browser(at, {"003": {"NOMBRE PACIENTE": "Ana"}}, origin="🏢 Polanco")
+    at.run()
+    book.rules.clear()
+    book.calls.clear()
+    at.run()
+    assert not book.calls  # Con cambios pendientes no se vuelve a leer: moverían la tabla.
+    press_save(at)
+    assert not at.exception and not at.error
+    assert book.column(app.SHEET_POLANCO, "NOMBRE PACIENTE", "003") == "Ana"
+    assert not at.warning
+    assert app.STATUS_COLUMN in at.session_state["shown_rows"]["📋 Seguimiento|001"]
+
+
+def test_a_form_that_fails_is_named_without_technical_text(monkeypatch):
+    monkeypatch.setattr(app, "get_service_account_email", lambda: "cuenta@demo")
+    monkeypatch.setattr(app, "read_forms_responses_df", lambda *_: (_ for _ in ()).throw(api_error(503)))
+    _, problems = app.load_forms_inbox_sources([{"key": "a", "label": "Forma A", "sheet_id": "x", "worksheet": ""}])
+    assert problems == ["Forma A: no se pudieron leer sus respuestas. Google Sheets no contestó. "
+                        "Espera unos segundos y vuelve a intentar."]

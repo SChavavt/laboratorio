@@ -10,6 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import aligners_board
 import alineadores_pg as app
+from libro_falso import api_error
 from test_alineadores_pg import PROCESS_VALUES
 
 NOW = datetime(2026, 9, 24, 12)  # jueves
@@ -205,6 +206,7 @@ import streamlit as st
 import alineadores_pg as app
 from unittest.mock import patch
 from test_board import NOW, sources
+from libro_falso import api_error
 from test_alineadores_pg import PROCESS_VALUES
 
 def read_sources(source_filter):
@@ -263,6 +265,18 @@ def test_board_keeps_last_reading_when_sheets_fail():
     html = board_html(at)
     assert "límite temporal de lecturas" in html
     assert "se muestra la lectura de las 12:00:00" in html
+
+
+def test_board_without_a_previous_reading_says_why_and_recovers_by_itself():
+    at = board_app()
+    at.session_state["aligners_primary_tabs_Jime"] = app.BOARD_TAB_LABEL
+    at.session_state["fail"] = api_error(503)
+    at.run()
+    assert not at.exception and 'class="board"' not in board_html(at)
+    assert [item.value for item in at.warning] == ["Google Sheets no contestó. El tablero se reintentará en 60 s."]
+    del at.session_state["fail"]
+    at.run()
+    assert not at.exception and not at.warning and 'class="board"' in board_html(at)
 
 
 def test_default_tab_is_general_tracking():

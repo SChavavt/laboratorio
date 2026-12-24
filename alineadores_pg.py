@@ -42,8 +42,8 @@ from user_permissions import (APP_USERS, VIEW_AND_CREATE_USERS, can_change_statu
 from grid_interactions import response_frame
 import dropdown_fields
 from google_access import (RowChanged, UnconfirmedWrite, confirmed_request, forget_tabs, google_error_kind,
-                           google_error_text, is_google_sheets_rate_limit_error, limit_client, literal_text,
-                           open_workbook, run_gsheets_request, write_row)
+                           google_error_text, limit_client, literal_text, open_workbook,
+                           run_gsheets_request, write_row)
 from page_errors import show_load_error
 from save_guard import uninterrupted
 from text_cache import clean_column, normalize_key
@@ -117,6 +117,7 @@ GENERAL_ALL_ORIGINS = "Todos los orígenes"
 GENERAL_EDITOR_KEY_STATE = "general_aligners_editor_key"
 GENERAL_EDITOR_BASELINE_STATE = "general_aligners_editor_baseline"
 GENERAL_REVISION_KEY = "general_aligners_revision"
+GENERAL_FAILED_KEY = "general_failed_origins"
 # Ocultar las pestañas por hoja: se recuerda en la sesión y en el enlace.
 GENERAL_HIDE_STATE_KEY = "aligners_hide_individual_tracking"
 GENERAL_HIDE_PARAM = "seguimiento"
@@ -1840,10 +1841,10 @@ def load_forms_inbox_sources(
                 read_forms_responses_df(form["sheet_id"], form["worksheet"])
             )
         except Exception as exc:
-            problems.append(
-                f"{form['label']}: no pude leer su Google Sheet de respuestas. Verifica que "
-                f"`{get_service_account_email()}` tenga acceso. Detalle: {exc}"
-            )
+            logging.getLogger("laboratorio").error("No se pudo leer el formulario %s", form["label"], exc_info=exc)
+            reason = google_error_text(exc) if google_error_kind(exc) not in {"", "access"} else (
+                f"Verifica que `{get_service_account_email()}` tenga acceso.")
+            problems.append(f"{form['label']}: no se pudieron leer sus respuestas. {reason}")
             continue
         sources.append({
             "form": form,
@@ -3674,7 +3675,7 @@ def render_new_order(current_user: str, snapshot: dict[str, Any]) -> None:
     try:
         catalog = get_order_form_catalog()
     except Exception as exc:
-        st.error(f"No se pudieron cargar las opciones de Sheets: {exc}")
+        show_load_error(exc, "las opciones de Nueva orden", source="Control ALINEADORES")
         return
     # AERIS tiene su propio esquema, sin TIPO ni ETAPA SOLICITUD.
     select_columns = list(NEW_ORDER_SELECT_COLUMNS)
@@ -5069,25 +5070,29 @@ def render_processes(current_user: str) -> None:
 def load_general_sources(current_user: str) -> tuple[list[dict[str, Any]], list[str]]:
     """Lee las tres hojas con el mismo snapshot que usan sus pestañas.
 
-    Una hoja que falla queda fuera con su motivo, sin tapar a las demás.
+    Una hoja que falla queda fuera con su motivo, sin tapar a las demás. Con
+    celdas sin guardar no se vuelve a pedir: sus renglones moverían la tabla.
     """
 
     sources: list[dict[str, Any]] = []
-    problems: list[str] = []
+    failed = st.session_state.setdefault(GENERAL_FAILED_KEY, {})
+    pending = general_grid_change_count() > 0
     for origin, sheet in GENERAL_ORIGINS:
+        if pending and origin in failed:
+            continue
         with order_sheet_scope(sheet):
             try:
                 ensure_times_headers()
                 snapshot = get_snapshot(current_user)
-            except gspread.WorksheetNotFound:
-                problems.append(f"{origin}: no se encontró la hoja {sheet} en Control ALINEADORES.")
-                continue
             except Exception as exc:
-                problems.append(f"{origin}: no se pudo leer la hoja {sheet} ({exc}).")
+                logging.getLogger("laboratorio").error("No se pudo leer %s", sheet, exc_info=exc)
+                failed[origin] = (f"{origin}: no se pudieron cargar sus pedidos. " + (
+                    google_error_text(exc) or f"Avisa a quien da soporte ({type(exc).__name__})."))
                 continue
+            failed.pop(origin, None)
             columns = tracking_columns(snapshot["table"].columns)
         sources.append({"origin": origin, "sheet": sheet, "snapshot": snapshot, "columns": columns})
-    return sources, problems
+    return sources, [failed[origin] for origin, _ in GENERAL_ORIGINS if origin in failed]
 
 
 def merge_column_orders(orders: Iterable[list[str]]) -> list[str]:
@@ -5135,19 +5140,19 @@ def build_general_table(sources: list[dict[str, Any]], key: str = "table") -> pd
     return table.fillna({column: "" for column in table if column not in hours})
 
 
-def show_general_feedback(sources: list[dict[str, Any]]) -> None:
+def show_general_feedback() -> None:
     """Los guardados de la ficha y de Nueva orden avisan en la hoja donde ocurrieron."""
 
-    for source in sources:
-        with order_sheet_scope(source["sheet"]):
+    for origin, sheet in GENERAL_ORIGINS:
+        with order_sheet_scope(sheet):
             feedback = st.session_state.pop(tracking_key("aligners_feedback"), None)
         if not feedback:
             continue
         saved, errors, message = feedback
         if saved:
-            st.toast(f"{source['origin']} · " + (message or "Guardado: " + ", ".join(saved)), icon="✅")
+            st.toast(f"{origin} · " + (message or "Guardado: " + ", ".join(saved)), icon="✅")
         for error in errors:
-            st.error(f"{source['origin']} · {error}")
+            st.error(f"{origin} · {error}")
 
 
 def general_pending_count(sources: list[dict[str, Any]]) -> int:
@@ -5486,7 +5491,7 @@ def render_general_orders(current_user: str, sources: list[dict[str, Any]], stor
             revisions.append(st.session_state.get(tracking_key("aligners_revision"), 0))
     # Con datos o filtros nuevos la tabla se vuelve a dibujar con lo marcado guardado.
     signature = hashlib.sha256(json.dumps(
-        [current_user, revisions, origin_filter, search, signal, products, statuses, order_mode,
+        [current_user, revisions, [source["origin"] for source in sources], origin_filter, search, signal, products, statuses, order_mode,
          hide_automatic],
         ensure_ascii=False, sort_keys=True,
     ).encode()).hexdigest()[:16]
@@ -5594,8 +5599,14 @@ def render_general_workbench(current_user: str) -> None:
              "Desactívalo aquí para mostrarlas otra vez.",
     )
     sources, problems = load_general_sources(current_user)
+    show_general_feedback()
+    notice = st.warning if sources else st.error
     for problem in problems:
-        st.warning(problem)
+        notice(problem)
+    if problems:
+        blocked = general_grid_change_count() > 0
+        st.button("🔄 Reintentar", key=f"{GENERAL_KEY_PREFIX}retry", disabled=blocked,
+                  help="Primero guarda o descarta los cambios de la tabla." if blocked else None)
     if not sources:
         return
     pending = general_pending_count(sources)
@@ -5615,7 +5626,6 @@ def render_general_workbench(current_user: str) -> None:
                       key=f"{GENERAL_KEY_PREFIX}refresh"):
         refresh_general_sources(sources)
         rerun_active_tab()
-    show_general_feedback(sources)
     if not can_edit_orders(current_user):
         st.caption(STATUS_ONLY_CAPTION if any_status_access(current_user, sources) else
                    "👁️ Puedes consultar los pedidos y agregar nuevos; los pedidos existentes son de sólo lectura.")
@@ -6104,14 +6114,11 @@ def render_board_live(source_filter: str, screen: bool) -> None:
         model = load_board_model(source_filter, screen=screen)
         cache[source_filter] = model
     except Exception as exc:
+        logging.getLogger("laboratorio").error("No se pudo leer el tablero", exc_info=exc)
         previous = cache.get(source_filter)
-        if previous is None and not is_google_sheets_rate_limit_error(exc):
-            raise
-        reason = (
-            "Google Sheets alcanzó el límite temporal de lecturas"
-            if is_google_sheets_rate_limit_error(exc)
-            else f"No se pudieron leer las hojas ({type(exc).__name__})"
-        )
+        reason = {"quota": "Google Sheets alcanzó el límite temporal de lecturas",
+                  "down": "Google Sheets no contestó"}.get(google_error_kind(exc)) or (
+            google_error_text(exc).rstrip(".") or f"No se pudieron leer las hojas ({type(exc).__name__})")
         if previous is None:
             st.warning(f"{reason}. El tablero se reintentará en {BOARD_REFRESH_SECONDS} s.")
             return
@@ -6164,6 +6171,16 @@ def aligners_tab_labels() -> tuple[str, ...]:
     return tuple(label for label in ALIGNERS_TAB_LABELS if label not in TRACKING_TAB_SHEETS)
 
 
+@contextmanager
+def tab_load_errors(label: str) -> Iterator[None]:
+    """Una lectura que falla se explica en su pestaña, después de lo que ya se guardó."""
+    try:
+        yield
+    except Exception as exc:
+        show_general_feedback()
+        show_load_error(exc, f"la pestaña {label.split(' ', 1)[-1]}", source="Control ALINEADORES")
+
+
 @st.fragment(key="aligners_active_tab_content")
 def render_app_tabs(current_user: str) -> None:
     """Ejecuta únicamente el contenido de la pestaña visible."""
@@ -6188,7 +6205,7 @@ def render_app_tabs(current_user: str) -> None:
     for label, tab in zip(labels, tabs):
         if not tab.open:
             continue
-        with tab:
+        with tab, tab_load_errors(label):
             st.session_state["aligners_active_tab"] = label
             st.session_state["aligners_order_sheet"] = (
                 TRACKING_TAB_SHEETS.get(label, SHEET_ORDERS)
@@ -6196,12 +6213,8 @@ def render_app_tabs(current_user: str) -> None:
             if label in TRACKING_TAB_SHEETS:
                 if st.session_state.pop("aligners_tab_warning", False):
                     st.warning("Guarda o descarta los cambios antes de cambiar de pestaña.")
-                try:
-                    ensure_times_headers()
-                    render_workbench(current_user)
-                except gspread.WorksheetNotFound:
-                    st.error(f"No se encontró la hoja {current_order_sheet()} en Control ALINEADORES. "
-                             "Revisa su nombre y recarga la página después de agregarla.")
+                ensure_times_headers()
+                render_workbench(current_user)
             elif label == GENERAL_TAB_LABEL:
                 if st.session_state.pop("aligners_tab_warning", False):
                     st.warning("Guarda o descarta los cambios antes de cambiar de pestaña.")
