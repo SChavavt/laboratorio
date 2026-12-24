@@ -5448,8 +5448,11 @@ def save_planning_change(
             return problem
     if files_value:
         comment = f"{comment}\nArchivos de planeación: {files_value}".strip()
-    return advance_from_panel(identifier, row=row, new_status=new_status, current_user=current_user,
-                              comment=comment, files_url=files_value)
+    problem = advance_from_panel(identifier, row=row, new_status=new_status, current_user=current_user,
+                                 comment=comment, files_url=files_value)
+    if problem and uploaded_files:
+        problem += " Si la ficha no muestra «Abrir archivo del pedido» con estos archivos, vuelve a subirlos."
+    return problem
 
 
 @uninterrupted

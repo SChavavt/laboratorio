@@ -11,8 +11,10 @@ import case_invoices
 import google_access
 import lab_pg as app
 import save_guard
-from test_apparatus_saves import (  # noqa: F401 (book es un fixture)
-    ESTATUS, HEADERS, ID, PAGE_STATE, ROOT, TIEMPOS, api_error, book, log, open_stages, order, seen)
+import test_apparatus_saves
+from test_apparatus_saves import ESTATUS, HEADERS, PAGE_STATE, ROOT, TIEMPOS, api_error, log, open_stages, order
+
+book = test_apparatus_saves.book  # El libro en memoria (fixture).
 
 SECRETS = {"aws": {"aws_access_key_id": "demo", "aws_secret_access_key": "demo", "aws_region": "us-east-1",
                    "s3_bucket_name": "archivos"}}
@@ -44,7 +46,7 @@ def storage(monkeypatch):
 
 
 @pytest.fixture
-def panel(book, storage, monkeypatch):  # noqa: F811
+def panel(book, storage, monkeypatch):
     """La ficha de un pedido con la fotografía que Seguimiento conserva hasta guardar o actualizar."""
     monkeypatch.setattr(app.st, "session_state", PAGE_STATE)
     app.ensure_tiempos_headers()
@@ -86,14 +88,14 @@ PLAN = ("plan.stl", b"solid demo", "model/stl")
 
 
 @pytest.fixture
-def planning(book, panel):  # noqa: F811
+def planning(book, panel):
     """002 en una etapa de planeación cuya siguiente etapa también lo es."""
     book.rows[ESTATUS][3] = order("002", "STL PSM ENVIADO", APARATO="TIGER")
     book.rows[TIEMPOS][2] = log(2, "002", "STL PSM ENVIADO", APARATO="TIGER")
     return lambda: panel("render_estefano_shipping_tab", "002")
 
 
-def test_planning_files_travel_with_the_stage(book, planning, storage):  # noqa: F811
+def test_planning_files_travel_with_the_stage(book, planning, storage):
     at = planning()
     at.file_uploader[0].set_value([PLAN])
     book.calls.clear()
@@ -107,7 +109,7 @@ def test_planning_files_travel_with_the_stage(book, planning, storage):  # noqa:
     assert book.count("write", "append", "colour") <= 4
 
 
-def test_an_old_planning_form_uploads_nothing(book, planning, storage):  # noqa: F811
+def test_an_old_planning_form_uploads_nothing(book, planning, storage):
     at = planning()
     at.file_uploader[0].set_value([PLAN])
     book.rows[ESTATUS][3][2] = "CANCELO"
@@ -117,7 +119,16 @@ def test_an_old_planning_form_uploads_nothing(book, planning, storage):  # noqa:
     assert not book.find("002", TIEMPOS)["ARCHIVOS_ESTEFANO_URL"]
 
 
-def test_a_second_press_never_skips_a_planning_stage(book, planning, storage):  # noqa: F811
+def test_planning_files_that_were_not_linked_are_told(book, planning, storage):
+    at = planning()
+    at.file_uploader[0].set_value([PLAN])
+    book.plan["write", TIEMPOS] = [api_error(400)]
+    press(at, "Guardar cambio de planeación")
+    assert storage.objects and book.find("002")["STATUS"] == "EN DISEÑO"
+    assert "sí quedó en EN DISEÑO" in errors(at) and "vuelve a subirlos" in errors(at)
+
+
+def test_a_second_press_never_skips_a_planning_stage(book, planning, storage):
     at = planning()
     again = next(button for button in at.button if "planeación" in button.label)
     press(at, "Guardar cambio de planeación")
@@ -126,7 +137,7 @@ def test_a_second_press_never_skips_a_planning_stage(book, planning, storage):  
     assert book.find("002")["STATUS"] == "EN DISEÑO"
 
 
-def test_storage_failure_is_told_in_plain_words_and_keeps_the_stage(book, planning, storage):  # noqa: F811
+def test_storage_failure_is_told_in_plain_words_and_keeps_the_stage(book, planning, storage):
     storage.problem = EndpointConnectionError(endpoint_url="https://archivos.invalid")
     at = planning()
     at.file_uploader[0].set_value([PLAN])
@@ -142,7 +153,7 @@ RECEIPT = ("recibo.pdf", b"%PDF-1.4 demo", "application/pdf")
 
 
 @pytest.fixture
-def payment(book, panel):  # noqa: F811
+def payment(book, panel):
     """002 espera el pago de confección y tiene un anticipo registrado."""
     book.rows[ESTATUS][3] = order("002", "PAGO CONFECCIÓN", PAGO="ANTICIPO")
     book.rows[TIEMPOS][2] = log(2, "002", "PAGO CONFECCIÓN", **app.get_payment_defaults("PAGO CONFECCIÓN"))
@@ -157,7 +168,7 @@ def payment(book, panel):  # noqa: F811
     return open_panel
 
 
-def test_payment_is_saved_in_the_order_and_then_in_its_time(book, payment, storage):  # noqa: F811
+def test_payment_is_saved_in_the_order_and_then_in_its_time(book, payment, storage):
     press(payment(receipt=True), "Guardar estado del pago")
     [key] = storage.objects
     timed = book.find("002", TIEMPOS)
@@ -170,7 +181,7 @@ def test_payment_is_saved_in_the_order_and_then_in_its_time(book, payment, stora
 
 @pytest.mark.parametrize("receipt", [True, False])
 @pytest.mark.parametrize("column, value", [("STATUS", "PAGO PLANEACIÓN"), ("PAGO", "SIN PAGO")])
-def test_an_old_payment_panel_changes_and_uploads_nothing(book, payment, storage, receipt, column, value):  # noqa: F811
+def test_an_old_payment_panel_changes_and_uploads_nothing(book, payment, storage, receipt, column, value):
     at = payment(receipt)
     book.rows[ESTATUS][3][HEADERS.index(column)] = value
     press(at, "Guardar estado del pago")
@@ -179,7 +190,7 @@ def test_an_old_payment_panel_changes_and_uploads_nothing(book, payment, storage
     assert book.find("002")[column] == value and book.find("002", TIEMPOS)["PAGO_ESTADO"] == "Pendiente"
 
 
-def test_payment_without_its_time_is_told_and_can_be_repeated(book, payment):  # noqa: F811
+def test_payment_without_its_time_is_told_and_can_be_repeated(book, payment):
     book.plan["write", TIEMPOS] = [api_error(400)]
     at = press(payment(), "Guardar estado del pago")
     assert book.find("002")["PAGO"] == "TOTAL" and book.find("002", TIEMPOS)["PUEDE_AVANZAR"] == "No"
@@ -189,14 +200,14 @@ def test_payment_without_its_time_is_told_and_can_be_repeated(book, payment):  #
     assert not errors(at) and book.find("002", TIEMPOS)["PUEDE_AVANZAR"] == "Sí"
 
 
-def test_payment_panel_says_the_order_was_moved(book, payment):  # noqa: F811
+def test_payment_panel_says_the_order_was_moved(book, payment):
     at = payment()
     book.rows[TIEMPOS][2] = log(2, "002", "EN PLANEACIÓN", PAGO_REQUERIDO="No")
     at.run()
     assert any("EN PLANEACIÓN" in warning.value and "Actualizar datos" in warning.value for warning in at.warning)
 
 
-def test_payment_panel_that_cannot_be_read_lets_retry(book, payment):  # noqa: F811
+def test_payment_panel_that_cannot_be_read_lets_retry(book, payment):
     at = payment()
     book.plan["read", TIEMPOS] = [api_error(503)]
     at.run()
@@ -209,7 +220,7 @@ def test_payment_panel_that_cannot_be_read_lets_retry(book, payment):  # noqa: F
     ("payment", "Guardar estado del pago", []), ("planning", "Guardar cambio de planeación", []),
     ("batch", "Cambiar STATUS de seleccionados", ["Cambiar STATUS de seleccionados"]),
     ("batch", "Marcar seleccionados como impresión", ["Marcar seleccionados como impresión"])])
-def test_a_started_panel_save_never_runs_in_the_page_thread(request, book, function, label, args):  # noqa: F811
+def test_a_started_panel_save_never_runs_in_the_page_thread(request, book, function, label, args):
     """Streamlit corta el hilo de la página al recargar; todo el guardado va en otro."""
     at = request.getfixturevalue(function)(*args)
     threads = []
@@ -225,7 +236,7 @@ def test_a_started_panel_save_never_runs_in_the_page_thread(request, book, funct
 @pytest.mark.parametrize("function, file, label, folder", [
     ("payment", RECEIPT, "Guardar estado del pago", "pagos/"),
     ("planning", [PLAN, ("otro.stl", b"solid otro", "model/stl")], "Guardar cambio de planeación", "estefano/")])
-def test_a_file_lost_while_reconnecting_stops_the_save(request, book, storage, monkeypatch,  # noqa: F811
+def test_a_file_lost_while_reconnecting_stops_the_save(request, book, storage, monkeypatch,
                                                        function, file, label, folder):
     """El servidor se reinició: el nombre sigue en pantalla, pero el archivo ya no existe."""
     at = request.getfixturevalue(function)()
@@ -255,7 +266,7 @@ def test_two_files_with_the_same_name_are_both_kept(planning, storage):
     ("estefano/002/plan.stl\npagos/002/recibo.pdf", ["https://firmado.invalid/estefano/002/plan.stl?1800",
                                                      "https://firmado.invalid/pagos/002/recibo.pdf?1800"]),
     ("facturas/aparatos/001/ajena.pdf\nen la USB", [])])
-def test_files_stored_by_the_app_can_be_opened_from_the_order(book, storage, monkeypatch, saved, shown):  # noqa: F811
+def test_files_stored_by_the_app_can_be_opened_from_the_order(book, storage, monkeypatch, saved, shown):
     monkeypatch.setattr(app.st, "session_state", PAGE_STATE)
     monkeypatch.setattr(app, "render_workbench_order_editor", lambda *_: None)
     book.rows[TIEMPOS][2] = log(2, "002", "EN PLANEACIÓN", ARCHIVOS_ESTEFANO_URL=saved)
@@ -272,7 +283,7 @@ app.render_workbench_case_actions(table[table[app.ID_COLUMN] == "002"], "Jime", 
     assert [link.proto.url for link in at.get("link_button")] == shown
 
 
-def test_saved_receipt_can_be_opened(book, payment):  # noqa: F811
+def test_saved_receipt_can_be_opened(book, payment):
     at = payment()
     book.rows[TIEMPOS][2] = log(2, "002", "PAGO CONFECCIÓN", PAGO_REQUERIDO="Sí", PAGO_COMPROBANTE="pagos/002/a b.pdf")
     at.run()
@@ -286,7 +297,7 @@ ARENADO, NEXT = "ARENADO (EN CONFECCIÓN)", "CONTROL DE CALIDAD Y FOTOEVIDENCIA"
 
 
 @pytest.fixture
-def vero(book, monkeypatch):  # noqa: F811
+def vero(book, monkeypatch):
     """La pestaña de Vero con cuatro pedidos en la misma etapa.
 
     ``mark`` marca un renglón: como en el navegador, la marca es un número de
@@ -316,17 +327,17 @@ def vero(book, monkeypatch):  # noqa: F811
     return at
 
 
-def changed_orders(book):  # noqa: F811
+def changed_orders(book):
     return {row[0]: row[2] for row in book.rows[ESTATUS][2:] if row[2] != ARENADO}
 
 
-def someone_changes(book, folio, status):  # noqa: F811
+def someone_changes(book, folio, status):
     next(row for row in book.rows[ESTATUS][2:] if row[0] == folio)[2] = status
     app.st.cache_data.clear()
 
 
 @pytest.mark.parametrize("cancelled, expected", [("001", {"001": "CANCELO", "002": NEXT}), ("002", {"002": "CANCELO"})])
-def test_vero_never_moves_an_order_she_did_not_mark(book, vero, cancelled, expected):  # noqa: F811
+def test_vero_never_moves_an_order_she_did_not_mark(book, vero, cancelled, expected):
     vero.mark(1)
     assert vero.selectbox[0].value == "002"
     someone_changes(book, cancelled, "CANCELO")
@@ -336,7 +347,7 @@ def test_vero_never_moves_an_order_she_did_not_mark(book, vero, cancelled, expec
     assert any("002 ya no está en esta lista" in warning.value for warning in vero.warning) == (cancelled == "002")
 
 
-def test_a_hurried_second_press_moves_nothing_else(book, vero):  # noqa: F811
+def test_a_hurried_second_press_moves_nothing_else(book, vero):
     vero.mark(1)
     press(vero, "Cambiar a")
     assert changed_orders(book) == {"002": NEXT} and vero.selectbox[0].value == "002"
@@ -354,7 +365,7 @@ def test_the_order_can_be_changed_while_a_row_is_marked(vero):
     assert vero.mark(2).selectbox[0].value == "003"
 
 
-def test_vero_comment_stays_with_its_order(book, vero):  # noqa: F811
+def test_vero_comment_stays_with_its_order(book, vero):
     vero.mark(0)
     vero.text_area[0].set_value("Se rompió la platina").run()
     vero.mark(1)
@@ -366,7 +377,7 @@ def test_vero_comment_stays_with_its_order(book, vero):  # noqa: F811
 # Impresión y avance por lote
 # ==============================
 @pytest.fixture
-def batch(book, panel):  # noqa: F811
+def batch(book, panel):
     """Tres pedidos marcados; ``button`` elige el formulario y todos sus pedidos."""
     def choose(button):
         printing = "impresión" in button
@@ -386,7 +397,7 @@ BATCHES = [("Cambiar STATUS de seleccionados", {"001", "003"}, "→ EN SINTERIZA
 
 
 @pytest.mark.parametrize("button, kept, shown", BATCHES)
-def test_batch_tells_why_an_order_was_rejected_and_saves_the_rest(book, batch, button, kept, shown):  # noqa: F811
+def test_batch_tells_why_an_order_was_rejected_and_saves_the_rest(book, batch, button, kept, shown):
     at = batch(button)
     book.rows[ESTATUS][3][2] = "CANCELO"
     press(at, button)
@@ -397,7 +408,7 @@ def test_batch_tells_why_an_order_was_rejected_and_saves_the_rest(book, batch, b
 
 
 @pytest.mark.parametrize("button, kept, shown", BATCHES)
-def test_batch_stops_when_google_fails_and_names_what_was_not_tried(book, batch, button, kept, shown):  # noqa: F811
+def test_batch_stops_when_google_fails_and_names_what_was_not_tried(book, batch, button, kept, shown):
     at = batch(button)
     book.plan["write", ESTATUS] = [None, *[api_error(429)] * 9]
     press(at, button)
@@ -414,7 +425,7 @@ def test_batch_stops_when_google_fails_and_names_what_was_not_tried(book, batch,
     ("LISTO P/SINTERIZADO", ["002"], "Registrar impresión"),
     ("EN PLANEACIÓN", ["002"], "Archivos de planeación y diseño"),
     ("PAGO CONFECCIÓN", ["002"], "Registrar y autorizar pago")])
-def test_card_actions_wait_for_the_stages_chosen_in_the_archives(book, monkeypatch, archive, status,  # noqa: F811
+def test_card_actions_wait_for_the_stages_chosen_in_the_archives(book, monkeypatch, archive, status,
                                                                  folios, action):
     """Todas vuelven a armar las tablas: borrarían lo elegido y sin guardar en Enviados o Pausados."""
     monkeypatch.setattr(app.st, "session_state", PAGE_STATE)
