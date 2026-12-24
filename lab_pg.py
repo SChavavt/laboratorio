@@ -15,12 +15,13 @@ from typing import Any
 import boto3
 import gspread
 import pandas as pd
-from google_access import (RowChanged, UnconfirmedWrite, confirmed_request, give_back, google_error_text,
-                           limit_client, run_gsheets_request, send_cells, write_row)
+from google_access import (EXTRA_TIMEOUT, RowChanged, UnconfirmedWrite, confirmed_request, extra_request,
+                           forget_tabs, give_back, google_error_text, limit_client, open_workbook,
+                           run_gsheets_request, send_cells, write_row)
 from order_identifiers import identifier_resolver, matches_identifier
 from page_errors import show_load_error
 from save_guard import uninterrupted
-from text_cache import normalize_key
+from text_cache import clean_column, normalize_key
 import streamlit as st
 import streamlit.components.v1 as components
 from connection_watchdog import install_connection_watchdog
@@ -35,8 +36,8 @@ import guias_pg
 import order_detail
 from order_activity import (LAST_EDIT_COLUMN, ORDER_MODES, RECENT_FIRST, URGENT_FIRST,
                             ACTIVITY_ORDER_VERSION, edit_timestamp, initialize_recent_order,
-                            prepare_activity_column, recent_first, reserve_log_id, serialized_order_write,
-                            with_history_activity)
+                            latest_history_activity, prepare_activity_column, recent_first, reserve_log_id,
+                            serialized_order_write, with_history_activity)
 from grid_interactions import response_frame
 import dropdown_fields
 from copy import deepcopy
@@ -1135,6 +1136,8 @@ def canonical_column_name(column: str) -> str:
 def values_equivalent_for_column(column: str, old_value: Any, new_value: Any) -> bool:
     """Compara valores editados sin marcar cambios falsos por formato visual de fecha."""
 
+    if isinstance(old_value, str) and old_value == new_value:
+        return True  # casi todas las celdas: el mismo texto no necesita interpretarse
     canonical_column = canonical_column_name(column)
     old_text = clean_display_value(clean_cell(old_value)).strip()
     new_text = clean_display_value(clean_cell(new_value)).strip()
@@ -1291,40 +1294,23 @@ def add_business_time(start_datetime: datetime, time_text: Any) -> tuple[str, st
 
 
 def add_business_time_dt(start_datetime: datetime, time_text: Any) -> datetime | None:
-    """Igual que ``add_business_time`` pero devuelve el datetime (None sin plazo válido)."""
+    """Igual que ``add_business_time`` pero devuelve el datetime (None sin plazo válido).
 
-    if not time_text:
+    Da el momento en que ``business_hours_elapsed`` completa el plazo: lo que
+    empieza en fin de semana cuenta desde el siguiente día hábil a las 00:00.
+    """
+
+    hours = parse_time_limit_to_business_hours(time_text)
+    if hours is None or not math.isfinite(hours):
         return None
-
-    cleaned = normalize_text(clean_cell(time_text))
-    parts = cleaned.replace("<", " ").split()
-    if not parts:
-        return None
-    try:
-        amount = int(float(parts[0].replace(",", ".")))
-    except ValueError:
-        return None
-    unit = parts[1] if len(parts) > 1 else ""
-
-    current = start_datetime
-    if not is_business_day(current):
-        while not is_business_day(current):
-            current = datetime.combine(current.date() + timedelta(days=1), current.time())
-
-    if unit.startswith("DIA"):
-        added_days = 0
-        while added_days < amount:
-            current = current + timedelta(days=1)
-            if is_business_day(current):
-                added_days += 1
-    else:
-        remaining_hours = amount
-        while remaining_hours > 0:
-            current = current + timedelta(hours=1)
-            if is_business_day(current):
-                remaining_hours -= 1
-
-    return current
+    current, remaining = start_datetime, timedelta(hours=hours)
+    while True:
+        midnight = current.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        if is_business_day(current):
+            if remaining <= midnight - current:
+                return current + remaining
+            remaining -= midnight - current
+        current = midnight
 
 
 def business_hours_elapsed(start_datetime: datetime, now: datetime) -> float:
@@ -1460,14 +1446,15 @@ def apparatus_flow_catalog() -> tuple[dict[str, str], tuple[tuple[str, str], ...
 
     MSE y REVERSE comparten flujo, igual que TIGER, LEONE y DISTALIZADOR.
     Por eso basta calcular siete variantes de flujo en lugar de las 127
-    combinaciones nominales del catálogo.
+    combinaciones nominales del catálogo. Sólo cuentan las etapas: los tiempos
+    no cambian las opciones y cada flujo de más duplica el peso de la tabla.
     """
 
-    identities: list[tuple[tuple[str, str | None], ...]] = []
+    identities: list[tuple[str, ...]] = []
     representatives: list[str] = []
     flow_keys: dict[str, str] = {}
     for option in APARATO_OPTIONS:
-        identity = tuple(get_single_process_flow(option))
+        identity = tuple(status for status, _ in get_single_process_flow(option))
         if identity not in identities:
             identities.append(identity)
             representatives.append(option)
@@ -1895,10 +1882,9 @@ def next_date_label(timing: dict[str, Any], now: datetime) -> str:
         return f"Esperando pago desde {format_short_day(start)}" if start else "Esperando pago"
     if deadline is None:
         return "—"
-    # Un envío capturado sólo con el día vence a medianoche: basta mostrar el día.
-    shown = (format_short_day(deadline) if deadline.time() == datetime.min.time()
-             else format_short_datetime(deadline))
-    return f"{'Regresa Stefano' if role == 'planner' else 'Vence'}: {shown}"
+    # Con la hora también a medianoche: sólo con el día parecería que vence al final
+    # de ese día, cuando el semáforo ya está en rojo.
+    return f"{'Regresa Stefano' if role == 'planner' else 'Vence'}: {format_short_datetime(deadline)}"
 
 
 def estimated_delivery_label(
@@ -1942,6 +1928,9 @@ def estimated_delivery_label(
             doctor_pending = True
             continue
         cursor = add_business_time_dt(cursor, time_limit) or cursor
+    # Lo que termina el viernes a las 24:00 sale el siguiente día hábil.
+    while cursor.time() == datetime.min.time() and not is_business_day(cursor):
+        cursor += timedelta(days=1)
     return format_short_day(cursor) + (" (+ revisión doctor)" if doctor_pending else "")
 
 
@@ -2700,18 +2689,20 @@ def calculate_alert_state(
 # ==============================
 # 🔐 CLIENTE GOOGLE SHEETS
 # ==============================
-def _get_gs_client():
+@st.cache_resource(show_spinner=False)
+def _get_gs_client(for_notices: bool = False):
     creds_str = st.secrets["gsheets"]["google_credentials"]
     creds_info = json.loads(creds_str)
     credentials = Credentials.from_service_account_info(creds_info, scopes=SCOPE)
-    return limit_client(gspread.authorize(credentials))
+    client = gspread.authorize(credentials)
+    if for_notices:
+        # La campana es un extra: espera poco y no reintenta.
+        return limit_client(client, timeout=EXTRA_TIMEOUT, retry_reads=False)
+    return limit_client(client)
 
 
-@st.cache_resource
 def get_spreadsheet():
-    client = _get_gs_client()
-    sheet_id = st.secrets["gsheets"]["sheet_id"]
-    return run_gsheets_request(lambda: client.open_by_key(sheet_id))
+    return get_spreadsheet_by_id(st.secrets["gsheets"]["sheet_id"])
 
 
 @st.cache_resource
@@ -2719,7 +2710,14 @@ def get_spreadsheet_by_id(sheet_id: str):
     """Abre cualquier Google Sheet compartido con el service account configurado."""
 
     client = _get_gs_client()
-    return run_gsheets_request(lambda: client.open_by_key(sheet_id))
+    return run_gsheets_request(lambda: open_workbook(client, sheet_id))
+
+
+@st.cache_resource(show_spinner=False)
+def get_notices_spreadsheet(sheet_id: str):
+    """Lo mismo para la campana, con su propio límite de espera."""
+
+    return extra_request(lambda: open_workbook(_get_gs_client(for_notices=True), sheet_id))
 
 
 @st.cache_resource
@@ -2741,11 +2739,10 @@ def get_worksheet(sheet_name: str):
 
 def get_user_preferences_worksheet():
     """Obtiene la hoja pequeña donde se conserva el orden elegido por cada usuario."""
-    spreadsheet = get_spreadsheet()
     try:
-        worksheet = run_gsheets_request(lambda: spreadsheet.worksheet(SHEET_USER_PREFERENCES))
+        worksheet = get_worksheet(SHEET_USER_PREFERENCES)
     except gspread.WorksheetNotFound:
-        worksheet = run_gsheets_request(lambda: spreadsheet.add_worksheet(
+        worksheet = run_gsheets_request(lambda: get_spreadsheet().add_worksheet(
             title=SHEET_USER_PREFERENCES, rows="30", cols=str(len(USER_PREFERENCE_HEADERS))
         ))
     headers = run_gsheets_request(lambda: worksheet.row_values(1))
@@ -2780,11 +2777,20 @@ def normalize_column_order(order: Any, available_columns: Any) -> list[str]:
     return result
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def read_user_preferences_values() -> list[list[str]]:
+    """Una lectura para todas las sesiones; cada persona o recarga gastaba tres."""
+    try:
+        worksheet = get_worksheet(SHEET_USER_PREFERENCES)
+    except gspread.WorksheetNotFound:
+        return []
+    return run_gsheets_request(lambda: worksheet.get_all_values())
+
+
 def read_user_column_order(current_user: str, available_columns: Any) -> list[str]:
     """Lee una preferencia persistente; si no existe, conserva el orden de la app."""
     try:
-        worksheet = get_user_preferences_worksheet()
-        values = run_gsheets_request(lambda: worksheet.get_all_values())
+        values = read_user_preferences_values()
         if len(values) < 2:
             return []
         headers = values[0]
@@ -2820,6 +2826,7 @@ def save_user_column_order(current_user: str, order: list[str], available_column
             cells = [Cell(row_number, user_pos + 1, payload[0]), Cell(row_number, order_pos + 1, payload[1]),
                      Cell(row_number, updated_pos + 1, payload[2])]
             run_gsheets_request(lambda: worksheet.update_cells(cells, value_input_option="RAW"))
+        read_user_preferences_values.clear()
     except Exception as exc:
         return False, f"No se pudo guardar el orden. {save_error_text(exc)}"
     return True, "Orden de columnas guardado para tu usuario."
@@ -2828,18 +2835,18 @@ def save_user_column_order(current_user: str, order: list[str], available_column
 @st.cache_resource
 def get_forms_notices_worksheet():
     """Hoja pequeña con una fila por usuario: qué respuestas de Forms ya vio."""
-    spreadsheet = get_spreadsheet()
+    spreadsheet = get_notices_spreadsheet(st.secrets["gsheets"]["sheet_id"])
     try:
-        worksheet = run_gsheets_request(lambda: spreadsheet.worksheet(SHEET_FORMS_NOTICES))
+        worksheet = extra_request(lambda: spreadsheet.worksheet(SHEET_FORMS_NOTICES))
     except gspread.WorksheetNotFound:
-        worksheet = run_gsheets_request(lambda: spreadsheet.add_worksheet(
+        worksheet = extra_request(lambda: spreadsheet.add_worksheet(
             title=SHEET_FORMS_NOTICES, rows="30", cols=str(len(FORMS_NOTICE_HEADERS))
         ))
-    headers = run_gsheets_request(lambda: worksheet.row_values(1))
+    headers = extra_request(lambda: worksheet.row_values(1))
     if headers != FORMS_NOTICE_HEADERS:
         if headers and any(clean_cell(value).strip() for value in headers):
             raise ValueError(f"{SHEET_FORMS_NOTICES} tiene encabezados incompatibles.")
-        run_gsheets_request(lambda: worksheet.update("A1", [FORMS_NOTICE_HEADERS]))
+        extra_request(lambda: worksheet.update("A1", [FORMS_NOTICE_HEADERS]))
     return worksheet
 
 
@@ -2847,7 +2854,7 @@ def get_forms_notices_worksheet():
 def read_forms_notice_rows() -> list[list[str]]:
     """Una lectura compartida por todas las sesiones; la campana consulta cada minuto."""
     worksheet = get_forms_notices_worksheet()
-    return run_gsheets_request(lambda: worksheet.get_all_values())
+    return extra_request(lambda: worksheet.get_all_values())
 
 
 def forms_notice_row(values: list[list[str]], current_user: str) -> tuple[int | None, str]:
@@ -2862,13 +2869,13 @@ def forms_notice_row(values: list[list[str]], current_user: str) -> tuple[int | 
 @st.cache_resource(show_spinner=False)
 def get_forms_notice_response_worksheet(sheet_id: str, worksheet_name: str):
     """Pestaña de respuestas que lee la campana; se busca una sola vez."""
-    spreadsheet = get_spreadsheet_by_id(sheet_id)
+    spreadsheet = get_notices_spreadsheet(sheet_id)
     for name in dict.fromkeys([worksheet_name, *FORMS_WORKSHEET_FALLBACKS]):
         try:
-            return run_gsheets_request(lambda: spreadsheet.worksheet(name), retries=0)
+            return extra_request(lambda: spreadsheet.worksheet(name))
         except gspread.WorksheetNotFound:
             continue
-    return run_gsheets_request(lambda: spreadsheet.worksheets(), retries=0)[0]
+    return extra_request(lambda: spreadsheet.worksheets())[0]
 
 
 @st.cache_data(ttl=FORMS_NOTICE_READ_TTL_SECONDS, show_spinner=False)
@@ -2882,7 +2889,7 @@ def read_forms_notice_responses(sheet_id: str, worksheet_name: str) -> pd.DataFr
     """
     worksheet = get_forms_notice_response_worksheet(sheet_id, worksheet_name)
     try:
-        values = run_gsheets_request(lambda: worksheet.get_all_values(), retries=0)
+        values = extra_request(lambda: worksheet.get_all_values())
     except gspread.exceptions.APIError:
         # Si la pestaña cambió o se borró, la próxima vez se vuelve a buscar.
         get_forms_notice_response_worksheet.clear(sheet_id, worksheet_name)
@@ -2904,15 +2911,15 @@ def load_forms_notice_states(current_user: str) -> dict[str, dict[str, Any]]:
 def save_forms_notice_states(current_user: str, states: dict[str, dict[str, Any]]) -> None:
     """Guarda uniendo con lo último del Sheet para no perder lo visto en otro dispositivo."""
     worksheet = get_forms_notices_worksheet()
-    values = run_gsheets_request(lambda: worksheet.get_all_values())
+    values = extra_request(lambda: worksheet.get_all_values())
     row_number, raw = forms_notice_row(values, current_user)
     merged = forms_notices.merge_states(forms_notices.load_states(raw), states)
     payload = [current_user, forms_notices.dump_states(merged), format_sheet_datetime(app_now())]
     if row_number is None:
-        run_gsheets_request(lambda: worksheet.append_row(payload, value_input_option="RAW"))
+        extra_request(lambda: worksheet.append_row(payload, value_input_option="RAW"))
     else:
         cells = [Cell(row_number, column, value) for column, value in enumerate(payload, start=1)]
-        run_gsheets_request(lambda: worksheet.update_cells(cells, value_input_option="RAW"))
+        extra_request(lambda: worksheet.update_cells(cells, value_input_option="RAW"))
     read_forms_notice_rows.clear()
 
 
@@ -3165,12 +3172,10 @@ def rerun_active_tab() -> None:
         st.rerun()
 
 
-@st.cache_data(ttl=30)
-def read_forms_responses_df(sheet_id: str, worksheet_name: str) -> pd.DataFrame:
-    """Lee la hoja de respuestas de Google Forms como DataFrame."""
+@st.cache_resource(ttl=3600, show_spinner=False)
+def get_forms_worksheet(sheet_id: str, worksheet_name: str):
+    """Pestaña de respuestas de un Form; buscarla costaba otra lectura en cada consulta."""
 
-    if not sheet_id:
-        return pd.DataFrame()
     spreadsheet = get_spreadsheet_by_id(sheet_id)
     candidate_names = [
         worksheet_name,
@@ -3192,12 +3197,24 @@ def read_forms_responses_df(sheet_id: str, worksheet_name: str) -> pd.DataFrame:
     if worksheet is None:
         worksheets = run_gsheets_request(lambda: spreadsheet.worksheets())
         if not worksheets:
-            return pd.DataFrame()
+            return None
         worksheet = worksheets[0]
         st.info(
             "No encontré las pestañas de Forms esperadas "
             f"({', '.join(tried_names)}). Usaré la primera pestaña: {worksheet.title}."
         )
+    return worksheet
+
+
+@st.cache_data(ttl=30)
+def read_forms_responses_df(sheet_id: str, worksheet_name: str) -> pd.DataFrame:
+    """Lee la hoja de respuestas de Google Forms como DataFrame."""
+
+    if not sheet_id:
+        return pd.DataFrame()
+    worksheet = get_forms_worksheet(sheet_id, worksheet_name)
+    if worksheet is None:
+        return pd.DataFrame()
     values = run_gsheets_request(lambda: worksheet.get_all_values())
     if not values:
         return pd.DataFrame()
@@ -3214,6 +3231,16 @@ def read_forms_responses_df(sheet_id: str, worksheet_name: str) -> pd.DataFrame:
         axis=1,
     )
     return df[non_empty_rows].reset_index(drop=True)
+
+
+def forget_worksheets() -> None:
+    """Suelta las pestañas abiertas: alguien pudo reemplazarlas en Google Sheets."""
+    get_worksheet.clear()
+    get_forms_worksheet.clear()
+    get_forms_notices_worksheet.clear()
+
+
+forget_tabs["aparatos"] = forget_worksheets
 
 
 def build_forms_review_df(forms_df: pd.DataFrame) -> pd.DataFrame:
@@ -6173,7 +6200,7 @@ def canonical_workbench_df(df: pd.DataFrame) -> pd.DataFrame:
     result.columns = [canonical_column_name(column) for column in result.columns]
     result = result.loc[:, ~result.columns.duplicated()].copy()
     for column in result.columns:
-        result[column] = result[column].map(clean_cell)
+        result[column] = clean_column(result[column], clean_cell)
     if ID_COLUMN in result:
         result[ID_COLUMN] = result[ID_COLUMN].str.strip()
     if APARATO_COLUMN in result:
@@ -6270,6 +6297,7 @@ def workbench_default_owner(current_user: str, owners: Any) -> str:
 def build_workbench_table(
     estatus_df: pd.DataFrame,
     tiempos_df: pd.DataFrame,
+    latest: dict[str, pd.Timestamp] | None = None,
     *,
     paused_only: bool = False,
 ) -> pd.DataFrame:
@@ -6277,12 +6305,13 @@ def build_workbench_table(
 
     Semáforo, horas, plazo, límite y agenda (siguiente etapa, próxima fecha y
     entrega estimada) salen del mismo inicio efectivo y de un solo "ahora".
+    ``latest``: última actividad por folio, si ya se calculó.
     """
     cases = paused_workbench_cases(estatus_df) if paused_only else active_workbench_cases(estatus_df)
     logs = canonical_workbench_df(tiempos_df)
     if ID_COLUMN in logs:
         logs[ID_COLUMN] = logs[ID_COLUMN].map(identifier_resolver(estatus_df.get(ID_COLUMN, [])))
-    cases = with_history_activity(cases, logs, ID_COLUMN, order_ids=estatus_df.get(ID_COLUMN, []))
+    cases = with_history_activity(cases, logs, ID_COLUMN, order_ids=estatus_df.get(ID_COLUMN, []), latest=latest)
     active_logs: dict[str, pd.DataFrame] = {}
     if {ID_COLUMN, "FECHA_FIN", STATUS_COLUMN}.issubset(logs.columns):
         active_logs = dict(tuple(logs[logs["FECHA_FIN"].str.strip().eq("")].groupby(ID_COLUMN)))
@@ -6323,7 +6352,8 @@ def build_workbench_table(
         deadline = timing["deadline"]
         if timing["role"] == "doctor":
             stage_limit = "—"
-        elif deadline and (not stored_limit or start != timing["log_start"]):
+        elif deadline and (not stored_limit or start != timing["log_start"] or not is_business_day(start)):
+            # Los límites guardados de lo que empezó en fin de semana traían otra hora.
             stage_limit = deadline.strftime("%Y-%m-%d %H:%M:%S")
         else:
             stage_limit = stored_limit or "—"
@@ -7339,21 +7369,25 @@ def render_workbench(current_user: str) -> None:
     ):
         estatus = read_sheet_df(SHEET_ESTATUS)
         tiempos = read_sheet_df(SHEET_TIEMPOS)
-        table = build_workbench_table(estatus, tiempos)
-        paused_table = build_workbench_table(estatus, tiempos, paused_only=True)
+        order_ids = estatus.get(ID_COLUMN, pd.Series(dtype=str)).tolist()
+        # Estos logs ya se resolvieron contra la hoja completa al leerla;
+        # volver a resolver sólo contra activos podría unir folios ambiguos.
+        latest = latest_history_activity(tiempos, ID_COLUMN, order_ids, resolve_legacy=False)
+        table = build_workbench_table(estatus, tiempos, latest)
+        paused_table = build_workbench_table(estatus, tiempos, latest, paused_only=True)
         snapshot = {"user": current_user, "table": table, "paused_table": paused_table,
-                    "sent_table": sent_workbench_cases(estatus), "times": tiempos, "at": app_now(),
-                    "activity_order_ids": estatus.get(ID_COLUMN, pd.Series(dtype=str)).tolist(),
+                    "sent_table": with_history_activity(sent_workbench_cases(estatus), tiempos, ID_COLUMN,
+                                                        latest=latest),
+                    "times": tiempos, "at": app_now(), "activity_order_ids": order_ids,
+                    "activity_order_version": ACTIVITY_ORDER_VERSION,
                     "sent_statuses": WORKBENCH_SENT_STATUSES}
         st.session_state["workbench_snapshot"] = snapshot
     if snapshot.get("activity_order_version") != ACTIVITY_ORDER_VERSION:
         all_ids = snapshot.get("activity_order_ids", [value for key in ("table", "paused_table", "sent_table")
                                                     for value in snapshot[key].get(ID_COLUMN, [])])
+        latest = latest_history_activity(snapshot["times"], ID_COLUMN, all_ids, resolve_legacy=False)
         for key in ("table", "paused_table", "sent_table"):
-            # Estos logs ya se resolvieron contra la hoja completa al leerla;
-            # volver a resolver sólo contra activos podría unir folios ambiguos.
-            snapshot[key] = with_history_activity(snapshot[key], snapshot["times"], ID_COLUMN,
-                                                  order_ids=all_ids, resolve_legacy=False)
+            snapshot[key] = with_history_activity(snapshot[key], snapshot["times"], ID_COLUMN, latest=latest)
         snapshot["activity_order_version"] = ACTIVITY_ORDER_VERSION
     table = snapshot["table"]
     paused_table = snapshot.get("paused_table", table.iloc[0:0])
@@ -7370,6 +7404,7 @@ def render_workbench(current_user: str) -> None:
             read_workbench_form_catalog.clear()
             read_forms_responses_df.clear()
             read_process_matrix_values.clear()
+            forget_worksheets()
             clear_sheet_data_cache()
             reset_workbench()
             rerun_active_tab()

@@ -105,7 +105,8 @@ valida este permiso antes de escribir, además de bloquear los controles.
 4. Buscar casos y Recibidos de Forms tienen sus propias pestañas.
    Las etapas de los pedidos permanecen juntas en Seguimiento.
 5. **Actualizar datos** vuelve a leer los pedidos, los procesos y las respuestas de
-   Forms, y calcula el semáforo.
+   Forms, y calcula el semáforo. También vuelve a buscar las pestañas, por si alguien
+   reemplazó una en Google Sheets por una copia con el mismo nombre.
    La hora de consulta es visible. Los filtros y las acciones quedan bloqueados
    mientras hay celdas pendientes, para no perder cambios sin guardarlos.
 
@@ -261,7 +262,8 @@ de Sheets se pueden corregir. Las columnas automáticas se pueden ocultar en gru
 Las columnas no fijas se pueden arrastrar desde su encabezado. **Guardar orden**
 se activa después de mover una columna y persiste el acomodo por usuario en
 `PREFERENCIAS APP`, dentro del mismo archivo de Google Sheets configurado para
-la app, por lo que se recupera en otra sesión o equipo. El historial de cada
+la app, por lo que se recupera en otra sesión o equipo (en una sesión nueva puede
+tardar hasta un minuto si la hoja se cambió a mano). El historial de cada
 pedido ya muestra `USUARIO`, que se registra en `TIEMPOS_APARATOS` al cambiar de
 etapa.
 
@@ -364,7 +366,7 @@ aparato en `PROCESOS POR APARATO`; no se escriben en Sheets.
 | Columna | Qué muestra |
 | --- | --- |
 | Siguiente etapa | La siguiente etapa obligatoria del flujo (sin las opcionales `ESCANEO MAL` y `SOLICITUD DE CAMBIOS`). |
-| Próxima fecha | Etapas de Stefano: «Regresa Stefano: vie 09/10 13:56», contado desde el envío registrado. Espera del doctor: «Esperando doctor desde lun 05/10 (2 días hábiles)». Pagos: «Esperando pago desde …». Otras etapas con tiempo: «Vence: …». |
+| Próxima fecha | Etapas de Stefano: «Regresa Stefano: vie 09/10 13:56», contado desde el envío registrado. Espera del doctor: «Esperando doctor desde lun 05/10 (2 días hábiles)». Pagos: «Esperando pago desde …». Otras etapas con tiempo: «Vence: …». Es el momento en que el semáforo se pone rojo, siempre con su hora; lo que empieza en sábado o domingo cuenta desde el lunes a las 00:00. |
 | Entrega estimada | Día en que el pedido entraría a `PRODUCTO ENVIADO`: parte del vencimiento de la etapa actual (o de ahora, si ya pasó o la etapa no tiene tiempo) y suma el tiempo de cada etapa obligatoria pendiente. |
 
 El pago nunca detiene la entrega estimada (las etapas de pago suman cero, porque

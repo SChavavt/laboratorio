@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Callable, Iterable, Iterator
 from zoneinfo import ZoneInfo
 
@@ -31,22 +32,24 @@ import forms_notices
 import order_detail
 from order_activity import (LAST_EDIT_COLUMN, ORDER_MODES, RECENT_FIRST, URGENT_FIRST,
                             ACTIVITY_ORDER_VERSION, edit_timestamp, initialize_recent_order,
-                            prepare_activity_column, recent_first, serialized_order_write, with_history_activity)
+                            latest_history_activity, prepare_activity_column, recent_first,
+                            serialized_order_write, with_history_activity)
 import case_invoices
 import case_search
 from user_permissions import (APP_USERS, VIEW_AND_CREATE_USERS, can_change_status, can_create_orders,
                               can_edit_orders, status_only)
 from grid_interactions import response_frame
 import dropdown_fields
-from google_access import is_google_sheets_rate_limit_error, limit_client, run_gsheets_request
+from google_access import (forget_tabs, is_google_sheets_rate_limit_error, limit_client, open_workbook,
+                           run_gsheets_request)
 from page_errors import show_load_error
-from text_cache import normalize_key
+from text_cache import clean_column, normalize_key
 from order_identifiers import identifier_resolver
 from copy import deepcopy
 from google.auth.transport.requests import AuthorizedSession
 from google.oauth2.service_account import Credentials
 from gspread.cell import Cell
-from gspread.utils import rowcol_to_a1
+from gspread.utils import absolute_range_name, fill_gaps, rowcol_to_a1
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_LEFT
 from reportlab.lib.pagesizes import letter
@@ -815,20 +818,22 @@ def parse_time_limit_to_business_hours(value: Any) -> float | None:
 
 
 def add_business_time(start: datetime, configured_time: Any) -> tuple[str, str]:
+    """Momento en que ``business_hours_elapsed`` completa el plazo (rojo en el semáforo).
+
+    Lo que empieza en fin de semana cuenta desde el siguiente día hábil a las 00:00.
+    """
     maximum = parse_time_limit_to_business_hours(configured_time)
-    if maximum is None:
+    if maximum is None or not math.isfinite(maximum):
         return "", ""
-    current = start
-    if not is_business_day(current):
-        while not is_business_day(current):
-            current = datetime.combine(current.date() + timedelta(days=1), current.time())
-    remaining = maximum
-    while remaining > 0:
-        step = min(remaining, 1.0)
-        current += timedelta(hours=step)
+    current, remaining = start, timedelta(hours=maximum)
+    while True:
+        midnight = current.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
         if is_business_day(current):
-            remaining -= step
-    return current.strftime("%Y-%m-%d"), current.strftime("%H:%M:%S")
+            if remaining <= midnight - current:
+                current += remaining
+                return current.strftime("%Y-%m-%d"), current.strftime("%H:%M:%S")
+            remaining -= midnight - current
+        current = midnight
 
 
 def business_hours_elapsed(start: datetime, end: datetime) -> float:
@@ -1063,6 +1068,7 @@ def _get_service_account_credentials() -> Credentials:
     return Credentials.from_service_account_info(credentials_info, scopes=SCOPE)
 
 
+@st.cache_resource(show_spinner=False)
 def _get_gs_client():
     return limit_client(gspread.authorize(_get_service_account_credentials()))
 
@@ -1092,10 +1098,8 @@ def configured_spreadsheet_id(secret_source: Any | None = None) -> str:
     return value or DEFAULT_SPREADSHEET_ID
 
 
-@st.cache_resource
 def get_spreadsheet():
-    client = _get_gs_client()
-    return run_gsheets_request(lambda: client.open_by_key(configured_spreadsheet_id()))
+    return get_spreadsheet_by_id(configured_spreadsheet_id())
 
 
 @st.cache_resource
@@ -1103,7 +1107,7 @@ def get_spreadsheet_by_id(sheet_id: str):
     """Abre cualquier Google Sheet compartido con el mismo service account."""
 
     client = _get_gs_client()
-    return run_gsheets_request(lambda: client.open_by_key(sheet_id))
+    return run_gsheets_request(lambda: open_workbook(client, sheet_id))
 
 
 @st.cache_resource
@@ -1215,19 +1219,63 @@ def normalize_rows(values: list[list[Any]], headers: list[str]) -> list[list[str
     ]
 
 
+# Pestañas que se piden juntas mientras dura read_tabs_together.
+_tabs_together: ContextVar[dict[str, Any] | None] = ContextVar("tabs_together", default=None)
+
+
+@contextmanager
+def read_tabs_together(sheet_names: Iterable[str]) -> Iterator[None]:
+    """La primera de estas pestañas que haga falta trae también las demás.
+
+    Para Google es una sola lectura del límite por minuto que comparten todos. Lo
+    que ya esté en caché no se vuelve a pedir, y lo leído queda ahí para las otras vistas.
+    """
+    token = _tabs_together.set({"names": list(sheet_names), "values": None})
+    try:
+        yield
+    finally:
+        _tabs_together.reset(token)
+
+
+def read_tab_values(sheet_name: str) -> list[list[str]]:
+    """Todos los valores de una pestaña."""
+    together = _tabs_together.get()
+    if together is None or sheet_name not in together["names"]:
+        return run_gsheets_request(lambda: get_worksheet(sheet_name).get_all_values())
+    if together["values"] is None:
+        together["values"] = _read_tabs(together["names"])
+    if sheet_name not in together["values"]:
+        raise gspread.WorksheetNotFound(sheet_name)
+    return together["values"][sheet_name]
+
+
+def _read_tabs(sheet_names: list[str]) -> dict[str, list[list[str]]]:
+    """Valores de varias pestañas en una lectura; las que no existen no vienen."""
+    ranges = {}
+    for name in sheet_names:
+        try:
+            ranges[name] = absolute_range_name(get_worksheet(name).title)
+        except gspread.WorksheetNotFound:
+            continue
+    if not ranges:
+        return {}
+    answer = run_gsheets_request(lambda: get_spreadsheet().values_batch_get(list(ranges.values())))
+    return {name: fill_gaps(item.get("values", [])) for name, item in zip(ranges, answer["valueRanges"])}
+
+
 @st.cache_data(ttl=30)
 def read_order_values(sheet_name: str = SHEET_ORDERS) -> list[list[str]]:
-    return run_gsheets_request(lambda: get_worksheet(sheet_name).get_all_values())
+    return read_tab_values(sheet_name)
 
 
 @st.cache_data(ttl=30)
 def read_process_values() -> list[list[str]]:
-    return run_gsheets_request(lambda: get_worksheet(SHEET_PROCESSES).get_all_values())
+    return read_tab_values(SHEET_PROCESSES)
 
 
 @st.cache_data(ttl=30)
 def read_times_values(sheet_name: str = SHEET_TIMES) -> list[list[str]]:
-    return run_gsheets_request(lambda: get_worksheet(sheet_name).get_all_values())
+    return read_tab_values(sheet_name)
 
 
 def clear_sheet_data_cache() -> None:
@@ -1280,12 +1328,10 @@ def get_aligners_form_config(form: dict[str, str]) -> dict[str, str]:
     }
 
 
-@st.cache_data(ttl=30)
-def read_forms_responses_df(sheet_id: str, worksheet_name: str) -> pd.DataFrame:
-    """Lee la hoja de respuestas de un Google Form como DataFrame."""
+@st.cache_resource(ttl=3600, show_spinner=False)
+def get_forms_worksheet(sheet_id: str, worksheet_name: str):
+    """Pestaña de respuestas de un Form; buscarla costaba otra lectura en cada consulta."""
 
-    if not sheet_id:
-        return pd.DataFrame()
     spreadsheet = get_spreadsheet_by_id(sheet_id)
     candidate_names = [worksheet_name, *FORMS_WORKSHEET_FALLBACKS]
     worksheet = None
@@ -1302,13 +1348,24 @@ def read_forms_responses_df(sheet_id: str, worksheet_name: str) -> pd.DataFrame:
     if worksheet is None:
         worksheets = run_gsheets_request(lambda: spreadsheet.worksheets())
         if not worksheets:
-            return pd.DataFrame()
+            return None
         worksheet = worksheets[0]
         st.info(
             "No encontré las pestañas de Forms esperadas "
             f"({', '.join(tried_names)}). Usaré la primera pestaña: {worksheet.title}."
         )
+    return worksheet
 
+
+@st.cache_data(ttl=30)
+def read_forms_responses_df(sheet_id: str, worksheet_name: str) -> pd.DataFrame:
+    """Lee la hoja de respuestas de un Google Form como DataFrame."""
+
+    if not sheet_id:
+        return pd.DataFrame()
+    worksheet = get_forms_worksheet(sheet_id, worksheet_name)
+    if worksheet is None:
+        return pd.DataFrame()
     values = run_gsheets_request(lambda: worksheet.get_all_values())
     if not values:
         return pd.DataFrame()
@@ -1325,6 +1382,15 @@ def read_forms_responses_df(sheet_id: str, worksheet_name: str) -> pd.DataFrame:
         axis=1,
     )
     return df[non_empty_rows].reset_index(drop=True)
+
+
+def forget_worksheets() -> None:
+    """Suelta las pestañas abiertas: alguien pudo reemplazarlas en Google Sheets."""
+    get_worksheet.clear()
+    get_forms_worksheet.clear()
+
+
+forget_tabs["alineadores"] = forget_worksheets
 
 
 def forms_title_key(value: Any) -> str:
@@ -2541,7 +2607,7 @@ def canonical_orders_df(
     result = result.loc[:, ~result.columns.duplicated()].copy()
     for column in result:
         if column != "_SHEET_ROW":
-            result[column] = result[column].map(clean_cell)
+            result[column] = clean_column(result[column], clean_cell)
     if ID_COLUMN in result:
         result[ID_COLUMN] = result[ID_COLUMN].str.strip()
     if STATUS_COLUMN in result:
@@ -2604,7 +2670,7 @@ def canonical_times_df(frame: pd.DataFrame, order_ids: Iterable[Any] = ()) -> pd
     result.columns = [canonical_column_name(column) for column in result.columns]
     result = result.loc[:, ~result.columns.duplicated()].copy()
     for column in result:
-        result[column] = result[column].map(clean_cell)
+        result[column] = clean_column(result[column], clean_cell)
     if ID_COLUMN in result:
         result[ID_COLUMN] = result[ID_COLUMN].map(identifier_resolver(order_ids))
     return result
@@ -2616,8 +2682,12 @@ def build_tracking_table(
     definitions: dict[str, ProcessDefinition],
     *,
     now: datetime | None = None,
+    latest: dict[str, pd.Timestamp] | None = None,
 ) -> pd.DataFrame:
-    """Une pedidos y bitácora sin inventar una fecha de inicio."""
+    """Une pedidos y bitácora sin inventar una fecha de inicio.
+
+    ``latest``: última actividad por folio, si ya se calculó.
+    """
 
     cases = active_orders(orders_df, definitions)
     if cases.empty:
@@ -2625,7 +2695,7 @@ def build_tracking_table(
             cases[column] = pd.Series(dtype="object")
         return cases
     logs = canonical_times_df(times_df, orders_df.get(ID_COLUMN, []))
-    cases = with_history_activity(cases, logs, ID_COLUMN, order_ids=orders_df.get(ID_COLUMN, []))
+    cases = with_history_activity(cases, logs, ID_COLUMN, order_ids=orders_df.get(ID_COLUMN, []), latest=latest)
     active_logs: dict[str, pd.DataFrame] = {}
     if {ID_COLUMN, "FECHA_FIN"}.issubset(logs.columns):
         open_logs = logs[logs["FECHA_FIN"].astype(str).str.strip().eq("")]
@@ -2711,6 +2781,9 @@ def build_tracking_table(
                     ],
                 )
             ) or "—"
+            if start and maximum and not is_business_day(start):
+                # Los límites guardados de lo que empezó en fin de semana traían otra hora.
+                deadline = " ".join(add_business_time(start, f"{maximum:g} hrs"))
 
         computed.append(
             {
@@ -3472,21 +3545,24 @@ def get_snapshot(current_user: str) -> dict[str, Any]:
         definitions = read_process_definitions()
         orders = read_orders_df()
         times = read_times_df()
+        # La última actividad se calcula una vez y sirve a las tres tablas.
+        latest = latest_history_activity(times, ID_COLUMN, orders.get(ID_COLUMN, []))
         snapshot = {
             "user": current_user,
             "definitions": definitions,
             "orders": orders,
             "times": times,
-            "table": build_tracking_table(orders, times, definitions),
-            "sent": sent_orders(orders, definitions),
-            "paused": paused_orders(orders, definitions),
+            "table": build_tracking_table(orders, times, definitions, latest=latest),
+            "sent": with_history_activity(sent_orders(orders, definitions), times, ID_COLUMN, latest=latest),
+            "paused": with_history_activity(paused_orders(orders, definitions), times, ID_COLUMN, latest=latest),
             "at": app_now(),
+            "activity_order_version": ACTIVITY_ORDER_VERSION,
         }
         st.session_state[tracking_key("aligners_snapshot")] = snapshot
     if snapshot.get("activity_order_version") != ACTIVITY_ORDER_VERSION:
-        order_ids = snapshot["orders"].get(ID_COLUMN, [])
+        latest = latest_history_activity(snapshot["times"], ID_COLUMN, snapshot["orders"].get(ID_COLUMN, []))
         for key in ("table", "sent", "paused"):
-            snapshot[key] = with_history_activity(snapshot[key], snapshot["times"], ID_COLUMN, order_ids=order_ids)
+            snapshot[key] = with_history_activity(snapshot[key], snapshot["times"], ID_COLUMN, latest=latest)
         snapshot["activity_order_version"] = ACTIVITY_ORDER_VERSION
     return snapshot
 
@@ -4695,9 +4771,15 @@ def build_general_table(sources: list[dict[str, Any]], key: str = "table") -> pd
         ]
         frames.append(frame)
     if not frames:
-        return pd.DataFrame()
+        # Sin pedidos activos, las tarjetas siguen contando sobre estas columnas.
+        return pd.DataFrame(columns=[ORIGIN_COLUMN, ID_COLUMN, STATUS_COLUMN, PRODUCT_COLUMN,
+                                     *COMPUTED_COLUMNS, GENERAL_ROW_KEY_COLUMN])
     # Cada hoja tiene columnas propias (AERIS no usa TIPO, Polanco lleva ADEUDO).
-    return pd.concat(frames, ignore_index=True, sort=False).fillna("")
+    table = pd.concat(frames, ignore_index=True, sort=False)
+    hours = [column for column in ("HORAS EN ETAPA", "PLAZO HORAS") if column in table]
+    # Las horas que faltan se quedan vacías: con "" la tabla mostraba 0.00.
+    table[hours] = table[hours].apply(pd.to_numeric, errors="coerce")
+    return table.fillna({column: "" for column in table if column not in hours})
 
 
 def show_general_feedback(sources: list[dict[str, Any]]) -> None:
@@ -5548,8 +5630,10 @@ def read_board_sources(source_filter: str) -> list[tuple[str, pd.DataFrame, pd.D
 
 def load_board_model(source_filter: str, *, screen: bool) -> dict[str, Any]:
     now = app_now()
-    definitions = read_process_definitions()
-    sources = read_board_sources(source_filter)
+    tabs = [name for label, *sheets in BOARD_SOURCES if source_filter in (BOARD_ALL_SOURCES, label) for name in sheets]
+    with read_tabs_together([SHEET_PROCESSES, *tabs]):
+        definitions = read_process_definitions()
+        sources = read_board_sources(source_filter)
     return board_view_model(
         build_board_table(sources, definitions, now=now),
         definitions,

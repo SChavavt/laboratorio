@@ -201,7 +201,7 @@ activa de Seguimiento.
 - **Antigüedad:** días hábiles (lunes a viernes) desde `FECHA DE RECEPCIÓN`; si la
   celda está vacía se usa el primer registro del pedido en la bitácora.
 - Se actualiza solo cada 60 s (las lecturas de Sheets se comparten 30 s entre
-  todas las sesiones). Si Sheets falla, conserva la última lectura y lo avisa.
+  todas las sesiones, y todas sus hojas se piden en una sola lectura). Si Sheets falla, conserva la última lectura y lo avisa.
   **Actualizar** fuerza una lectura nueva. El selector permite ver ambas hojas o
   una sola.
 - **Modo pantalla** oculta menús, encabezado y pestañas, pinta el tablero a
@@ -242,6 +242,8 @@ nueva a un formulario que puede abrir: Admin, Jime, Lesly, Juan y Paula los 5
   en un aviso flotante que se desvanece solo y en el botón **🔔 N respuestas
   nuevas de Forms** debajo del encabezado. La pestaña del navegador muestra
   `(N)` para notarlo aunque la app esté en segundo plano.
+- La campana es un extra: espera 10 s como máximo y no reintenta. Si Google no
+  contesta, nadie vuelve a preguntar en 50 s y se conserva la última lectura.
 - **Ver** abre la vista, la pestaña 📥 Recibidos de Forms, la subpestaña del
   formulario y deja seleccionada esa respuesta. Si hay cambios sin guardar, avisa
   y no cambia de vista, igual que el selector de vista.
