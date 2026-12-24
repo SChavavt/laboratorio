@@ -11,7 +11,8 @@ import aligners_grid
 import alineadores_pg as app
 import test_alineadores_guardar
 from libro_falso import api_error
-from test_alineadores_guardar import FIRST, MAIN, PAGE_STATE, SECOND, open_stages, order_row
+from test_alineadores_guardar import FIRST, LOG, MAIN, PAGE_STATE, SECOND, open_stages, order_row
+from test_cambios_sin_guardar import cut_signal_once
 from test_polanco import FORM_CATALOG
 
 GENERAL, TRACKING = app.GENERAL_TAB_LABEL, "📋 Seguimiento"
@@ -153,6 +154,7 @@ def test_one_sheet_that_fails_does_not_hide_the_others_nor_erase_edits_when_it_r
     at.run()
     book.rules.clear()
     book.calls.clear()
+    app.read_order_values.clear()  # Pasó más de medio minuto.
     at.run()
     assert not book.calls  # Con cambios pendientes no se vuelve a leer: moverían la tabla.
     press_save(at)
@@ -162,15 +164,71 @@ def test_one_sheet_that_fails_does_not_hide_the_others_nor_erase_edits_when_it_r
     assert app.STATUS_COLUMN in at.session_state["shown_rows"]["📋 Seguimiento|001"]
 
 
+@pytest.mark.parametrize("view", VIEWS)
+def test_google_failing_before_writing_leaves_the_captured_cells_in_the_table(page, book, view):
+    at = page(view)
+    browser(at, {"001": {"NOMBRE PACIENTE": "Ana"}, "002": {"NOMBRE PACIENTE": "Beto"}})
+    at.run()
+    table = editor_key(at)
+    book.on("read", MAIN, error=api_error(503), times=3)
+    press_save(at)
+    message, = [item.value for item in at.error]
+    assert "Google Sheets no contestó" in message and "lo que capturaste sigue aquí" in message
+    assert editor_key(at) == table and not button(at, "Guardar cambios").disabled
+    book.rules.clear()
+    press_save(at)
+    assert not at.exception and not at.error
+    assert [book.column(MAIN, "NOMBRE PACIENTE", identifier) for identifier in ("001", "002")] == ["Ana", "Beto"]
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_the_hourly_check_of_titles_never_closes_a_table_with_changes(page, book, view):
+    at = page(view)
+    browser(at, {"001": {"NOMBRE PACIENTE": "Ana"}})
+    at.run()
+    app._ensure_times_headers.clear()  # Pasó una hora desde la última revisión.
+    book.on("read", LOG, error=api_error(503), times=99)
+    browser(at, {"001": {"NOMBRE PACIENTE": "Ana"}, "002": {"NOMBRE PACIENTE": "Beto"}})
+    at.run()
+    assert not at.exception and not at.error and not at.warning and not button(at, "Guardar cambios").disabled
+
+
+def test_google_failing_before_reactivating_keeps_what_was_chosen_in_the_archive(page, book):
+    book.tabs[MAIN][2][1] = app.PAUSED_STATUS
+    at = page(TRACKING)
+    at.session_state["aligners_paused_expander"] = True
+    at.run()
+    table = at.session_state["aligners_paused_editor_key"]
+    chosen = {"editedRows": [{app.ID_COLUMN: "001", app.STATUS_COLUMN: SECOND}], "selectedIds": []}
+
+    def press():
+        at.session_state[table], at.session_state["aligners_paused_expander"] = chosen, True
+        at.run()
+        button(at, "Guardar y reactivar").click()
+        at.session_state[table], at.session_state["aligners_paused_expander"] = chosen, True
+        at.run()
+    book.on("read", MAIN, error=api_error(503), times=3)
+    press()
+    assert "lo que capturaste sigue aquí" in at.error[0].value and at.session_state["aligners_paused_editor_key"] == table
+    book.rules.clear()
+    press()
+    assert not at.exception and not at.error and book.column(MAIN, app.STATUS_COLUMN, "001") == SECOND
+
+
 @pytest.mark.parametrize("titles, notice", [
     ({app.STATUS_COLUMN: "ETAPA"}, "No encontré el título STATUS"),
     ({"DETALLE COMENTARIOS": app.STATUS_COLUMN}, "Está repetido el título STATUS")])
 def test_a_sheet_with_a_wrong_title_is_named_instead_of_disappearing(page, book, titles, notice):
-    book.tabs[MAIN][1] = [titles.get(title, title) for title in book.tabs[MAIN][1]]
+    right = book.tabs[MAIN][1]
+    book.tabs[MAIN][1] = [titles.get(title, title) for title in right]
     at = page(GENERAL)
     text, = [item.value for item in at.warning]
     assert text.startswith("Seguimiento: no aparecen sus pedidos.") and notice in text and MAIN in text
     assert {key.split("|")[0] for key in at.session_state["shown_rows"]} == {"🏢 Polanco", "🌬️ AERIS"}
+    # Ya corregido en Google Sheets, reaparecen sin esperar a que venza la lectura guardada.
+    book.tabs[MAIN][1] = right
+    button(at, "🔄 Reintentar").click().run()
+    assert not at.warning and "📋 Seguimiento|001" in at.session_state["shown_rows"]
 
 
 def test_only_one_sheet_waits_when_google_never_answers(page, book, monkeypatch):
@@ -211,6 +269,18 @@ def test_what_is_typed_in_the_card_while_it_saves_stays_pending(page, book, monk
     assert draft["baseline"]["NOMBRE PACIENTE"] == "Ana" and not draft["changes"]
 
 
+def test_a_card_saved_while_the_signal_was_cut_has_nothing_pending(page, book):
+    at = page(TRACKING)
+    browser(at, selected=["001"])
+    at.run()
+    patient = next(item for item in at.text_input if item.key.startswith("order_field_") and "PACIENTE" in item.key)
+    patient.input("Ana").run()
+    book.on("write", MAIN, do=lambda _: cut_signal_once())
+    button(at, "💾 Guardar este pedido").click().run()
+    assert not at.exception and book.column(MAIN, "NOMBRE PACIENTE", "001") == "Ana"
+    assert not at.session_state["order_detail_drafts_aligners"]["001"]["changes"]
+
+
 def test_a_new_order_google_did_not_confirm_gets_one_instruction(page, book, monkeypatch):
     monkeypatch.setattr(app, "save_new_order", lambda *_, **__: (_ for _ in ()).throw(api_error(503)))
     at = page(TRACKING)
@@ -246,6 +316,18 @@ def test_discarding_with_something_chosen_in_paused_draws_a_clean_table(page, bo
     at.session_state["aligners_table_revision"] = 1
     at.run()
     assert editor_key(at) != before  # Con la misma clave el navegador conservaría lo descartado.
+
+
+def test_discarding_the_general_table_keeps_what_was_chosen_in_paused(page, book, monkeypatch):
+    at = page(GENERAL)
+    monkeypatch.setattr(app, "archive_change_count", lambda _: 1)
+    snapshot = at.session_state["aligners_snapshot"]
+    at.session_state["aligners_paused_editor_key"] = "pausados"
+    browser(at, {"001": {"NOMBRE PACIENTE": "Ana"}})
+    at.run()
+    button(at, "Descartar cambios").click().run()
+    assert not at.exception and at.session_state["aligners_snapshot"] is snapshot
+    assert at.session_state["aligners_paused_editor_key"] == "pausados" and button(at, "Guardar cambios").disabled
 
 
 def test_a_form_that_fails_is_named_without_technical_text(monkeypatch):

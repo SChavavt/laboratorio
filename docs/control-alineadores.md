@@ -332,6 +332,8 @@ python -m pytest -q tests/test_workbench.py tests/test_alineadores_pg.py tests/t
 - En un lote, un pedido cambiado por otra persona se omite con su aviso y los
   demás sí se guardan. Si falla Google, el lote se detiene y se nombran los
   pedidos que no se intentaron, también los de otras hojas en Seguimiento General.
+  Si falló antes de guardar el primero, lo capturado sigue en la tabla y basta
+  volver a pulsar **Guardar cambios**.
 - Si Google sólo pide esperar porque hubo demasiadas consultas en un minuto, el
   lote no se detiene: lo dice en pantalla, espera sin bloquear a los demás,
   vuelve a revisar el pedido y continúa con él. Si tras poco más de un minuto

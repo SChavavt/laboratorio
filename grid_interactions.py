@@ -22,6 +22,22 @@ def selection_renderer():
     return JsCode((Path(__file__).parent / "ui" / "order_selection.js").read_text())
 
 
+# Lo fijo no se puede recorrer: en un celular o una laptop tapaba al resto de la tabla.
+# Si no quedan 100 px libres, sólo siguen fijos Abrir, el folio y lo que quepa en media tabla.
+PIN_WHAT_FITS = JsCode("""function(params) {
+    const api = params.api, width = document.documentElement.clientWidth, context = params.context;
+    if (!width || params.finished === false) return;
+    context.pinned = context.pinned || api.getAllDisplayedColumns().filter(column => column.getPinned() === 'left')
+        .map(column => column.getColId());
+    const size = id => api.getColumn(id).getActualWidth(), always = ['SELECCIONAR', 'No. Orden', 'Columna 1'];
+    const total = context.pinned.reduce((sum, id) => sum + size(id), 0);
+    let room = width - total >= 100 ? width : width / 2;
+    context.pinned.filter(id => always.includes(id)).forEach(id => { room -= size(id); });
+    api.applyColumnState({state: context.pinned.map(id => (
+        {colId: id, pinned: always.includes(id) || (room -= size(id)) >= 0 ? 'left' : null}))});
+}""")
+
+
 COLLECT_ROWS = JsCode("""function(params) {
     const event = params.eventData;
     const api = event.api;
@@ -90,14 +106,17 @@ def configure_selection(options, grid, id_column):
     options["context"]["idColumn"] = id_column
     if id_column in grid and not grid[id_column].duplicated().any():
         options["getRowId"] = JsCode("function(p) { return String(p.data[p.context.idColumn]); }")
-    # El cuadro de comentarios flota sobre la tabla: al tocar fuera de ella seguía
-    # abierto y lo escrito no contaba como cambio.
+    # Los cuadros (comentarios, fecha, aparato, listas) flotan sobre la tabla: al tocar fuera
+    # de ella, como en Guardar cambios, seguían abiertos y lo elegido no contaba como cambio.
     options["onCellEditingStarted"] = JsCode("""function(params) {
-        if (params.colDef.cellEditor !== 'agLargeTextCellEditor') return;
-        window.addEventListener('blur', () => {
-            const same = cell => cell.rowIndex === params.rowIndex && cell.colId === params.column.getColId();
-            if (params.api.getEditingCells().some(same)) params.api.stopEditing();
-        }, {once: true});
+        const cell = {rowNodes: [params.node], columns: [params.column]};
+        const leave = () => {
+            const editor = params.api.getCellEditorInstances(cell)[0];
+            if (!editor) window.removeEventListener('blur', leave);
+            // Sin elegir nada sigue abierto: en un celular el calendario puede quitar el foco.
+            else if (String(editor.getValue() ?? '') !== String(params.value ?? '')) params.api.stopEditing();
+        };
+        window.addEventListener('blur', leave);
     }""")
     options["rowClassRules"] = {"lab-row-open": JsCode("function(p) { return p.data && p.data.SELECCIONAR === true; }")}
     for column in options["columnDefs"]:

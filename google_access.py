@@ -281,28 +281,43 @@ def send_cells(worksheet, updates: list[Cell], option: str = "USER_ENTERED") -> 
     def shown(row: int, column: int) -> str:
         return _cell_text(rows[row - top] if row - top < len(rows) else [], column - left + 1)
 
-    # En una celda con formato de texto el apóstrofo sí se guarda y se ve: ahí se escribe tal cual.
-    literal = [Cell(cell.row, cell.col, cell.value[1:]) for cell in updates
-               if option == "USER_ENTERED" and str(cell.value or "")[:1] == "'"
-               and shown(cell.row, cell.col) == cell.value.strip()]
-    if literal:
-        try:
-            send_cells(worksheet, literal, "RAW")
-        except Exception:
-            pass  # El cambio ya quedó guardado; sólo sobra el apóstrofo.
     return shown
+
+
+def drop_apostrophes(worksheet, row_number: int, cells: dict[int, Any], shown: dict[int, str], *,
+                     key: dict[int, str], values: list[list[Any]], first_row: int) -> tuple[int, str]:
+    """En una celda con formato de texto el apóstrofo se guarda como una letra más: ahí se escribe tal cual.
+
+    ``shown`` es lo que Google dice que quedó. Es otra escritura: también comprueba el folio.
+    """
+    literal = {position: value[1:] for position, value in cells.items()
+               if str(value or "")[:1] == "'" and shown.get(position) == value.strip()}
+    if not literal:
+        return row_number, ""
+    values = [*values, *([] for _ in range(row_number - len(values)))]
+    row = values[row_number - 1]
+    values[row_number - 1] = [shown.get(position, _cell_text(row, position))
+                              for position in range(1, max(len(row), *shown) + 1)]
+    try:
+        return write_row(worksheet, row_number, literal, key=key, values=values, first_row=first_row, option="RAW",
+                         retries=1, was_saved=lambda now: all(_cell_text(now, column) == text.strip()
+                                                   for column, text in literal.items()))
+    except RowChanged as exc:
+        return row_number, str(exc)
+    except Exception:
+        return row_number, ""  # El cambio ya quedó guardado; sólo sobra el apóstrofo.
 
 
 def _send_row(worksheet, row_number: int, cells: dict[int, Any], key: dict[int, str],
               header_cells: list[Cell], option: str) -> dict[int, str] | None:
-    """Escribe el renglón y devuelve el folio que Google dice que quedó en él.
+    """Escribe el renglón y devuelve lo que Google dice que quedó en él, con el folio.
 
     El folio viaja vacío (None = no tocar) dentro del mismo rango.
     """
     landed = send_cells(worksheet, [
         *(Cell(row_number, position, value) for position, value in cells.items()), *header_cells,
         *(Cell(row_number, position, None) for position in key if position not in cells)], option)
-    return landed and {position: landed(row_number, position) for position in key}
+    return landed and {position: landed(row_number, position) for position in {**key, **cells}}
 
 
 def write_row(
@@ -366,9 +381,14 @@ def write_row(
             state["first"] = False
             return _send_row(worksheet, state["row"], cells, key, list(header_cells), option)
 
-        landed = confirmed_request(send, saved_after_all, retries=retries) or state.get("landed")
+        shown = confirmed_request(send, saved_after_all, retries=retries)
         row_number = state["row"]
+        landed = {position: shown[position] for position in key} if shown else state.get("landed")
         if landed is None or all(landed[position] == text.strip() for position, text in key.items()):
+            if shown and option == "USER_ENTERED":
+                row_number, moved = drop_apostrophes(
+                    worksheet, row_number, cells, shown, key=key, values=values, first_row=first_row)
+                warning = warning or moved
             return row_number, warning
         other = next(iter(landed.values()), "")
         give_back(worksheet, row_number, cells, landed, values, first_row, name)
@@ -396,7 +416,9 @@ def give_back(worksheet, row_number: int, cells: dict[int, Any], landed: dict[in
     for turn in range(3):
         try:
             if turn and any(landed.values()):  # Repetir es seguro, pero el pedido pudo moverse otra vez.
-                rows = _rows_with_key(worksheet.get_all_values(), landed, first_row)
+                fresh = worksheet.get_all_values()
+                rows = _rows_with_key(fresh, landed, first_row) or _rows_with_key(  # Un alta tapa hasta el folio.
+                    fresh, {position: str(cells.get(position, text)) for position, text in landed.items()}, first_row)
                 if len(rows) != 1:
                     raise RowChanged(problem)
                 row_number = rows[0]

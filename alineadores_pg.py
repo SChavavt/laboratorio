@@ -2514,17 +2514,19 @@ def update_order_row(
 
     ``service_error`` dice que falló Google y no el pedido, así que un lote debe
     detenerse; ``quota``, que Google sólo pidió esperar y no se escribió nada;
-    ``conflict``, que otra persona cambió el pedido. ``warning`` es un aviso para
+    ``unconfirmed``, que no se sabe si quedó; ``conflict``, que otra persona
+    cambió el pedido. ``warning`` es un aviso para
     la persona sobre un guardado que sí quedó. Un lote pasa ``styles`` ({folio:
     celda y etapa}) para pintar los colores al final con ``apply_status_style``.
     """
 
     result = {"success": False, "updated_columns": [], "skipped_columns": [], "error": "",
-              "warning": "", "service_error": False, "quota": False, "conflict": False}
+              "warning": "", "service_error": False, "quota": False, "conflict": False, "unconfirmed": False}
 
     def failed(exc: Exception) -> dict[str, Any]:
         result.update(error=save_error_text(exc), service_error=bool(google_error_kind(exc)),
-                      quota=is_google_sheets_rate_limit_error(exc), conflict=isinstance(exc, RowChanged))
+                      quota=is_google_sheets_rate_limit_error(exc), conflict=isinstance(exc, RowChanged),
+                      unconfirmed=isinstance(exc, UnconfirmedWrite))
         return result
 
     if not changes:
@@ -3130,12 +3132,13 @@ def save_workbench_changes(
 
     El conflicto de un pedido no detiene a los demás; una falla de Google sí, y
     se nombran los que no se intentaron. En ``outcome`` quedan ``stopped`` (falló
-    Google) y ``conflicts`` (folios que cambió otra persona). El resultado queda
+    Google), ``untouched`` (y fue antes de escribir: la tabla no se limpia) y
+    ``conflicts`` (folios que cambió otra persona). El resultado queda
     también como aviso pendiente: si la persona cambió de vista a medio guardado,
     lo ve al volver a la tabla.
     """
     outcome = {} if outcome is None else outcome
-    outcome.update(stopped=False, conflicts=[])
+    outcome.update(stopped=False, conflicts=[], untouched=False)
     # Un folio repetido no se puede escribir, pero no detiene a los demás.
     repeated = repeated_order_ids(baseline)
     notes = [repeated_orders_text(repeated)] if repeated else []
@@ -3158,7 +3161,7 @@ def _save_workbench_changes(
     notes: list[str], current_user: str, definitions: dict[str, ProcessDefinition], reactivate: bool,
     select_catalog: dict | None,
 ) -> tuple[list[str], list[str], dict[str, Any]]:
-    outcome: dict[str, Any] = {"stopped": False, "conflicts": []}
+    outcome: dict[str, Any] = {"stopped": False, "conflicts": [], "untouched": False}
     # Filas cuya etapa se eligió desde «Ver todas las etapas…» (tabla o ficha).
     manual_targets = {clean_cell(key).strip(): value
                       for key, value in edited.attrs.get("manualStageTargets", {}).items()}
@@ -3215,6 +3218,7 @@ def _save_workbench_changes(
             if log_problem:
                 errors.append(f"{identifier}: {log_problem}")
                 if outcome["stopped"]:
+                    outcome["untouched"] = not saved
                     break
                 continue
         # Si Google pide esperar, se sigue con este mismo pedido en vez de detener el lote.
@@ -3225,7 +3229,7 @@ def _save_workbench_changes(
             if result.get("conflict"):
                 outcome["conflicts"].append(identifier)
             if result.get("service_error"):
-                outcome["stopped"] = True
+                outcome.update(stopped=True, untouched=not saved and not result.get("unconfirmed"))
                 break
             continue
         saved.append(identifier)
@@ -3261,6 +3265,9 @@ def _save_workbench_changes(
                 if google_error_kind(exc):
                     outcome["stopped"] = True
                     break
+    if outcome["untouched"]:
+        # Nada llegó a la hoja: no se limpia la tabla.
+        return [], [*errors, "No se guardó nada; lo que capturaste sigue aquí para volver a intentar."], outcome
     if outcome["stopped"] and changes[index + 1:]:
         errors.append(not_tried_text(item for item, _ in changes[index + 1:]))
     if styles:
@@ -3856,6 +3863,15 @@ def reset_workbench() -> None:
     st.session_state[tracking_key("aligners_revision")] = st.session_state.get(tracking_key("aligners_revision"), 0) + 1
 
 
+def show_untouched_save(errors: list[str]) -> None:
+    """Google falló antes de escribir: se dice junto a la tabla, que conserva lo capturado.
+
+    Arriba empujaría la tabla y el navegador la volvería a montar sin lo editado.
+    """
+    st.session_state.pop(tracking_key("aligners_feedback"), None)
+    st.error("  \n".join(errors))
+
+
 def discard_active_changes() -> None:
     """Descarta la mesa y sus fichas; lo elegido en Caso en pausa o Enviados se conserva. Va en on_click."""
     order_detail.clear_drafts(tracking_key("aligners"))
@@ -3944,6 +3960,7 @@ def get_snapshot(current_user: str) -> dict[str, Any]:
         order_detail.clear_drafts(tracking_key("aligners"))
     # Reconstruir también las sesiones abiertas antes del archivo de pausados.
     if snapshot is None or snapshot.get("user") != current_user or not {"sent", "paused"}.issubset(snapshot):
+        ensure_times_headers()  # Sólo al leer: con la tabla abierta, un error aquí borraría lo capturado.
         definitions = read_process_definitions()
         orders = read_orders_df()
         times = read_times_df()
@@ -3959,6 +3976,7 @@ def get_snapshot(current_user: str) -> dict[str, Any]:
             "paused": with_history_activity(paused_orders(orders, definitions), times, ID_COLUMN, latest=latest),
             "at": app_now(),
             "activity_order_version": ACTIVITY_ORDER_VERSION,
+            "titles_problem": order_titles_problem(current_order_sheet()),
         }
         st.session_state[tracking_key("aligners_snapshot")] = snapshot
     if snapshot.get("activity_order_version") != ACTIVITY_ORDER_VERSION:
@@ -4445,8 +4463,8 @@ def render_aligner_order_editor(row: pd.Series, current_user: str, definitions: 
         if target and delta.get(STATUS_COLUMN) == target:
             edited.attrs["manualStageTargets"] = {identifier: target}
         outcome: dict[str, Any] = {}
-        saved, errors = save_workbench_changes(source, source, edited, current_user, definitions,
-                                             select_catalog=catalog, outcome=outcome)
+        saved, errors = order_detail.save_card(namespace, identifier, delta, lambda: save_workbench_changes(
+            source, source, edited, current_user, definitions, select_catalog=catalog, outcome=outcome))
         if not saved:  # Se dice aquí, junto a lo capturado.
             st.session_state.pop(tracking_key("aligners_feedback"), None)
         if outcome.get("conflicts"):
@@ -4458,7 +4476,6 @@ def render_aligner_order_editor(row: pd.Series, current_user: str, definitions: 
             if updated:
                 rerun_active_tab()
         if saved:
-            order_detail.keep_unsaved(namespace, identifier, delta)
             st.session_state[tracking_key("aligners_selected_ids")] = list(dict.fromkeys(
                 [*st.session_state.get(tracking_key("aligners_selected_ids"), []), *saved]))
             st.session_state[tracking_key("aligners_feedback")] = (saved, errors, f"{order_detail.order_title(row)} guardado.")
@@ -4825,9 +4842,13 @@ def render_active_orders(
         ),
     )
     if pressed_with_last_cell(pressed, tracking_key("aligners_save_pressed"), rerun_active_tab) and can_save:
-        save_workbench_changes(filtered, baseline, changed, current_user, definitions, select_catalog=catalog)
-        st.session_state[SCROLL_COLUMN_KEY] = edited.attrs.get("lastColumn")
-        rerun_active_tab()
+        outcome: dict[str, Any] = {}
+        _, errors = save_workbench_changes(filtered, baseline, changed, current_user, definitions,
+                                           select_catalog=catalog, outcome=outcome)
+        if not outcome.get("untouched"):
+            st.session_state[SCROLL_COLUMN_KEY] = edited.attrs.get("lastColumn")
+            rerun_active_tab()
+        show_untouched_save(errors)
     discard_column.button(
         "Descartar cambios",
         disabled=not pending_before_grid and not pending,
@@ -5072,8 +5093,9 @@ def render_order_archive_body(
         use_container_width=True,
         key=tracking_key(f"{prefix}_save"),
     ):
+        outcome: dict[str, Any] = {}
         saved, errors = save_workbench_changes(
-            filtered, baseline, reactivated, current_user, definitions, reactivate=True
+            filtered, baseline, reactivated, current_user, definitions, reactivate=True, outcome=outcome
         )
         message = (
             f"Reactivado: {', '.join(saved)} · ya aparece en los pedidos activos."
@@ -5081,7 +5103,9 @@ def render_order_archive_body(
             else ""
         )
         st.session_state[tracking_key("aligners_feedback")] = (saved, errors, message)
-        rerun_active_tab()
+        if not outcome.get("untouched"):
+            rerun_active_tab()
+        show_untouched_save(errors)
     if discard_column.button(
         "Descartar cambios",
         disabled=not changes and not archive_pending,
@@ -5197,7 +5221,6 @@ def load_general_sources(current_user: str) -> tuple[list[dict[str, Any]], list[
         started = time.monotonic()
         with order_sheet_scope(sheet):
             try:
-                ensure_times_headers()
                 snapshot = get_snapshot(current_user)
             except Exception as exc:
                 logging.getLogger("laboratorio").error("No se pudo leer %s", sheet, exc_info=exc)
@@ -5206,7 +5229,10 @@ def load_general_sources(current_user: str) -> tuple[list[dict[str, Any]], list[
                 if time.monotonic() - started >= REQUEST_TIMEOUT[1]:
                     unanswered = google_error_text(exc)
                 continue
-            if problem := order_titles_problem(sheet):
+            if problem := snapshot.get("titles_problem"):
+                # Ya corregido, «Reintentar» debe volver a leerla.
+                st.session_state.pop(tracking_key("aligners_snapshot"), None)
+                read_order_values.clear(sheet)
                 failed[origin] = (f"{origin}: no aparecen sus pedidos. {problem} "
                                   "Corrígelo en Google Sheets y pulsa Actualizar datos.")
                 continue
@@ -5456,13 +5482,16 @@ def split_general_changes(
 
 
 @uninterrupted
-def save_general_changes(batches: list[dict[str, Any]], current_user: str) -> None:
-    """Guarda cada origen en su hoja; si falla Google, nombra lo que faltó de las demás."""
-    one_press("aligners_general", [(batch["source"]["sheet"], batch["changes"]) for batch in batches],
+def save_general_changes(batches: list[dict[str, Any]], current_user: str) -> list[str]:
+    """Guarda cada origen en su hoja; si falla Google, nombra lo que faltó de las demás.
+
+    Si falló antes de escribir devuelve los avisos: la tabla conserva lo capturado y se dicen junto a ella.
+    """
+    return one_press("aligners_general", [(batch["source"]["sheet"], batch["changes"]) for batch in batches],
               lambda: _save_general_changes(batches, current_user))
 
 
-def _save_general_changes(batches: list[dict[str, Any]], current_user: str) -> None:
+def _save_general_changes(batches: list[dict[str, Any]], current_user: str) -> list[str]:
     stopped = False
     for batch in batches:
         source = batch["source"]
@@ -5472,12 +5501,24 @@ def _save_general_changes(batches: list[dict[str, Any]], current_user: str) -> N
                 st.session_state[tracking_key("aligners_feedback")] = (saved, errors, "")
             else:
                 outcome: dict[str, Any] = {}
-                save_workbench_changes(
+                _, errors = save_workbench_changes(
                     batch["rows"], batch["baseline"], batch["edited"], current_user,
                     source["snapshot"]["definitions"], select_catalog=tracking_form_catalog(), outcome=outcome,
                 )
                 stopped = outcome.get("stopped", False)
+                if outcome.get("untouched"):
+                    if batch is batches[0]:
+                        st.session_state.pop(tracking_key("aligners_feedback"), None)
+                        origin = source["origin"].split(" ", 1)[1]  # st.error separa el emoji del principio.
+                        return [*(f"{origin} · {error}" for error in errors[:-1]), errors[-1]]
+                    # Lo de la hoja anterior sí quedó y la tabla se vuelve a crear: aquí hay que capturar otra vez.
+                    failed = errors[:-1]
+                    rest = [identifier for identifier, _ in batch["changes"]
+                            if not any(error.startswith(f"{identifier}: ") for error in failed)]
+                    st.session_state[tracking_key("aligners_feedback")] = (
+                        [], [*failed, *([not_tried_text(rest)] if rest else [])], "")
     reset_general_grid()
+    return []
 
 
 def reset_general_grid() -> None:
@@ -5488,10 +5529,10 @@ def reset_general_grid() -> None:
 
 
 def discard_general_changes(sources: list[dict[str, Any]]) -> None:
+    """Descarta la tabla general y sus fichas; lo elegido en Caso en pausa o Enviados se conserva. Va en on_click."""
     for source in sources:
         with order_sheet_scope(source["sheet"]):
-            order_detail.clear_drafts(tracking_key("aligners"))
-            reset_workbench()
+            discard_active_changes()
     reset_general_grid()
 
 
@@ -5662,17 +5703,19 @@ def render_general_orders(current_user: str, sources: list[dict[str, Any]], stor
              if archive_pending else None,
     )
     if pressed_with_last_cell(pressed, f"{GENERAL_KEY_PREFIX}save_pressed", rerun_active_tab) and can_save:
-        save_general_changes(batches, current_user)
-        st.session_state[SCROLL_COLUMN_KEY] = edited.attrs.get("lastColumn")
-        rerun_active_tab()
-    if discard_column.button(
+        problems = save_general_changes(batches, current_user)
+        if not problems:
+            st.session_state[SCROLL_COLUMN_KEY] = edited.attrs.get("lastColumn")
+            rerun_active_tab()
+        show_untouched_save(problems)
+    discard_column.button(
         "Descartar cambios",
         disabled=not pending_before_grid and not change_count,
         width="stretch",
         key=f"{GENERAL_KEY_PREFIX}aligners_discard",
-    ):
-        discard_general_changes(sources)
-        rerun_active_tab()
+        on_click=discard_general_changes,
+        args=(sources,),
+    )
     drafts = sum(order_detail.pending_count(namespace) for namespace in namespaces)
     count_column.caption(f"{change_count + drafts} pedidos con cambios pendientes")
 
@@ -6347,7 +6390,6 @@ def render_app_tabs(current_user: str) -> None:
             st.session_state["aligners_active_tab"] = label
             st.session_state["aligners_order_sheet"] = sheet
             if label in TRACKING_TAB_SHEETS:
-                ensure_times_headers()
                 render_workbench(current_user)
             elif label == GENERAL_TAB_LABEL:
                 render_general_workbench(current_user)

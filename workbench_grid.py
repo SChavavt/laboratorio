@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pandas as pd
 from st_aggrid import AgGrid, JsCode
-from grid_interactions import COLLECT_ROWS, LONG_TEXT_EDITOR, configure_selection, response_frame
+from grid_interactions import COLLECT_ROWS, LONG_TEXT_EDITOR, PIN_WHAT_FITS, configure_selection, response_frame
 
 BUSINESS_ORDER = ["APARATO", "STATUS", "NOMBRE DOCTOR", "NOMBRE PACIENTE", "DETALLE COMENTARIOS"]
 # Ayuda de las fechas de Stefano que la app registra sola; la ficha (lab_pg) la reutiliza.
@@ -281,6 +281,7 @@ def build_grid_options(grid, *, editable, automatic, stage_options, select_optio
         "apparatusOptions": apparatus_options or [], "apparatusColors": apparatus_palette,
         "palettes": palettes},
         "defaultColDef": {"resizable": True, "sortable": True, "filter": False, "cellDataType": False},
+        "onGridSizeChanged": PIN_WHAT_FITS, "onColumnResized": PIN_WHAT_FITS,
         "rowHeight": 36, "headerHeight": 42, "animateRows": False,
         # Un grid creado dentro de un expander cerrado recibe ancho cero en su
         # primer render. Al abrirlo, fuerza a AG Grid a recalcular su layout;

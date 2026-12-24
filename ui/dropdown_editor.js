@@ -9,6 +9,7 @@ class DropdownEditor {
             ? [exact || valueText] : SPLIT_DROPDOWN_VALUES(valueText, this.spec.values);
         this.values = [...new Set([...this.spec.values, ...parts])];
         this.selected = new Set(parts);
+        this.untouched = parts.join(', ');
         this.gui = document.createElement('div');
         this.gui.className = 'lab-dropdown-editor';
         const title = document.createElement('strong');
@@ -58,7 +59,11 @@ class DropdownEditor {
     }
     getGui() { return this.gui; }
     afterGuiAttached() { this.search.focus(); }
-    getValue() { return this.cancelled ? this.original : [...this.selected].join(', '); }
+    getValue() {
+        const value = [...this.selected].join(', ');
+        // Abrir la lista sin elegir nada no cambia cómo estaba escrito en la hoja.
+        return this.cancelled || value === this.untouched ? this.original : value;
+    }
     isCancelAfterEnd() { return !!this.cancelled; }
     isPopup() { return true; }
 }

@@ -4,6 +4,8 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
+from streamlit.runtime.scriptrunner import get_script_run_ctx
+from streamlit.runtime.scriptrunner_utils.script_requests import RerunData
 from streamlit.testing.v1 import AppTest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,16 +37,20 @@ def update(identifier, changes, **kwargs):
     return {{"success": True, "updated_columns": list(changes), "skipped_columns": [], "error": ""}}
 
 
-def read(name):
+def check_google():
     if st.session_state.get("google_down"):
         raise ConnectionError("HTTPSConnectionPool(host='sheets.googleapis.com')")
+
+
+def read(name):
+    check_google()
     return pd.DataFrame(st.session_state["rows"]) if name == app.SHEET_ESTATUS else pd.DataFrame()
 
 
 with patch.multiple(
     app,
     get_user_passwords=lambda: {{"Jime": "demo"}},
-    ensure_tiempos_headers=lambda: None,
+    ensure_tiempos_headers=check_google,
     refresh_dynamic_process_catalog=lambda: None,
     clear_sheet_data_cache=lambda: None,
     forms_notice_sources=lambda user: [],
@@ -183,6 +189,25 @@ def test_what_is_typed_in_the_apparatus_card_while_it_saves_stays_pending(monkey
     assert draft["baseline"]["NOMBRE DOCTOR"] == "Doctora corregida" and not draft["changes"]
 
 
+def cut_signal_once():
+    """La señal se va a medio guardado: Streamlit detiene la página en cuanto pueda."""
+    page = get_script_run_ctx()
+    if not getattr(page, "signal_cut", False):
+        page.signal_cut = True
+        page.script_requests.request_rerun(RerunData())
+
+
+def test_a_card_saved_while_the_signal_was_cut_has_nothing_pending(monkeypatch):
+    at = apparatus()
+    open_card(at, "001")
+    doctor(at).input("Doctora corregida").run()
+    save = app.save_order_batch
+    monkeypatch.setattr(app, "save_order_batch", lambda *args, **options: (cut_signal_once(), save(*args, **options))[1])
+    button(at, "💾 Guardar este pedido").click().run()
+    assert not at.exception and sheet_row(at, "001")["NOMBRE DOCTOR"] == "Doctora corregida"
+    assert not at.session_state["order_detail_drafts_apparatus"]["001"]["changes"]
+
+
 def test_the_last_cell_arrives_after_the_press_and_the_table_returns_to_it(monkeypatch):
     """En el celular la celda se cierra al tocar Guardar: llega en la corrida siguiente."""
     at = apparatus()
@@ -253,6 +278,16 @@ def test_repeated_folio_blocks_only_itself_and_is_named(other):
     assert not at.exception
     assert sheet_row(at, "001")["NOMBRE DOCTOR"] == "Doctora corregida"
     assert sheet_row(at, "009")["NOMBRE DOCTOR"] == "Doctora ejemplo"
+
+
+def test_the_hourly_check_of_titles_never_closes_a_table_with_changes():
+    at = apparatus()
+    edit(at, "workbench", "001", "NOMBRE DOCTOR", "Doctora corregida")
+    at.run()
+    at.session_state["google_down"] = True
+    edit(at, "workbench", "001", "NOMBRE DOCTOR", "Doctora corregida")
+    at.run()
+    assert not at.exception and not at.error and not button(at, "Guardar cambios").disabled
 
 
 def test_repeated_folio_in_paused_does_not_block_the_others():

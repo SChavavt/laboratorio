@@ -7,7 +7,7 @@ import pandas as pd
 from st_aggrid import AgGrid, JsCode
 
 from workbench_grid import GRID_CSS, date_editor
-from grid_interactions import COLLECT_ROWS, LONG_TEXT_EDITOR, configure_selection, response_frame
+from grid_interactions import COLLECT_ROWS, LONG_TEXT_EDITOR, PIN_WHAT_FITS, configure_selection, response_frame
 
 
 @lru_cache(maxsize=1)
@@ -288,6 +288,8 @@ def build_aligners_grid_options(
             const column = params.context.scrollToColumn;
             if (column) [0, 250].forEach(wait => setTimeout(() => params.api.ensureColumnVisible(column, 'middle'), wait));
         }"""),
+        "onGridSizeChanged": PIN_WHAT_FITS,
+        "onColumnResized": PIN_WHAT_FITS,
         "rowHeight": 36,
         "headerHeight": 42,
         "animateRows": False,

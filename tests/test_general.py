@@ -254,7 +254,7 @@ def test_general_grid_saves_each_edit_in_its_own_sheet():
     assert at.session_state["grid_shown"][app.ORIGIN_COLUMN].tolist() == ["📋 Seguimiento"]
 
 
-def test_general_save_stops_when_google_fails_and_names_the_orders_of_every_sheet():
+def test_general_save_keeps_the_table_when_google_fails_before_writing():
     at = general_app()
     at.session_state["grid_edits"] = {
         "🏢 Polanco|001": {"NOMBRE PACIENTE": "Beto Corregido"},
@@ -266,11 +266,30 @@ def test_general_save_stops_when_google_fails_and_names_the_orders_of_every_shee
     orders.get_all_values = lambda: (_ for _ in ()).throw(failures.pop()) if failures else read()
     at.button(key="general_aligners_save").click().run()
     assert not at.exception
-    messages = [item.value for item in at.error]
-    assert messages[0].startswith("Seguimiento · 001: Google Sheets no contestó")
-    assert messages[1].startswith("Polanco · No se intentó guardar: 001.")
-    assert [at.session_state["sheets"][name].values[2][4] for name in (app.SHEET_ORDERS, app.SHEET_POLANCO)] == [
-        "Ana", "Beto"]
+    patients = lambda: [at.session_state["sheets"][name].values[2][4] for name in (app.SHEET_ORDERS, app.SHEET_POLANCO)]
+    message, = [item.value for item in at.error]
+    assert "001: Google Sheets no contestó" in message and "lo que capturaste sigue aquí" in message
+    assert patients() == ["Ana", "Beto"]
+    # Lo capturado sigue contado y el segundo clic lo guarda.
+    assert not at.button(key="general_aligners_save").disabled
+    at.button(key="general_aligners_save").click().run()
+    assert patients() == ["Ana Corregida", "Beto Corregido"] and not at.error
+
+
+def test_general_save_stops_when_google_fails_and_names_the_orders_of_every_sheet():
+    at = general_app()
+    at.session_state["grid_edits"] = {
+        "🏢 Polanco|001": {"NOMBRE PACIENTE": "Beto Corregido"},
+        "📋 Seguimiento|001": {"NOMBRE PACIENTE": "Ana Corregida"},
+    }
+    at.run()
+    polanco = at.session_state["sheets"][app.SHEET_POLANCO]
+    polanco.get_all_values = lambda: (_ for _ in ()).throw(api_error(503))
+    at.button(key="general_aligners_save").click().run()
+    assert at.session_state["sheets"][app.SHEET_ORDERS].values[2][4] == "Ana Corregida"
+    # Lo de Seguimiento sí quedó y la tabla se volvió a crear: no se promete que lo capturado siga ahí.
+    message, = [item.value for item in at.error]
+    assert message.startswith("Polanco · 001: Google Sheets no contestó") and "sigue aquí" not in message
 
 
 def test_pending_general_edits_lock_filters_and_can_be_discarded():

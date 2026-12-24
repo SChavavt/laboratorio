@@ -298,17 +298,45 @@ def test_batch_continues_after_a_conflict_and_names_every_order(book):
     assert open_stages(book, "002") == [FIRST]
 
 
-@pytest.mark.parametrize("sheet, skip", [(MAIN, 1), (LOG, 0)])
-def test_batch_stops_when_google_fails_and_names_what_is_missing(book, sheet, skip):
+def test_batch_stops_when_google_fails_and_names_what_is_missing(book):
+    app.st.session_state["aligners_snapshot"] = "tabla"
+    book.on("read", MAIN, error=api_error(503), times=9, skip=2)  # Abrir la tabla y el primer pedido.
     source = table()
-    edited = source.copy()
-    edited[app.STATUS_COLUMN] = SECOND
-    book.on("read", sheet, error=api_error(503), times=9, skip=skip)
-    saved, errors = app.save_workbench_changes(source, source, edited, "Jime", definitions())
-    assert saved == ORDERS[:skip]
-    assert errors[0].startswith(f"{ORDERS[skip]}: Google Sheets no contestó")
-    assert errors[1].startswith("No se intentó guardar: " + ", ".join(ORDERS[skip + 1:]) + ".")
+    saved, errors = app.save_workbench_changes(
+        source, source, source.assign(**{app.STATUS_COLUMN: SECOND}), "Jime", definitions())
+    assert saved == ["001"]
+    assert errors[0].startswith("002: Google Sheets no contestó")
+    assert errors[1].startswith("No se intentó guardar: 003, 004.")
     assert "aligners_snapshot" not in app.st.session_state
+
+
+@pytest.mark.parametrize("op, sheet, column, status", [
+    ("read", LOG, app.STATUS_COLUMN, 503), ("read", MAIN, app.STATUS_COLUMN, 503),
+    ("read", MAIN, "NOMBRE PACIENTE", 503), ("write", MAIN, "NOMBRE PACIENTE", 429)])
+def test_google_failing_before_the_first_write_keeps_what_was_captured(book, op, sheet, column, status):
+    source = table()
+    app.st.session_state["aligners_snapshot"] = "tabla"
+    edited = source.assign(**{column: SECOND})
+    before = [list(row) for row in book.tabs[MAIN]]
+    book.on(op, sheet, error=api_error(status), times=99)
+    outcome = {}
+    saved, errors = app.save_workbench_changes(source, source, edited, "Jime", definitions(), outcome=outcome)
+    assert not saved and outcome["untouched"] and book.tabs[MAIN] == before
+    assert errors[0].startswith("001: Google") and errors[-1].startswith("No se guardó nada; lo que capturaste")
+    assert not any("Vuelve a capturar" in error for error in errors)
+    assert app.st.session_state["aligners_snapshot"] == "tabla"
+    book.rules.clear()
+    assert app.save_workbench_changes(source, source, edited, "Jime", definitions()) == (ORDERS, [])
+
+
+def test_a_write_in_doubt_does_not_say_that_nothing_was_saved(book):
+    source = table()
+    book.on("write", MAIN, error=LOST, after=True)
+    book.on("read", MAIN, error=api_error(503), times=9, skip=1)
+    outcome = {}
+    _, errors = app.save_workbench_changes(
+        source, source, source.assign(**{"NOMBRE PACIENTE": "Ana"}), "Jime", definitions(), outcome=outcome)
+    assert "no se pudo confirmar" in errors[0] and not outcome["untouched"]
 
 
 @pytest.mark.parametrize("op, sheet, skip", [("write", MAIN, 1), ("read", MAIN, 1), ("read", LOG, 0)])
@@ -435,7 +463,7 @@ def test_a_save_never_continues_in_another_sheet(book, action):
     source = table(sheet)
     app.st.session_state["aligners_order_sheet"] = MAIN
     edited = source.assign(**{app.STATUS_COLUMN: SECOND})
-    batch = {"source": {"sheet": sheet, "snapshot": {"definitions": definitions()}}, "rows": source,
+    batch = {"source": {"origin": "🏢 Polanco", "sheet": sheet, "snapshot": {"definitions": definitions()}}, "rows": source,
              "baseline": source, "edited": edited, "changes": app.grid_changes(source, edited, definitions())}
     app.st.session_state["aligners_form_catalogs"] = {}
     untouched = {name: [list(row) for row in rows] for name, rows in book.tabs.items() if name not in (sheet, log)}
@@ -667,7 +695,7 @@ def test_no_save_makes_everyone_wait_for_the_quota(book, monkeypatch, action, op
     """Con la cuota agotada en cualquier paso, el candado de todos se suelta en segundos."""
     source, lock = table(), WatchedLock()
     edited = source.assign(**{app.STATUS_COLUMN: SECOND})
-    batch = {"source": {"sheet": MAIN, "snapshot": {"definitions": definitions()}}, "rows": source,
+    batch = {"source": {"origin": "📋 Seguimiento", "sheet": MAIN, "snapshot": {"definitions": definitions()}}, "rows": source,
              "baseline": source, "edited": edited, "changes": app.grid_changes(source, edited, definitions())}
     save = {"batch": lambda: app.save_workbench_changes(source, source, edited, "Jime", definitions()),
             "general": lambda: app.save_general_changes([batch], "Jime"), "new": create,

@@ -9,6 +9,7 @@ from datetime import datetime
 import pandas as pd
 import streamlit as st
 from dropdown_fields import canonical_vendor, join_values, option_colors, split_values
+from save_guard import uninterrupted
 
 
 HEADER_CSS = """<style>
@@ -130,6 +131,15 @@ def clear_drafts(namespace):
     st.session_state.pop(draft_key(namespace), None)
     key = f"order_detail_version_{namespace}"
     st.session_state[key] = st.session_state.get(key, 0) + 1
+
+
+@uninterrupted
+def save_card(namespace, identifier, delta, save):
+    """Guarda la ficha y suelta su borrador aunque se corte la señal: si no, seguiría «con cambios»."""
+    saved, errors = save()
+    if saved:
+        keep_unsaved(namespace, identifier, delta)
+    return saved, errors
 
 
 def keep_unsaved(namespace, identifier, saved):

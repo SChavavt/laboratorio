@@ -55,6 +55,7 @@ class Book:
         self.calls = []   # (operación, hoja) en orden.
         self.plan = {}    # (operación, hoja) -> pasos: excepción, función(rows) o None (normal).
         self.lose = []    # Operaciones que se aplican pero cuya respuesta se pierde.
+        self.wrote = []   # función(rows): alguien mueve renglones justo después de cada escritura.
 
     def step(self, operation, name):
         self.calls.append((operation, name))
@@ -100,6 +101,8 @@ class Book:
                 if value is not None:
                     line[column - 1] = self.typed(value, params["valueInputOption"])
             shown.append(line[left - 1:left - 1 + len(values)])
+        if self.wrote:
+            self.wrote.pop(0)(rows)
         return self.answer("write", name, {"updatedData": {"values": shown}})
 
     def values_append(self, range_name, params, body):
@@ -387,6 +390,21 @@ def test_the_same_order_never_ends_with_two_open_times(book):
     assert open_stages(book, "002") == ["PULIDO (EN CONFECCIÓN)"]
 
 
+def test_apparatus_changed_during_a_stage_change_reaches_the_new_time(book):
+    """Quien cambia el aparato espera a que el pedido termine de abrir el tiempo de su etapa nueva."""
+    second = threading.Thread(target=lambda: save_batch(book, _002={"APARATO": "HYRAX"}))
+
+    def change_apparatus(_):
+        second.start()
+        second.join(.3)
+
+    book.plan["append", TIEMPOS] = [change_apparatus]
+    assert advance(book, "002", "EN PLANEACIÓN")
+    second.join(5)
+    assert book.find("002")["APARATO"] == "HYRAX"
+    assert [row["APARATO"] for row in book.all("002", TIEMPOS) if not row["FECHA_FIN"]] == ["HYRAX"]
+
+
 @pytest.mark.parametrize("batch", [True, False])
 def test_a_comment_whose_column_was_renamed_is_told_although_the_stage_was_saved(book, batch):
     original = pd.DataFrame([book.find("002")])
@@ -425,6 +443,13 @@ def test_an_absurd_date_only_leaves_its_own_order_without_time(value, expected):
     import alineadores_pg
     assert app.parse_start_datetime(value, "") == expected
     assert alineadores_pg.parse_start_datetime(value, "") == expected
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("2026-12-20T16:00:00Z", datetime(2026, 12, 20, 10)), ("2026-12-20T10:00:00-06:00", datetime(2026, 12, 20, 10)),
+    ("9999-12-31", None), ("20 diciembre 2026", datetime(2026, 12, 20))])
+def test_a_shipment_date_with_time_zone_never_stops_the_table(value, expected):
+    assert app.parse_spanish_datetime(value) == expected
 
 
 @pytest.mark.parametrize("title", ["FECHA_FIN ", "Fecha_fin"])
@@ -637,6 +662,65 @@ def test_rows_inserted_while_creating_an_order_never_erase_another(book, new_ord
     assert "24122026-001" in at.success[0].value
 
 
+def insert_blank(rows):
+    rows.insert(2, [""] * len(HEADERS))
+
+
+@pytest.mark.parametrize("second", [insert_blank, delete_first_order])
+def test_rows_moved_twice_while_creating_an_order_never_erase_another(book, new_order, second):
+    everyone = [row[0] for row in book.rows[ESTATUS][2:]]
+    # Al guardar el alta alguien inserta un renglón y, antes de que se corrija, lo mueve otra vez.
+    book.plan["write", ESTATUS] = [insert_blank]
+    book.wrote = [second]
+    new_order()
+    after = [row[0] for row in book.rows[ESTATUS][2:] if any(row)]
+    assert sorted(after) == sorted([*everyone, "24122026-001"])
+    assert patients(book) == {**{folio: f"Paciente {folio}" for folio in everyone}, "24122026-001": "Nuevo"}
+
+
+def test_orders_lost_while_rows_keep_moving_are_named(book, new_order):
+    # La segunda vez se mueven después de releer: ya no se puede devolver, pero se dice cuál falta.
+    book.plan["write", ESTATUS] = [insert_blank, insert_blank]
+    at = new_order()
+    lost = {"001", "002", "003", "004"} - set(patients(book))
+    text = " ".join(item.value for item in [*at.success, *at.error])
+    assert lost and all(folio in text for folio in lost)
+
+
+@pytest.mark.parametrize("failure", [api_error(503), requests.exceptions.ConnectionError("corte")])
+def test_correction_that_fails_once_still_returns_the_covered_order(book, new_order, failure):
+    before = patients(book)
+    book.plan["write", ESTATUS] = [insert_blank, failure]
+    at = new_order()
+    assert patients(book) == {**before, "24122026-001": "Nuevo"} and "24122026-001" in at.success[0].value
+
+
+def test_second_press_names_the_order_that_the_unconfirmed_one_covered(book, new_order):
+    book.plan["write", ESTATUS] = [insert_blank]
+    book.lose = [("write", ESTATUS)]
+    book.plan["read", ESTATUS] = [None, requests.exceptions.ConnectionError("corte")]
+    at = new_order()
+    assert "no se pudo confirmar" in at.error[0].value and "004" not in patients(book)
+    at = new_order(at=at)
+    assert "24122026-001" in at.success[0].value and "Ya no encuentro 004" in at.success[0].value
+
+
+@pytest.mark.parametrize("folio, name", [("001", "001 de Paciente 004"), ("", "Paciente 004")])
+def test_covered_order_without_its_own_folio_is_named_by_its_patient(book, new_order, folio, name):
+    book.rows[ESTATUS][5][0] = folio  # Capturado a mano: repetido o todavía sin folio.
+    book.plan["write", ESTATUS] = [insert_blank]
+    at = new_order()
+    assert "Paciente 004" not in [row[4] for row in book.rows[ESTATUS][2:]]
+    assert f"Ya no encuentro {name}" in at.success[0].value
+
+
+def test_order_that_may_be_covered_is_named_although_the_sheet_cannot_be_read(book, new_order):
+    book.plan["write", ESTATUS] = [insert_blank]
+    book.plan["read", ESTATUS] = [None, *[api_error(503)] * 9]
+    at = new_order()
+    assert "sobre todo 004" in at.success[0].value
+
+
 def test_order_erased_that_cannot_be_returned_is_named(book, new_order):
     book.rows[ESTATUS].insert(4, [""] * len(HEADERS))
     # Borran el renglón vacío y ordenan al revés: ya no se sabe quién quedó debajo.
@@ -667,6 +751,23 @@ def test_an_order_google_applies_late_never_erases_the_next_one(book, gap):
     row, folio, _ = app.append_estatus_row({**values, "NOMBRE PACIENTE": "Ana"}, pending=pending)
     assert (row, folio) == (late[0], "24122026-001")
     assert {"Ana", "Beto"} <= set(patients(book).values())
+
+
+def test_retry_keeps_its_own_row_although_another_is_emptied_above(book):
+    """Google todavía puede aplicar la primera escritura: en otro renglón quedaría dos veces."""
+    late = []
+
+    def hold(rows):
+        late.append(len(rows) + 1)
+        raise requests.exceptions.ReadTimeout("Google no contestó a tiempo")
+
+    values = {"APARATO": "MSE", "STATUS": "ORDEN RECIBIDA", "NOMBRE PACIENTE": "Ana"}
+    book.plan["write", ESTATUS] = [hold]
+    pending = {}
+    with pytest.raises(google_access.UnconfirmedWrite):
+        app.append_estatus_row(dict(values), pending=pending)
+    book.rows[ESTATUS][3] = [""] * len(HEADERS)
+    assert app.append_estatus_row(dict(values), pending=pending)[0] == late[0]
 
 
 def test_order_repeated_after_midnight_is_still_the_same(book, monkeypatch):
@@ -915,6 +1016,16 @@ def test_table_names_the_missing_title_instead_of_looking_empty(book, page, colu
     at = page()
     assert not at.exception
     assert any(column in error.value and "título" in error.value for error in at.error)
+    assert not any("No hay pedidos activos" in info.value for info in at.info)
+
+
+@pytest.mark.parametrize("column", [ID, "STATUS"])
+def test_table_names_the_repeated_title(book, page, column):
+    book.rows[ESTATUS] = [["", *row] for row in book.rows[ESTATUS]]
+    book.rows[ESTATUS][1][0] = column
+    at = page()
+    assert not at.exception
+    assert any(f"Está repetido el título {column}" in error.value for error in at.error)
     assert not any("No hay pedidos activos" in info.value for info in at.info)
 
 

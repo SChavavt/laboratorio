@@ -19,8 +19,8 @@ from urllib.parse import quote
 
 import gspread
 import pandas as pd
-from google_access import (EXTRA_TIMEOUT, RowChanged, TabMissing, UnconfirmedWrite, confirmed_request, extra_request,
-                           forget_tabs, give_back, google_error_text, is_google_sheets_rate_limit_error,
+from google_access import (EXTRA_TIMEOUT, RowChanged, TabMissing, UnconfirmedWrite, confirmed_request,
+                           drop_apostrophes, extra_request, forget_tabs, give_back, google_error_text, is_google_sheets_rate_limit_error,
                            limit_client, open_workbook, run_gsheets_request, send_cells, write_row)
 from order_identifiers import identifier_resolver, matches_identifier
 from page_errors import show_load_error
@@ -822,7 +822,8 @@ def parse_spanish_datetime(value: Any) -> datetime | None:
     parsed = parse_datetime_text(text, dayfirst=True)
     if pd.isna(parsed):
         return None
-    return parsed.to_pydatetime().replace(second=0, microsecond=0)
+    moment = plausible_start(parsed.to_pydatetime())
+    return moment and moment.replace(second=0, microsecond=0)
 
 
 def format_sheet_date(value: date) -> str:
@@ -3543,17 +3544,27 @@ def give_back_covered_order(
     """
 
     moved = f"Alguien movió renglones en la hoja mientras se guardaba {folio}."
-    try:
-        present = {row_cell(row, id_position) for row in run_gsheets_request(worksheet.get_all_values)[2:]} - {""}
-    except Exception:
-        return False, f"{moved} Revisa en Google Sheets que no falte ningún pedido."
     before = [row_cell(row, id_position) for row in values[2:]]
-    missing = [one for one in before if one and one not in present]
-    if not missing:
-        return False, ""  # Se ordenaron los renglones: el alta no tapó a nadie.
     # El tapado iba justo después del que ahora quedó arriba del alta, o antes del que quedó abajo.
     beside = [*(before[before.index(above) + 1:][:1] if above and above in before else []),
               *(before[:before.index(below)][-1:] if below and below in before else [])]
+    try:
+        fresh = run_gsheets_request(worksheet.get_all_values)
+        present = [row_cell(row, id_position) for row in fresh[2:]]
+    except Exception:
+        near = next(filter(None, beside), "")
+        return False, f"{moved} Revisa en Google Sheets que no falte ningún pedido{near and f', sobre todo {near}'}."
+    if folio in present:  # Pudieron mover renglones otra vez: se corrige donde está el alta ahora.
+        row_number = present.index(folio) + 3
+    missing = [one for one in before if one and one not in present]
+    if not missing:
+        # Un folio repetido o sin capturar no se nota por el folio: se cuenta con su paciente.
+        patient = get_header_position(values[1], "NOMBRE PACIENTE") or 0
+        gone = list((Counter((row_cell(row, id_position), row_cell(row, patient)) for row in values[2:])
+                     - Counter((row_cell(row, id_position), row_cell(row, patient)) for row in fresh[2:])))
+        names = ", ".join(" de ".join(filter(None, one)) for one in gone if any(one))
+        # Vacío: sólo se ordenaron los renglones y el alta no tapó a nadie.
+        return False, names and f"{moved} Ya no encuentro {names}; revísalo en Google Sheets."
     covered = next((one for one in beside if one in missing), "")
     if not covered:
         return False, f"{moved} Ya no encuentro {', '.join(missing)}; revísalo en Google Sheets."
@@ -3588,14 +3599,20 @@ def append_estatus_row(
                      if pending.get("id") and row_cell(row, id_position) == pending["id"]
                      and row_cell(row, stamp_position) == pending["stamp"]), 0)
 
+    def lost_folios(known: list[str], rows: list[list[str]]) -> str:
+        now = {row_cell(row, id_position) for row in rows[2:]}
+        return ", ".join(one for one in known if one and one not in now)
+
     if row_number := saved_row(values):
-        return row_number, pending["id"], ""
+        gone = lost_folios(pending.get("folios", []), values)
+        return row_number, pending["id"], gone and f"Ya no encuentro {gone}; revísalo en Google Sheets."
 
     # El renglón y el folio de un alta sin confirmar no se dan a otra: si Google la aplica tarde, la taparía.
     used_ids = {row_cell(row, id_position) for row in values[2:]} | set(reserved_ids)
     held = {row: one for row, (one, until) in unconfirmed_orders.items()
             if until > time.monotonic() and one not in {pending.get("id"), *used_ids}}
     used_ids.update(held.values())
+    mine = next((row for row, (one, _) in unconfirmed_orders.items() if one == pending.get("id")), 0)
     folio = clean_cell(row_dict.get(ID_COLUMN, "")).strip()
     if not folio:
         folio = pending.get("id", "")
@@ -3616,7 +3633,12 @@ def append_estatus_row(
         nonlocal values, row_number, beside
         if row_number:  # Tras una espera, el renglón libre pudo ocuparse.
             values = worksheet.get_all_values()
-        row_number = find_first_available_estatus_row(values, headers, held)
+            gone = lost_folios(pending["folios"], values)
+            if warning and (gone or any(folio == row_cell(row, id_position) for row in values[2:])):
+                raise RowChanged(f"{warning} Los renglones se siguen moviendo: revisa también {gone or folio}.")
+        else:
+            pending["folios"] = [row_cell(row, id_position) for row in values[2:]]
+        row_number = find_first_available_estatus_row(values, headers, {*held, *range(mine)})
         # Los folios de arriba y de abajo viajan sin tocarse: si vuelve otro, alguien movió renglones.
         beside = {row: folio_at(values, row) for row in (row_number - 1, row_number + 1)
                   if row < row_number or row <= len(values)}
@@ -3664,6 +3686,11 @@ def append_estatus_row(
     else:
         raise RowChanged(f"Los renglones de la hoja se están moviendo y {folio} no se guardó. Vuelve a intentar.")
 
+    if landed and not seen:
+        row_number, moved = drop_apostrophes(
+            worksheet, row_number, cells, {position: landed(row_number, position) for position in cells},
+            key={id_position: folio}, values=values, first_row=3)
+        warning = warning or moved
     apply_estatus_row_styles(worksheet, headers, row_number, row_dict)
     return row_number, folio, warning
 
@@ -7023,6 +7050,9 @@ def _save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, change
                                        expected_values=expected, outcome=outcome, styles=styles):
                 outcome.setdefault("error", "no se pudo guardar el cambio de etapa.")
             return outcome
+        return one_stage_at_a_time(save_fields)(identifier=identifier, delta=delta, row=row, expected=expected)
+
+    def save_fields(*, identifier: str, delta: dict[str, Any], row: pd.Series, expected: dict[str, Any]) -> dict[str, Any]:
         # Se lee antes de escribir el aparato para no dejar su plazo a medias.
         tiempos_values = read_tiempos_values() if APARATO_COLUMN in delta else None
         result = update_row_by_columna_1(identifier, delta, expected_values=expected, styles=styles)
@@ -7315,9 +7345,9 @@ def render_workbench_order_editor(row: pd.Series, current_user: str) -> None:
         target = st.session_state.get(order_detail.draft_key("apparatus"), {}).get(str(row[ID_COLUMN]), {}).get("manual_targets", {}).get(STATUS_COLUMN)
         if target and delta.get(STATUS_COLUMN) == target:
             edited.attrs["manualStageTargets"] = {str(row[ID_COLUMN]): target}
-        saved, errors = save_workbench_changes(original, edited, current_user, select_catalog=catalog)
+        saved, errors = order_detail.save_card("apparatus", str(row[ID_COLUMN]), delta, lambda: save_workbench_changes(
+            original, edited, current_user, select_catalog=catalog))
         if saved:
-            order_detail.keep_unsaved("apparatus", str(row[ID_COLUMN]), delta)
             st.session_state["workbench_selected_ids"] = list(dict.fromkeys(
                 [*st.session_state.get("workbench_selected_ids", []), *saved]))
             st.session_state["workbench_scroll_to_id"] = saved[0]
@@ -7693,6 +7723,8 @@ def render_workbench(current_user: str) -> None:
                     "activity_order_version": ACTIVITY_ORDER_VERSION,
                     "repeated_folios": {folio for folio, times in Counter(
                         clean_cell(value).strip() for value in order_ids).items() if folio and times > 1},
+                    # ensure_unique_column_names numera los repetidos: «STATUS_2».
+                    "repeated_titles": [column for column in (ID_COLUMN, STATUS_COLUMN) if f"{column}_2" in estatus],
                     "sent_statuses": WORKBENCH_SENT_STATUSES}
         st.session_state["workbench_snapshot"] = snapshot
     if snapshot.get("activity_order_version") != ACTIVITY_ORDER_VERSION:
@@ -7748,7 +7780,10 @@ def render_workbench(current_user: str) -> None:
     st.session_state["workbench_signal_filter_previous"] = signal
     st.caption("Selecciona una tarjeta para filtrar · Verde: menos del 80% del plazo · Amarillo: 80–99% · Rojo: plazo agotado · Gris: sin datos suficientes · Pausa: archivo temporal. "
                "Se conservan los plazos hábiles de lunes a viernes y las alertas especiales de pagos.")
-    if table.empty:
+    if repeated := snapshot.get("repeated_titles"):
+        st.error(f"Está repetido el título {' y '.join(repeated)} en la fila 2 de {SHEET_ESTATUS}, por eso los pedidos "
+                 "no aparecen bien. Corrígelo en Google Sheets y pulsa Actualizar datos.")
+    elif table.empty:
         columns = list(read_sheet_df(SHEET_ESTATUS).columns)
         missing = [column for column in (ID_COLUMN, STATUS_COLUMN) if not get_header_position(columns, column)]
         if missing and columns:
@@ -8009,6 +8044,8 @@ def render_workbench_tabs(current_user: str) -> None:
             st.session_state["workbench_active_tab"] = label
             # Aquí y no sólo en main(): los clics de una pestaña no pasan por ahí.
             try:
+                if "workbench_snapshot" not in st.session_state:  # Con la tabla abierta, un error la cerraría.
+                    ensure_tiempos_headers()
                 if label == "📋 Seguimiento":
                     render_workbench(current_user)
                 else:
@@ -8586,7 +8623,6 @@ def render_selected_workspace(selected_view: str, current_user: str) -> None:
         guias_pg.render_embedded_workspace(current_user)
         return
 
-    ensure_tiempos_headers()
     refresh_dynamic_process_catalog()
     render_workbench_tabs(current_user)
 

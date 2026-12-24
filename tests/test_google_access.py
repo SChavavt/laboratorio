@@ -135,7 +135,7 @@ def test_lost_reply_when_rows_moved_corrects_the_other_order():
     assert "003" in warning
 
 
-@pytest.mark.parametrize("second_write", [None, api_error(429)])
+@pytest.mark.parametrize("second_write", [None, api_error(400)])
 def test_apostrophe_never_stays_visible_in_a_text_cell(second_write):
     """En una celda con formato de texto Google guarda el apóstrofo como una letra más."""
     book = Book(ROWS)
@@ -147,6 +147,30 @@ def test_apostrophe_never_stays_visible_in_a_text_cell(second_write):
     book.writes = 0
     assert save(book, {2: "OTRO", 3: "'5/8"}) == (4, "")
     assert book.rows[3] == ["002", "OTRO", "5/8"] and book.writes == 1
+
+
+@pytest.mark.parametrize("move", [lambda rows: rows.pop(2), lambda rows: rows.insert(2, ["000", "Z", "Cero"])])
+def test_the_write_that_removes_the_apostrophe_also_checks_the_order(move):
+    book = Book(ROWS)
+    book.text_columns = {3}
+    book.before = [lambda rows: None, move]
+    row_number, warning = save(book, {2: "NUEVO", 3: "'Falta 1 pieza"})
+    found = {row[0]: row[1:] for row in book.rows[2:]}
+    assert found["002"] == ["NUEVO", "Falta 1 pieza"] and book.rows[row_number - 1][0] == "002"
+    others = {row[0]: row[1:] for row in ROWS[2:] if row[0] != "002"}
+    assert {folio: found[folio] for folio in others if folio in found} == {
+        folio: values for folio, values in others.items() if folio in found}
+    assert "002" in warning and "revisa los dos" in warning
+
+
+def test_a_new_order_that_covered_another_is_corrected_even_if_the_first_try_fails():
+    """El alta escribe hasta el folio: el renglón tapado se busca por el folio nuevo."""
+    book = Book(ROWS)
+    cells = {1: "009", 2: "ALTA", 3: "Nuevo"}
+    book.rows[4] = ["009", "ALTA", "Nuevo"]
+    book.before = [api_error(503)]
+    access.give_back(Tab(book), 5, cells, {1: "003"}, ROWS, 3, "009")
+    assert book.rows[4] == ["003", "C", "Tres"]
 
 
 def test_change_that_lands_on_a_blank_row_is_cleared():

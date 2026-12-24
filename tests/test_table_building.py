@@ -53,6 +53,8 @@ def test_aligners_screen_reads_each_log_date_once(monkeypatch, dates_read):
     monkeypatch.setattr(align, "read_process_definitions", definitions)
     monkeypatch.setattr(align, "read_orders_df", lambda *_: orders)
     monkeypatch.setattr(align, "read_times_df", lambda *_: times)
+    monkeypatch.setattr(align, "ensure_times_headers", lambda: None)
+    monkeypatch.setattr(align, "order_titles_problem", lambda _: "")
     monkeypatch.setattr(align.st, "session_state", {})
     snapshot = align.get_snapshot("Jime")
     assert len(dates_read) == ORDERS * LOG_DATES

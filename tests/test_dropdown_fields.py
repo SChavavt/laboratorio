@@ -158,14 +158,17 @@ console.log(JSON.stringify(edit('DETALLE COMENTARIOS', 'Nota mía')));
                                  'DETALLE COMENTARIOS': 'Nota mía'})]
 
 
-@pytest.mark.parametrize('id_column,build', [
+GRIDS = [
     ('Columna 1', lambda grid: apparatus_grid.build_grid_options(
         grid, editable={'DETALLE COMENTARIOS'}, automatic=set(), stage_options={}, select_options={},
         date_values={}, datetime_columns=set(), palettes={}, time_zone='America/Mexico_City')),
     ('No. Orden', lambda grid: aligners_grid.build_aligners_grid_options(
         grid, editable={'DETALLE COMENTARIOS'}, automatic=set(), stage_options={}, select_options={},
         date_values={}, palettes={}, time_zone='America/Mexico_City')),
-])
+]
+
+
+@pytest.mark.parametrize('id_column,build', GRIDS)
 def test_comments_keep_their_lines_and_count_when_leaving_the_table(id_column, build):
     grid = pd.DataFrame([{'SELECCIONAR': False, id_column: '001', 'DETALLE COMENTARIOS': 'Uno\nDos'}])
     options = interactions.configure_selection(build(grid), grid, id_column)
@@ -175,16 +178,15 @@ def test_comments_keep_their_lines_and_count_when_leaving_the_table(id_column, b
     assert column['cellEditorParams']['maxLength'] == 50_000
     # Al tocar fuera de la tabla se confirma lo escrito, sólo si sigue abierta esa misma celda.
     stops = run_js('''
-let leave; const window = {addEventListener: (name, fn) => { leave = fn; }};
-const started = eval('(' + data.started + ')'); let open = 'DETALLE COMENTARIOS', stops = 0;
-const start = editor => started({rowIndex: 3, column: {getColId: () => 'DETALLE COMENTARIOS'}, colDef: {cellEditor: editor},
-    api: {getEditingCells: () => [{rowIndex: 3, colId: open}], stopEditing: () => stops++}});
-start(undefined); const plain = Boolean(leave);
-start('agLargeTextCellEditor'); leave(); const comment = stops;
-open = 'FECHA'; leave();
-console.log(JSON.stringify([plain, comment, stops]));
+let leave, text = 'Uno', stops = 0, open = true;
+const window = {addEventListener: (name, fn) => { leave = fn; }, removeEventListener() {}}, node = {}, column = {};
+const same = cell => open && cell.rowNodes[0] === node && cell.columns[0] === column;
+eval('(' + data.started + ')')({node, column, value: 'Uno', api: {stopEditing: () => stops++,
+    getCellEditorInstances: cell => same(cell) ? [{getValue: () => text}] : []}});
+const count = () => { leave(); return stops; };
+console.log(JSON.stringify([count(), (text = 'Uno y dos', count()), (open = false, count())]));
 ''', started=javascript(options['onCellEditingStarted']))
-    assert stops == [False, 1, 1]
+    assert stops == [0, 1, 1]
 
 
 FAKE_DOM = '''
@@ -197,7 +199,13 @@ class Element {
  focus() {}
 }
 const document = {createElement: tag => new Element(tag)};
+const window = {listeners: {}, addEventListener(name, fn) { this.listeners[name] = fn; },
+ removeEventListener(name) { delete this.listeners[name]; }};
 '''
+APPARATUS_DOM = FAKE_DOM.replace('class Element {', '''class Element {
+ append(...children) { this.children.push(...children); }
+ querySelector(name) { return this.children.find(child => '.' + child.className === name); }
+ get dataset() { return this.data ||= {}; }''')
 
 
 def test_status_submenu_navigates_without_saving_and_marks_only_manual_choices():
@@ -312,10 +320,7 @@ console.log(JSON.stringify(writes));
 
 
 def test_apparatus_list_changes_nothing_until_chosen_and_keeps_unlisted_apparatus():
-    result = run_js(FAKE_DOM.replace('class Element {', '''class Element {
- append(...children) { this.children.push(...children); }
- querySelector(name) { return this.children.find(child => '.' + child.className === name); }
- get dataset() { return this.data ||= {}; }''') + '''
+    result = run_js(APPARATUS_DOM + '''
 const Editor = eval('(' + data.editor + ')');
 const open = value => { const editor = new Editor(); editor.init({value, context: {apparatusOptions: ['MSE', 'TIGER', 'LEONE']},
     stopEditing() {}}); return editor; };
@@ -329,6 +334,61 @@ console.log(JSON.stringify({looked, more: more.getValue(), less: less.getValue()
     assert result['looked'] == ['LEONE + APARATO ESPECIAL', 'LEONE + MSE', '']
     assert result['more'] == 'MSE + LEONE + APARATO ESPECIAL'
     assert result['less'] == 'LEONE'
+
+
+def test_what_was_chosen_without_apply_is_kept_when_pressing_outside_the_table():
+    """Guardar cambios está fuera de la tabla: el cuadro abierto se perdía al volver a crearla."""
+    grid = pd.DataFrame([{'SELECCIONAR': False, 'Columna 1': '001', 'DETALLE COMENTARIOS': ''}])
+    options = interactions.configure_selection(GRIDS[0][1](grid), grid, 'Columna 1')
+    result = run_js(APPARATUS_DOM + '''
+const [DateEditor, Apparatus, Options, started] = data.codes.map(code => eval('(' + code + ')'));
+const files = {multiple: true, values: ['STLs', 'TOMO'], labels: {}, colors: {}, aliases: {}};
+const open = (Editor, value, choose) => {
+ let editor = new Editor(), closed = 0;
+ const params = {value, initialValues: {}, colDef: {field: 'files', headerName: 'Fecha'}, node: {}, column: {},
+  context: {dropdowns: {files}, apparatusOptions: ['MSE', 'TIGER']}, stopEditing: () => closed++,
+  api: {getCellEditorInstances: () => editor ? [editor] : [], stopEditing: () => closed++}};
+ editor.init(params); started(params);
+ if (choose) choose(editor);
+ window.listeners.blur();
+ const seen = {closed, value: editor.getValue()};
+ editor = null; window.listeners.blur();  // Ya cerrado, deja de escuchar.
+ return {...seen, listening: Boolean(window.listeners.blur)};
+};
+const type = value => editor => { editor.date.value = value; editor.date.checkValidity = () => true; editor.date.listeners.input(); };
+console.log(JSON.stringify({
+ date: open(DateEditor, '', type('2026-12-28')), empty: open(DateEditor, null, type('')),
+ apparatus: open(Apparatus, 'MSE', editor => editor.options.find(option => option.dataset.option === 'TIGER')
+  .listeners.click({preventDefault() {}})),
+ options: open(Options, 'STLs', editor => editor.list.children[1].listeners.click()),
+ untouched: open(Options, 'STLs,TOMO')}));
+''', codes=[javascript(js) for js in (apparatus_grid.date_editor(), apparatus_grid.apparatus_editor(),
+                                       dropdown.dropdown_js('editor'), options['onCellEditingStarted'])])
+    assert {name: (seen['closed'], seen['value']) for name, seen in result.items()} == {
+        'date': (1, '2026/12/28'), 'empty': (0, ''), 'apparatus': (1, 'MSE + TIGER'),
+        'options': (1, 'STLs, TOMO'), 'untouched': (0, 'STLs,TOMO')}  # Sin elegir nada sigue abierto y sin cambios.
+    assert not any(seen['listening'] for seen in result.values())
+
+
+@pytest.mark.parametrize('width, fixed', [
+    (0, 'SELECCIONAR|ORIGEN|No. Orden|SEMÁFORO|STATUS'), (350, 'SELECCIONAR|No. Orden'),
+    (660, 'SELECCIONAR|ORIGEN|No. Orden'), (800, 'SELECCIONAR|ORIGEN|No. Orden|SEMÁFORO|STATUS')])
+def test_fixed_columns_always_leave_room_to_scroll_the_others(width, fixed):
+    result = run_js('''
+const document = {documentElement: {clientWidth: data.width}};
+const sizes = {SELECCIONAR: 62, ORIGEN: 121, 'No. Orden': 96, 'SEMÁFORO': 116, STATUS: 184};
+const columns = Object.entries(sizes).map(([id, size]) => (
+ {pinned: 'left', getColId: () => id, getActualWidth: () => size, getPinned() { return this.pinned; }}));
+const api = {getAllDisplayedColumns: () => columns, getColumn: id => columns.find(column => column.getColId() === id),
+ applyColumnState: ({state}) => state.forEach(({colId, pinned}) => { api.getColumn(colId).pinned = pinned; })};
+const context = {}, fit = eval('(' + data.fit + ')');
+fit({api, context}); fit({api, context});  // Girar el celular vuelve a llamarla.
+console.log(JSON.stringify(columns.filter(column => column.pinned).map(column => column.getColId())));
+''', width=width, fit=javascript(interactions.PIN_WHAT_FITS))
+    assert result == fixed.split('|')
+    for id_column, build in GRIDS:
+        options = build(pd.DataFrame([{'SELECCIONAR': False, id_column: '001', 'DETALLE COMENTARIOS': ''}]))
+        assert options['onGridSizeChanged'] is options['onColumnResized'] is interactions.PIN_WHAT_FITS
 
 
 def test_multiselect_editor_keeps_checked_options_until_apply_and_can_cancel():

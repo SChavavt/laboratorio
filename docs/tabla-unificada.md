@@ -274,6 +274,10 @@ automáticamente. Sólo **Folio** y **Semáforo** son columnas fijas de consulta
 casilla **Abrir** es únicamente un control); todas las demás columnas provenientes
 de Sheets se pueden corregir. Las columnas automáticas se pueden ocultar en grupo.
 
+Si las columnas que no se mueven dejan menos de 100 píxeles para recorrer las
+demás (celular, laptop), la tabla suelta algunas: **Abrir** y el folio siempre
+quedan a la vista. Pasa igual en Alineadores.
+
 Las columnas no fijas se pueden arrastrar desde su encabezado. **Guardar orden**
 se activa después de mover una columna y persiste el acomodo por usuario en
 `PREFERENCIAS APP`, dentro del mismo archivo de Google Sheets configurado para
@@ -429,6 +433,9 @@ la próxima fecha y la entrega estimada junto al semáforo.
   pedido cuando el lote ya empezó, sólo ese se rechaza y los demás se guardan.
 - Un pedido sólo avanza desde la etapa que se ve en pantalla. Con una pantalla
   vieja se avisa qué columna cambió, en vez de regresar la etapa.
+- Una fecha, un aparato, una lista o un comentario ya elegidos cuentan aunque se
+  pulse **Guardar cambios** sin **Aplicar**. Antes de cambiar de pestaña sí hay
+  que terminar la celda con Enter.
 - Si Google falla a la mitad, el lote se detiene. El aviso dice qué se guardó,
   qué falló y qué **no se intentó guardar**; esos cambios se capturan otra vez.
 - Si Google sólo pide esperar porque hubo demasiadas consultas en un minuto, el
