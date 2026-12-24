@@ -12,7 +12,6 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from typing import Any
 
-import boto3
 import gspread
 import pandas as pd
 from google_access import (EXTRA_TIMEOUT, RowChanged, UnconfirmedWrite, confirmed_request, extra_request,
@@ -2959,12 +2958,12 @@ def ensure_tiempos_headers() -> None:
         clear_sheet_data_cache()
 
 
-def read_tiempos_values() -> list[list[str]]:
+def read_tiempos_values(retries: int = TIEMPOS_RETRIES) -> list[list[str]]:
     """Lee TIEMPOS_APARATOS sin caché para escribir en ella; falla si no se puede seguir un tiempo."""
 
     ensure_tiempos_headers()
     worksheet = get_worksheet(SHEET_TIEMPOS)
-    values = run_gsheets_request(lambda: worksheet.get_all_values(), retries=TIEMPOS_RETRIES)
+    values = run_gsheets_request(lambda: worksheet.get_all_values(), retries=retries)
     headers = canonical_tiempos_headers(values[0]) if values else []
     missing = [column for column in TIEMPOS_REQUIRED_COLUMNS if column not in headers]
     if missing:
@@ -3656,12 +3655,12 @@ def find_tiempo_maximo_horas(apparatus: str, status: str) -> str:
     return "" if return_value is None else f"{return_value:g}"
 
 def close_previous_active_time(
-    identifier: str, values: list[list[str]], *, next_status: str = "", comment: str = ""
+    identifier: str, values: list[list[str]], *, next_status: str = "", comment: str = "", files_url: str = ""
 ) -> bool:
     """Cierra todos los registros abiertos de un folio en TIEMPOS_APARATOS.
 
     Con ``next_status`` y ``comment`` el cierre también deja escrito el paso a
-    una etapa que no abre otro tiempo.
+    una etapa que no abre otro tiempo; ``files_url``, los archivos de planeación.
     """
 
     end_dt = app_now()
@@ -3677,6 +3676,8 @@ def close_previous_active_time(
             changes["STATUS_SIGUIENTE"] = next_status
             changes["COMENTARIOS_CAMBIO"] = "\n".join(
                 filter(None, (clean_cell(row.get("COMENTARIOS_CAMBIO", "")).strip(), comment)))
+        if files_url:
+            changes["ARCHIVOS_ESTEFANO_URL"] = files_url
         write_tiempo_row(values, row_number, changes)
     return bool(rows)
 
@@ -3690,6 +3691,7 @@ def register_status_change(
     previous_identifier: str | None = None,
     change_comment: str = "",
     values: list[list[str]] | None = None,
+    files_url: str = "",
 ) -> None:
     """Registra el cambio de STATUS y abre un nuevo tiempo activo.
 
@@ -3718,7 +3720,8 @@ def register_status_change(
         closed = close_previous_active_time(
             previous_identifier or identifier, values,
             next_status=new_status if is_survey else "",
-            comment=f"{combined_comment}\nRegistró {current_user}, {now:%Y-%m-%d %H:%M:%S}")
+            comment=f"{combined_comment}\nRegistró {current_user}, {now:%Y-%m-%d %H:%M:%S}",
+            files_url=files_url)
         if is_terminal and (closed or not is_survey):
             return
 
@@ -3753,6 +3756,7 @@ def register_status_change(
             + (f"\nRegistró {current_user}, {now:%Y-%m-%d %H:%M:%S}" if is_terminal else ""),
             "FECHA_REGISTRO_LOG": now.strftime("%Y-%m-%d %H:%M:%S"),
             **get_payment_defaults(new_status),
+            "ARCHIVOS_ESTEFANO_URL": files_url,
         }
         worksheet = get_worksheet(SHEET_TIEMPOS)
 
@@ -5170,6 +5174,7 @@ def advance_case_status(
     from_sent_archive: bool = False,
     manual_stage: bool = False,
     outcome: dict[str, Any] | None = None,
+    files_url: str = "",
 ) -> bool:
     """Actualiza STATUS en ESTATUS y registra cierre/apertura en TIEMPOS.
 
@@ -5269,6 +5274,7 @@ def advance_case_status(
             new_status=new_status,
             change_comment=comment,
             values=tiempos_values,
+            files_url=files_url,
         )
     except Exception as exc:
         reset_workbench()
@@ -5303,83 +5309,87 @@ def get_aws_secret_value(key: str, default: Any = "") -> Any:
     return default
 
 
-def upload_estefano_files_to_s3(identifier: str, uploaded_files: list[Any]) -> list[str]:
-    """Sube archivos de Estefano a S3 y devuelve URLs públicas configuradas o S3 keys."""
+def upload_order_files(folder: str, identifier: str, uploaded_files: list[Any]) -> list[str]:
+    """Sube archivos del pedido a S3 y devuelve URLs públicas configuradas o S3 keys."""
 
-    if not uploaded_files:
-        return []
-
-    aws_access_key_id = get_aws_secret_value("aws_access_key_id")
-    aws_secret_access_key = get_aws_secret_value("aws_secret_access_key")
-    aws_region = get_aws_secret_value("aws_region")
-    bucket_name = get_aws_secret_value("s3_bucket_name")
-    if not all([aws_access_key_id, aws_secret_access_key, aws_region, bucket_name]):
-        raise ValueError("Faltan credenciales/configuración de S3 en st.secrets.")
-
-    s3_client = boto3.client(
-        "s3",
-        aws_access_key_id=aws_access_key_id,
-        aws_secret_access_key=aws_secret_access_key,
-        region_name=aws_region,
-    )
+    store = case_invoices.get_store()
     safe_identifier = clean_cell(identifier).strip().replace("/", "_") or "sin_identificador"
     timestamp = app_now().strftime("%Y%m%d_%H%M%S")
-    uploaded_locations: list[str] = []
     public_urls_setting = get_aws_secret_value("s3_public_urls", False)
     use_public_urls = str(public_urls_setting).strip().lower() in {"1", "true", "yes", "sí", "si"}
-
+    base_url = (f"https://{store.bucket}.s3.{get_aws_secret_value('aws_region')}.amazonaws.com/"
+                if use_public_urls else "")
+    uploaded_locations: list[str] = []
     for uploaded_file in uploaded_files:
         original_name = PurePosixPath(uploaded_file.name).name
-        key = f"estefano/{safe_identifier}/{timestamp}_{original_name}"
-        s3_client.put_object(
-            Bucket=bucket_name,
+        key = f"{folder}/{safe_identifier}/{timestamp}_{original_name}"
+        store.client.put_object(
+            Bucket=store.bucket,
             Key=key,
             Body=uploaded_file.getvalue(),
             ContentType=getattr(uploaded_file, "type", None) or "application/octet-stream",
         )
-        if use_public_urls:
-            uploaded_locations.append(f"https://{bucket_name}.s3.{aws_region}.amazonaws.com/{key}")
-        else:
-            uploaded_locations.append(key)
-
+        uploaded_locations.append(f"{base_url}{key}")
     return uploaded_locations
 
 
-def upload_payment_receipt_to_s3(identifier: str, uploaded_file: Any) -> str:
-    """Sube un comprobante de pago a S3 y devuelve una URL pública configurada o S3 key."""
+def upload_error_text(exc: Exception) -> str:
+    """Por qué no se subió un archivo; ni la pantalla ni el registro llevan la respuesta de AWS."""
 
-    if uploaded_file is None:
-        return ""
+    logging.getLogger("laboratorio").warning("Subida de archivo fallida (%s)", type(exc).__name__)
+    if isinstance(exc, case_invoices.StorageConfigurationError):
+        return "Falta configurar el almacenamiento de archivos; avisa a quien da soporte."
+    return (f"El almacenamiento de archivos no aceptó la subida ({type(exc).__name__}). Vuelve a intentar "
+            "en un momento; si se repite, avisa a quien da soporte.")
 
-    aws_access_key_id = get_aws_secret_value("aws_access_key_id")
-    aws_secret_access_key = get_aws_secret_value("aws_secret_access_key")
-    aws_region = get_aws_secret_value("aws_region")
-    bucket_name = get_aws_secret_value("s3_bucket_name")
-    if not all([aws_access_key_id, aws_secret_access_key, aws_region, bucket_name]):
-        raise ValueError("Faltan credenciales/configuración de S3 en st.secrets.")
 
-    s3_client = boto3.client(
-        "s3",
-        aws_access_key_id=aws_access_key_id,
-        aws_secret_access_key=aws_secret_access_key,
-        region_name=aws_region,
-    )
-    safe_identifier = clean_cell(identifier).strip().replace("/", "_") or "sin_identificador"
-    timestamp = app_now().strftime("%Y%m%d_%H%M%S")
-    original_name = PurePosixPath(uploaded_file.name).name
-    key = f"pagos/{safe_identifier}/{timestamp}_{original_name}"
-    s3_client.put_object(
-        Bucket=bucket_name,
-        Key=key,
-        Body=uploaded_file.getvalue(),
-        ContentType=getattr(uploaded_file, "type", None) or "application/octet-stream",
-    )
-    public_urls_setting = get_aws_secret_value("s3_public_urls", False)
-    use_public_urls = str(public_urls_setting).strip().lower() in {"1", "true", "yes", "sí", "si"}
-    if use_public_urls:
-        return f"https://{bucket_name}.s3.{aws_region}.amazonaws.com/{key}"
-    return key
+def changed_since_shown(identifier: str, expected_values: dict[str, Any]) -> str:
+    """Motivo para no guardar si el pedido ya no está como se ve en pantalla, o "".
 
+    Se consulta antes de subir archivos: un guardado rechazado los dejaría
+    sueltos. Al escribir se comprueba otra vez, porque la subida puede tardar.
+    """
+
+    read_sheet_df.clear(SHEET_ESTATUS)
+    try:
+        current = get_estatus_row_by_identifier(identifier)
+    except Exception as exc:
+        return save_error_text(exc)
+    if current is None:
+        return f"No encontré el registro con {ID_COLUMN} {identifier}."
+    for column, expected in expected_values.items():
+        if not values_equivalent_for_column(column, expected, get_row_value_by_column(current, column, "")):
+            return f"Otro usuario cambió {column}. Pulsa Actualizar datos, revisa el pedido y vuelve a capturarlo."
+    return ""
+
+
+@uninterrupted
+def save_planning_change(
+    identifier: str, row: pd.Series, *, new_status: str, comment: str, uploaded_files: list[Any],
+    file_url: str, current_user: str,
+) -> str:
+    """Sube los archivos de planeación y avanza el pedido; devuelve por qué no se guardó, o ""."""
+
+    files_value = file_url.strip()
+    if uploaded_files:
+        expected = {STATUS_COLUMN: get_row_value_by_column(row, STATUS_COLUMN, "")}
+        reason = changed_since_shown(identifier, expected)
+        if not reason:
+            try:
+                files_value = "\n".join(upload_order_files("estefano", identifier, uploaded_files))
+            except Exception as exc:
+                reason = upload_error_text(exc)
+        if reason:
+            return f"No se guardó nada. {reason}"
+    if files_value:
+        comment = f"{comment}\nArchivos de planeación: {files_value}".strip()
+    outcome: dict[str, Any] = {}
+    if not advance_case_status(identifier=identifier, row=row, new_status=new_status, current_user=current_user,
+                               comment=comment, files_url=files_value, outcome=outcome):
+        return outcome.get("error") or "No se pudo cambiar la etapa."
+    warning = outcome.get("warning")
+    st.session_state["workbench_feedback"] = ([identifier], [f"{identifier}: {warning}"] if warning else [])
+    return ""
 
 
 def get_forms_field_icon(column: str) -> str:
@@ -5591,12 +5601,14 @@ def render_estefano_shipping_tab(
         for status in get_allowed_next_statuses(apparatus, current_status)
         if status != current_status and is_transition_allowed_for_user(current_user, current_status, status, apparatus)
     ]
-    with st.form(f"estefano_form_{selected_id}"):
+    # Con la etapa en la clave, un segundo clic apunta a un formulario que ya no existe.
+    form_id = f"{selected_id}_{current_status}"
+    with st.form(f"estefano_form_{form_id}"):
         uploaded_files = st.file_uploader("Subir archivos de planeación/STL", accept_multiple_files=True, disabled=not can_edit)
         file_url = st.text_input(
             "O pegar link de archivos",
             value=st.session_state.pop("estefano_forms_selected_url", ""),
-            key=f"estefano_url_{selected_id}",
+            key=f"estefano_url_{form_id}",
             disabled=not can_edit,
         )
         new_status = st.selectbox(
@@ -5608,29 +5620,12 @@ def render_estefano_shipping_tab(
         comment = st.text_area("Comentario técnico", disabled=not can_edit)
         submitted = st.form_submit_button("💾 Guardar cambio de planeación", disabled=not can_edit)
     if submitted:
-        files_value = ""
-        if uploaded_files:
-            try:
-                files_value = "\n".join(upload_estefano_files_to_s3(selected_id, uploaded_files))
-            except Exception as exc:
-                st.error(f"No se pudieron subir los archivos a S3: {exc}")
-                return
-        elif file_url.strip():
-            files_value = file_url.strip()
-        if files_value:
-            update_active_tiempo_row(selected_id, {"ARCHIVOS_ESTEFANO_URL": files_value})
-        full_comment = comment
-        if files_value:
-            full_comment = f"{comment}\nArchivos de planeación: {files_value}" if comment else f"Archivos de planeación: {files_value}"
-        if advance_case_status(
-            identifier=selected_id,
-            row=row,
-            new_status=new_status,
-            current_user=current_user,
-            comment=full_comment,
-        ):
-            if files_value:
-                update_active_tiempo_row(selected_id, {"ARCHIVOS_ESTEFANO_URL": files_value})
+        problem = save_planning_change(
+            selected_id, row, new_status=new_status, comment=comment, uploaded_files=uploaded_files,
+            file_url=file_url, current_user=current_user)
+        if problem:
+            st.error(problem)
+        else:
             rerun_active_tab()
 
 
@@ -5874,9 +5869,9 @@ def render_pagos_tab(current_user: str, selected_row: pd.Series | None = None) -
         receipt_value = comprobante_url.strip()
         if comprobante_file is not None:
             try:
-                receipt_value = upload_payment_receipt_to_s3(selected_id, comprobante_file)
+                [receipt_value] = upload_order_files("pagos", selected_id, [comprobante_file])
             except Exception as exc:
-                st.error(f"No se pudo subir el comprobante a S3: {exc}")
+                st.error(f"No se guardó nada. {upload_error_text(exc)}")
                 return
         tiempo_changes = build_payment_authorization_changes(
             payment_status=selected_payment_status,
