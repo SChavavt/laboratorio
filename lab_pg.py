@@ -2336,11 +2336,11 @@ def update_active_tiempo_row(
 
 
 def sync_active_time_for_apparatus(
-    identifier: str, apparatus: str, status: str
+    identifier: str, apparatus: str, status: str, *, values: list[list[str]] | None = None
 ) -> bool:
     """Alinea el registro activo y su plazo al cambiar la combinación de aparatos."""
 
-    values = read_tiempos_values()
+    values = read_tiempos_values() if values is None else values
     rows = open_tiempo_rows(values, identifier)
     if not rows:
         return False
@@ -2392,6 +2392,7 @@ def transition_requires_print_mark(
     )
 
 
+@uninterrupted
 def mark_case_for_printing(identifier: str, row: pd.Series, current_user: str) -> dict[str, Any]:
     """Guarda trazabilidad de impresión en ESTATUS APARATOS y TIEMPOS_APARATOS."""
 
@@ -5125,6 +5126,7 @@ def chosen_stefano_sent_problem(identifier: str, previous_status: str, sent_valu
     return stefano_sent_problem(parse_spanish_datetime(sent_value), now=now, last_stefano_end=last_end)
 
 
+@uninterrupted
 def advance_case_status(
     *,
     identifier: str,
@@ -5136,8 +5138,21 @@ def advance_case_status(
     expected_values: dict[str, Any] | None = None,
     from_sent_archive: bool = False,
     manual_stage: bool = False,
+    outcome: dict[str, Any] | None = None,
 ) -> bool:
-    """Actualiza STATUS en ESTATUS y registra cierre/apertura en TIEMPOS."""
+    """Actualiza STATUS en ESTATUS y registra cierre/apertura en TIEMPOS.
+
+    Si no se guarda muestra el motivo en pantalla; quien guarda varios pedidos
+    pasa ``outcome`` y lo recibe ahí (``error``, ``service_error`` si es una
+    falla de Google y ``warning``) para decirlo junto con los demás.
+    """
+
+    def not_saved(message: str, *, service_error: bool = False) -> bool:
+        if outcome is None:
+            st.error(message)
+        else:
+            outcome.update(error=message, service_error=service_error)
+        return False
 
     extra_changes = dict(extra_changes or {})
     current_apparatus = canonical_apparatus_value(
@@ -5160,16 +5175,14 @@ def advance_case_status(
         manual_stage=manual_stage,
     )
     if not is_valid:
-        st.error(validation_message)
-        return False
+        return not_saved(validation_message)
     if transition_requires_print_mark(
         current_user, previous_status, new_status, row
     ):
-        st.error(
+        return not_saved(
             f"Primero debes marcar el pedido como impresión llenando "
             f"{display_field_label(ESTATUS_PRINT_DATE_COLUMN)}."
         )
-        return False
     autofill = get_status_datetime_autofill_changes(
         row=row,
         previous_status=previous_status,
@@ -5193,14 +5206,16 @@ def advance_case_status(
         # Antes de tocar STATUS: si TIEMPOS_APARATOS no se puede leer, no queda nada a medias.
         tiempos_values = read_tiempos_values()
     except Exception as exc:
-        st.error(f"No se guardó nada de {identifier}. {save_error_text(exc)}")
-        return False
+        return not_saved(f"No se guardó nada. {save_error_text(exc)}", service_error=True)
     result = update_row_by_columna_1(identifier, estatus_changes, expected_values=expected_values)
     if not result["success"]:
-        st.error(result["error"] or "No se pudo actualizar STATUS.")
-        return False
+        return not_saved(result["error"] or "No se pudo actualizar STATUS.",
+                         service_error=result.get("service_error", False))
     if result.get("warning"):
-        add_status_change_note(result["warning"])
+        if outcome is None:
+            add_status_change_note(result["warning"])
+        else:
+            outcome["warning"] = result["warning"]
     skipped_datetime_columns = [
         column
         for column in [
@@ -5226,11 +5241,10 @@ def advance_case_status(
         )
     except Exception as exc:
         reset_workbench()
-        st.error(
+        return not_saved(
             f"El pedido {identifier} sí quedó en {new_status}, pero faltó su registro de tiempo. "
-            f"{save_error_text(exc)} No captures otra vez la etapa: el tiempo vuelve a contarse en la siguiente."
-        )
-        return False
+            f"{save_error_text(exc)} No captures otra vez la etapa: el tiempo vuelve a contarse en la siguiente.",
+            service_error=not isinstance(exc, RowChanged))
     # Un envío elegido en el mismo guardado se confirma con la regla de la tabla.
     sent_problem = ""
     if STEFANO_SENT_COLUMN in extra_changes and STEFANO_SENT_COLUMN in autofill:
@@ -6524,6 +6538,10 @@ def workbench_changes(original: pd.DataFrame, edited: pd.DataFrame) -> list[tupl
     return changes
 
 
+# «Actualizar datos» está apagado mientras hay cambios sin guardar.
+RECAPTURE_HINT = "Pulsa Descartar cambios, revisa el pedido y vuelve a capturarlo."
+
+
 def validate_workbench_changes(
     original: pd.DataFrame, fresh: pd.DataFrame, changes: list[tuple[str, dict[str, Any]]], current_user: str,
     *, select_catalog: dict | None = None, reactivate: bool = False, manual_stage: bool = False,
@@ -6543,12 +6561,12 @@ def validate_workbench_changes(
         return ["Usa el histórico de Enviados para reactivar este pedido."]
     allowed_columns = workbench_editable_columns(current_user, original.columns)
     if ID_COLUMN not in fresh:
-        return ["No se pudo volver a leer la columna de folios. Actualiza los datos antes de guardar."]
+        return [f"No encontré la columna {ID_COLUMN} en ESTATUS APARATOS. Revisa su título en Google Sheets."]
     for identifier, delta in changes:
         before = original[original[ID_COLUMN] == identifier]
         current = fresh[fresh[ID_COLUMN] == identifier]
         if len(before) != 1 or len(current) != 1:
-            errors.append(f"{identifier}: el folio desapareció o está duplicado. Actualiza la tabla.")
+            errors.append(f"{identifier}: el folio desapareció o está duplicado en la hoja. {RECAPTURE_HINT}")
             continue
         row, old = current.iloc[0], before.iloc[0]
         if set(delta) - allowed_columns:
@@ -6558,7 +6576,7 @@ def validate_workbench_changes(
         conflicts = [column for column in checked
                      if not values_equivalent_for_column(column, old.get(column, ""), row.get(column, ""))]
         if conflicts:
-            errors.append(f"{identifier}: otro usuario cambió {', '.join(sorted(conflicts))}. Actualiza la tabla.")
+            errors.append(f"{identifier}: otro usuario cambió {', '.join(sorted(conflicts))}. {RECAPTURE_HINT}")
             continue
         row_manual = manual_stage or str(identifier) in manual_stage_ids
         if row_manual:
@@ -6639,6 +6657,39 @@ def validate_workbench_changes(
     return errors
 
 
+def save_order_batch(identifiers: list[str], save_one) -> tuple[list[str], list[str]]:
+    """Guarda pedido por pedido y devuelve (folios guardados, avisos).
+
+    ``save_one(folio)`` devuelve un resultado con ``error``, ``service_error`` y
+    ``warning``. El rechazo de un pedido no detiene a los demás; una falla de
+    Google sí. Los avisos nombran lo que falló y lo que no se intentó, porque la
+    tabla se vuelve a leer y esos cambios ya no están en pantalla.
+    """
+
+    saved, errors = [], []
+    try:
+        for position, identifier in enumerate(identifiers, start=1):
+            try:
+                outcome = save_one(identifier)
+            except Exception as exc:
+                outcome = {"error": save_error_text(exc), "service_error": True}
+            if outcome.get("warning"):
+                errors.append(f"{identifier}: {outcome['warning']}")
+            if not outcome.get("error"):
+                saved.append(identifier)
+                continue
+            errors.append(f"{identifier}: {outcome['error']}")
+            if outcome.get("service_error"):
+                if pending := identifiers[position:]:
+                    errors.append(f"No se intentó guardar: {', '.join(pending)}. Repite el cambio en esos pedidos.")
+                break
+    finally:
+        clear_sheet_data_cache()
+        reset_workbench()
+    return saved, errors
+
+
+@uninterrupted
 def save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, current_user: str,
                            *, select_catalog: dict | None = None,
                            reactivate: bool = False, manual_stage: bool = False) -> tuple[list[str], list[str]]:
@@ -6658,14 +6709,19 @@ def save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, current
     order_detail.restore_catalog_values(changes, select_catalog,
         dropdown_fields.multiple_columns(select_catalog or {}, original))
     clear_sheet_data_cache()
-    fresh = canonical_workbench_df(read_sheet_df(SHEET_ESTATUS))
+    try:
+        fresh = canonical_workbench_df(read_sheet_df(SHEET_ESTATUS))
+    except Exception as exc:
+        return [], [f"No se guardó nada; tus cambios siguen en la tabla. {save_error_text(exc)}"]
     errors = validate_workbench_changes(original, fresh, changes, current_user, select_catalog=select_catalog,
                                         reactivate=reactivate, manual_stage=manual_stage,
                                         manual_stage_ids=manual_ids)
     if errors:
         return [], errors
-    saved = []
-    for identifier, delta in changes:
+    deltas = dict(changes)
+
+    def save_one(identifier: str) -> dict[str, Any]:
+        delta = deltas[identifier]
         row_manual = manual_stage or str(identifier) in manual_ids
         comment = "Actualización desde la tabla de trabajo"
         if manual_stage:
@@ -6678,39 +6734,37 @@ def save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, current
                        else "Reactivado desde el histórico de Enviados.")
         row = fresh[fresh[ID_COLUMN] == identifier].iloc[0]
         expected = {column: row.get(column, "") for column in {STATUS_COLUMN, APARATO_COLUMN, *delta}}
-        try:
-            if STATUS_COLUMN in delta:
-                success = advance_case_status(identifier=identifier, row=row, new_status=delta[STATUS_COLUMN],
-                                              current_user=current_user, comment=comment,
-                                              from_sent_archive=reactivate,
-                                              manual_stage=row_manual,
-                                              extra_changes={key: value for key, value in delta.items() if key != STATUS_COLUMN},
-                                              expected_values=expected)
-                if not success:
-                    errors.append(f"{identifier}: no se pudo guardar el cambio de etapa; revisa el mensaje anterior.")
-            else:
-                result = update_row_by_columna_1(identifier, delta, expected_values=expected)
-                success = result["success"] and not result["skipped_columns"]
-                if success and APARATO_COLUMN in delta:
-                    sync_active_time_for_apparatus(
-                        identifier,
-                        delta[APARATO_COLUMN],
-                        row.get(STATUS_COLUMN, ""),
-                    )
-                if not success:
-                    errors.append(f"{identifier}: {result['error'] or 'faltan columnas en la hoja'}.")
-            if success:
-                saved.append(identifier)
-            else:
-                break
-        except Exception as exc:
-            errors.append(f"{identifier}: no se completó el guardado ({exc}). Actualiza y revisa su etapa y tiempos antes de reintentar.")
-            break
-    clear_sheet_data_cache()
-    reset_workbench()
-    return saved, errors
+        if STATUS_COLUMN in delta:
+            outcome: dict[str, Any] = {}
+            if not advance_case_status(identifier=identifier, row=row, new_status=delta[STATUS_COLUMN],
+                                       current_user=current_user, comment=comment,
+                                       from_sent_archive=reactivate,
+                                       manual_stage=row_manual,
+                                       extra_changes={key: value for key, value in delta.items() if key != STATUS_COLUMN},
+                                       expected_values=expected, outcome=outcome):
+                outcome.setdefault("error", "no se pudo guardar el cambio de etapa.")
+            return outcome
+        # Se lee antes de escribir el aparato para no dejar su plazo a medias.
+        tiempos_values = read_tiempos_values() if APARATO_COLUMN in delta else None
+        result = update_row_by_columna_1(identifier, delta, expected_values=expected)
+        if not result["success"]:
+            return result
+        if result["skipped_columns"]:
+            return {**result, "error": f"no encontré en la hoja {', '.join(result['skipped_columns'])}; "
+                                       "lo demás sí quedó guardado."}
+        if APARATO_COLUMN in delta:
+            try:
+                sync_active_time_for_apparatus(identifier, delta[APARATO_COLUMN], row.get(STATUS_COLUMN, ""),
+                                               values=tiempos_values)
+            except Exception as exc:
+                return {**result, "service_error": True, "error":
+                        f"el aparato sí quedó guardado, pero faltó ajustar su plazo. {save_error_text(exc)}"}
+        return result
+
+    return save_order_batch([identifier for identifier, _ in changes], save_one)
 
 
+@uninterrupted
 def pause_workbench_cases(
     selected_ids: Any, original: pd.DataFrame, current_user: str
 ) -> tuple[list[str], list[str]]:
@@ -6721,33 +6775,33 @@ def pause_workbench_cases(
     if not identifiers:
         return [], []
     clear_sheet_data_cache()
-    fresh = canonical_workbench_df(read_sheet_df(SHEET_ESTATUS))
-    saved, errors = [], []
-    for identifier in identifiers:
+    try:
+        fresh = canonical_workbench_df(read_sheet_df(SHEET_ESTATUS))
+    except Exception as exc:
+        return [], [f"No se pausó ningún pedido. {save_error_text(exc)}"]
+
+    def pause_one(identifier: str) -> dict[str, Any]:
         before = original[original[ID_COLUMN] == identifier]
         current = fresh[fresh[ID_COLUMN] == identifier] if ID_COLUMN in fresh else pd.DataFrame()
         if len(before) != 1 or len(current) != 1:
-            errors.append(f"{identifier}: el folio desapareció o está duplicado. Actualiza la tabla.")
-            continue
+            return {"error": "el folio desapareció o está duplicado en la hoja."}
         old, row = before.iloc[0], current.iloc[0]
         if not values_equivalent_for_column(STATUS_COLUMN, old.get(STATUS_COLUMN, ""), row.get(STATUS_COLUMN, "")):
-            errors.append(f"{identifier}: otro usuario cambió la etapa. Actualiza la tabla.")
-            continue
-        success = advance_case_status(
+            return {"error": "otro usuario cambió la etapa. Revisa el pedido antes de pausarlo."}
+        outcome: dict[str, Any] = {}
+        if not advance_case_status(
             identifier=identifier,
             row=row,
             new_status=PAUSED_STATUS,
             current_user=current_user,
             comment="Confección en pausa desde la tabla de trabajo",
             expected_values={STATUS_COLUMN: row.get(STATUS_COLUMN, "")},
-        )
-        if success:
-            saved.append(identifier)
-        else:
-            errors.append(f"{identifier}: no se pudo poner en confección en pausa.")
-    clear_sheet_data_cache()
-    reset_workbench()
-    return saved, errors
+            outcome=outcome,
+        ):
+            outcome.setdefault("error", "no se pudo poner en confección en pausa.")
+        return outcome
+
+    return save_order_batch(identifiers, pause_one)
 
 
 def reset_workbench() -> None:

@@ -14,6 +14,7 @@ from streamlit.testing.v1 import AppTest
 
 import google_access
 import lab_pg as app
+import save_guard
 from order_activity import LAST_EDIT_COLUMN
 
 # Otras pruebas (AppTest) reemplazan funciones del módulo; se guardan al importar.
@@ -523,3 +524,94 @@ def test_deleting_or_sorting_rows_never_revives_an_order(book, new_order, move):
     others = [row for row in book.rows[ESTATUS] if any(row) and row[0] != "24122026-001"]
     assert others == [row for row in expected if any(row)]
     assert book.find("24122026-001")["NOMBRE PACIENTE"] == "Nuevo" and book.count("write") == 1
+
+
+# ==============================
+# Guardar o pausar varios pedidos
+# ==============================
+def save_batch(book, **deltas):
+    """Guarda desde la tabla {_folio: cambios}."""
+    original = pd.DataFrame([book.find(folio[1:]) for folio in deltas])
+    edited = original.copy()
+    for position, changes in enumerate(deltas.values()):
+        for column, value in changes.items():
+            edited.loc[position, column] = value
+    return app.save_workbench_changes(original, edited, "Jime")
+
+
+def pause_batch(book, **deltas):
+    original = pd.DataFrame([book.find(folio[1:]) for folio in deltas])
+    return app.pause_workbench_cases(original[ID].tolist(), original, "Jime")
+
+
+STAGE, DOCTOR = {"STATUS": "EN PLANEACIÓN"}, {"NOMBRE DOCTOR": "Corregido"}
+
+
+@pytest.mark.parametrize("save, change", [(save_batch, STAGE), (save_batch, DOCTOR), (pause_batch, STAGE)])
+def test_one_rejected_order_does_not_stop_the_others(book, save, change):
+    def someone_cancels(rows):
+        rows[3][2] = "CANCELO"
+
+    # La primera lectura valida el lote; el cambio ajeno llega al escribir 001.
+    book.plan["write", ESTATUS] = [someone_cancels]
+    saved, errors = save(book, _001=change, _002=change, _003=change)
+    assert saved == ["001", "003"]
+    assert len(errors) == 1 and errors[0].startswith("002: ") and "Otro usuario cambió STATUS" in errors[0]
+    assert book.find("002")["STATUS"] == "CANCELO" and book.find("002")["NOMBRE DOCTOR"] == "Doctor"
+
+
+@pytest.mark.parametrize("save, change", [(save_batch, STAGE), (save_batch, DOCTOR), (pause_batch, STAGE)])
+def test_google_failure_stops_the_batch_and_names_every_order(book, save, change):
+    book.plan["write", ESTATUS] = [None, *[api_error(429)] * 9]
+    saved, errors = save(book, _001=change, _002=change, _003=change, _004=change)
+    assert saved == ["001"]
+    assert errors[0].startswith("002: ") and google_access.QUOTA_TEXT in errors[0]
+    assert "No se intentó guardar: 003, 004" in errors[1] and len(errors) == 2
+
+
+@pytest.mark.parametrize("save", [save_batch, pause_batch])
+def test_batch_that_cannot_be_read_keeps_what_was_captured(book, save):
+    book.plan["read", ESTATUS] = [api_error(429)] * 9
+    app.st.session_state["workbench_snapshot"] = "tabla"
+    saved, errors = save(book, _001=STAGE)
+    assert not saved and google_access.QUOTA_TEXT in errors[0]
+    assert app.st.session_state["workbench_snapshot"] == "tabla"
+
+
+def test_stage_without_its_time_is_explained_in_the_batch(book):
+    book.plan["append", TIEMPOS] = [api_error(503)]
+    saved, errors = save_batch(book, _001=STAGE, _002=STAGE)
+    assert not saved and "sí quedó en EN PLANEACIÓN" in errors[0]
+    assert "No se intentó guardar: 002" in errors[1] and book.find("002")["STATUS"] == "REVISIÓN DE ARCHIVOS"
+
+
+def test_conflict_found_first_refuses_the_batch_with_a_possible_action(book):
+    original = pd.DataFrame([book.find("001"), book.find("002")])
+    edited = original.assign(STATUS="EN PLANEACIÓN")
+    book.rows[ESTATUS][3][2] = "CANCELO"
+    saved, errors = app.save_workbench_changes(original, edited, "Jime")
+    assert not saved and not book.count("write")
+    assert "otro usuario cambió STATUS" in errors[0] and "Descartar cambios" in errors[0]
+
+
+def test_moved_row_is_told_after_a_batch(book):
+    book.plan["write", ESTATUS] = [delete_first_order]
+    saved, errors = save_batch(book, _002=DOCTOR)
+    assert saved == ["002"] and "Alguien movió renglones" in errors[0]
+
+
+@pytest.mark.parametrize("action", ["stage", "batch", "pause", "print"])
+def test_a_started_save_never_runs_in_the_page_thread(book, monkeypatch, action):
+    """Streamlit corta el hilo de la página al recargar; el guardado va en otro."""
+    monkeypatch.setattr(save_guard, "get_script_run_ctx", lambda **_: object())
+    monkeypatch.setattr(save_guard, "add_script_run_ctx", lambda thread, _: thread)
+    if action == "print":
+        book.rows[ESTATUS][3][2] = "LISTO P/SINTERIZADO"
+    threads = set()
+    note = [lambda _: threads.add(threading.current_thread().name)]
+    book.plan = {("write", ESTATUS): list(note), ("write", TIEMPOS): list(note), ("append", TIEMPOS): list(note)}
+    {"stage": lambda: advance(book, "002", "EN PLANEACIÓN"),
+     "batch": lambda: save_batch(book, _002=STAGE),
+     "pause": lambda: pause_batch(book, _002=STAGE),
+     "print": lambda: app.mark_case_for_printing("002", seen(book, "002"), "Jime")}[action]()
+    assert threads == {"guardado"}
