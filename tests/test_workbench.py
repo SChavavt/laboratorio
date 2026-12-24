@@ -1835,8 +1835,7 @@ def stage_writes(live_mse, monkeypatch):
     monkeypatch.setattr(app, "register_status_change", register)
     monkeypatch.setattr(app, "read_tiempos_values", lambda: [])
     monkeypatch.setattr(app, "read_sheet_df", lambda name: pd.DataFrame(logs) if name == app.SHEET_TIEMPOS
-                        else pd.DataFrame())
-    monkeypatch.setattr(app, "read_sheet_values", lambda name: [["titulo"], [app.ID_COLUMN], ["001"]])
+                        else pd.DataFrame({app.ID_COLUMN: ["001"]}))
     monkeypatch.setattr(app, "clear_sheet_data_cache", lambda: None)
     monkeypatch.setattr(app, "reset_workbench", lambda: None)
     for key in ("status_change_success_message", "status_change_notes"):

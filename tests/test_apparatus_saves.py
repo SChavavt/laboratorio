@@ -615,3 +615,66 @@ def test_a_started_save_never_runs_in_the_page_thread(book, monkeypatch, action)
      "pause": lambda: pause_batch(book, _002=STAGE),
      "print": lambda: app.mark_case_for_printing("002", seen(book, "002"), "Jime")}[action]()
     assert threads == {"guardado"}
+
+
+# ==============================
+# Consultas y avisos de la tabla
+# ==============================
+@pytest.fixture
+def page(book, monkeypatch):
+    """Seguimiento completo sobre el libro en memoria."""
+    monkeypatch.setattr(app.st, "session_state", PAGE_STATE)
+    monkeypatch.setattr(app, "get_workbench_form_catalog", lambda: {})
+    monkeypatch.setattr(app, "workbench_saved_column_order", lambda *_: [])
+    book.rows[app.SHEET_PROCESOS] = [["MSE"], ["ORDEN RECIBIDA"]]
+    tab = Tab(book, app.SHEET_PROCESOS)
+    monkeypatch.setattr(app, "get_worksheet", lambda name, tabs=app.get_worksheet: tab if name == tab.title else tabs(name))
+    return lambda: AppTest.from_string(f"import sys\nsys.path.insert(0, {ROOT!r})\nimport lab_pg as app\n"
+                                       "app.read_process_matrix_values()\napp.render_workbench('Jime')",
+                                       default_timeout=20).run()
+
+
+def test_table_reads_each_sheet_once_and_a_save_does_not_reload_the_processes(book, page):
+    at = page()
+    assert not at.exception and sorted(book.calls) == [
+        ("read", ESTATUS), ("read", app.SHEET_PROCESOS), ("read", TIEMPOS)]
+    app.clear_sheet_data_cache()  # Lo que hace cada guardado.
+    app.read_process_matrix_values()
+    assert book.calls.count(("read", app.SHEET_PROCESOS)) == 1
+    next(button for button in at.button if button.label == "Actualizar datos").click().run()
+    assert not at.exception and book.calls.count(("read", app.SHEET_PROCESOS)) == 2
+
+
+@pytest.mark.parametrize("column", [ID, "STATUS"])
+def test_table_names_the_missing_title_instead_of_looking_empty(book, page, column):
+    book.rows[ESTATUS][1] = ["OTRO" if name == column else name for name in HEADERS]
+    at = page()
+    assert not at.exception
+    assert any(column in error.value and "título" in error.value for error in at.error)
+    assert not any("No hay pedidos activos" in info.value for info in at.info)
+
+
+def test_column_order_is_saved_in_the_row_that_is_read(monkeypatch):
+    rows = [app.USER_PREFERENCE_HEADERS, ["Jime", '["STATUS"]', ""], ["Vero", "[]", ""], ["Jime", '["STATUS"]', ""]]
+    written = []
+
+    class Preferences:
+        def get_all_values(self):
+            return rows
+
+        def update_cells(self, cells, **_):
+            written.extend(cell.row for cell in cells)
+
+    monkeypatch.setattr(app, "get_user_preferences_worksheet", Preferences)
+    assert app.save_user_column_order("Jime", ["APARATO", "STATUS"], ["APARATO", "STATUS"])[0]
+    assert set(written) == {4}
+
+
+def test_column_order_failure_is_told_in_plain_words(monkeypatch):
+    class Preferences:
+        def get_all_values(self):
+            raise api_error(503)
+
+    monkeypatch.setattr(app, "get_user_preferences_worksheet", Preferences)
+    ok, message = app.save_user_column_order("Jime", ["STATUS"], ["STATUS"])
+    assert not ok and google_access.DOWN_TEXT in message

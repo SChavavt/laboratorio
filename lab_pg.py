@@ -2809,8 +2809,9 @@ def save_user_column_order(current_user: str, order: list[str], available_column
         values = run_gsheets_request(lambda: worksheet.get_all_values())
         headers = values[0] if values else USER_PREFERENCE_HEADERS
         user_pos, order_pos, updated_pos = (headers.index(name) for name in USER_PREFERENCE_HEADERS)
-        row_number = next((index for index, row in enumerate(values[1:], start=2)
-                           if len(row) > user_pos and clean_cell(row[user_pos]).strip() == current_user), None)
+        # Si la persona tiene dos filas, al abrir se lee la última: se guarda en esa.
+        row_number = max((index for index, row in enumerate(values[1:], start=2)
+                          if row_cell(row, user_pos + 1) == current_user), default=None)
         payload = [current_user, json.dumps(normalized, ensure_ascii=False), format_sheet_datetime(app_now())]
         if row_number is None:
             run_gsheets_request(lambda: worksheet.append_row(payload, value_input_option="RAW"))
@@ -2819,7 +2820,7 @@ def save_user_column_order(current_user: str, order: list[str], available_column
                      Cell(row_number, updated_pos + 1, payload[2])]
             run_gsheets_request(lambda: worksheet.update_cells(cells, value_input_option="RAW"))
     except Exception as exc:
-        return False, f"No se pudo guardar el orden: {exc}"
+        return False, f"No se pudo guardar el orden. {save_error_text(exc)}"
     return True, "Orden de columnas guardado para tu usuario."
 
 
@@ -3018,10 +3019,10 @@ def read_sheet_values(sheet_name: str) -> list[list[str]]:
 
 
 def apparatus_log_identifier_resolver():
-    values = read_sheet_values(SHEET_ESTATUS)
-    position = get_header_position(values[1], ID_COLUMN) if len(values) > 1 else None
-    return identifier_resolver(row[position - 1] for row in values[2:]
-                               if position and len(row) >= position)
+    """Folio de la bitácora → folio de ESTATUS APARATOS, con la misma lectura que usa la tabla."""
+    estatus = read_sheet_df(SHEET_ESTATUS)
+    position = get_header_position(list(estatus.columns), ID_COLUMN)
+    return identifier_resolver(estatus.iloc[:, position - 1] if position else ())
 
 
 def get_forms_secret_value(key: str, default: Any = "") -> Any:
@@ -3088,12 +3089,14 @@ def should_hide_forms_column(column: str) -> bool:
 
 
 def clear_sheet_data_cache() -> None:
-    """Limpia solo cachés de lecturas sin descartar recursos ni validaciones estables."""
+    """Limpia los pedidos y tiempos leídos, que son lo que cambia al guardar.
+
+    Los procesos y las respuestas de Forms no cambian con un guardado: releerlos
+    cada vez gastaba la cuota de todos. Se sueltan con Actualizar datos.
+    """
 
     read_sheet_df.clear()
     read_sheet_values.clear()
-    read_forms_responses_df.clear()
-    read_process_matrix_values.clear()
 
 
 @st.cache_data(ttl=3600)
@@ -7364,6 +7367,8 @@ def render_workbench(current_user: str) -> None:
         if st.button("Actualizar datos", disabled=pending, use_container_width=True):
             st.session_state.pop("apparatus_form_catalog", None)
             read_workbench_form_catalog.clear()
+            read_forms_responses_df.clear()
+            read_process_matrix_values.clear()
             clear_sheet_data_cache()
             reset_workbench()
             rerun_active_tab()
@@ -7398,7 +7403,13 @@ def render_workbench(current_user: str) -> None:
     st.caption("Selecciona una tarjeta para filtrar · Verde: menos del 80% del plazo · Amarillo: 80–99% · Rojo: plazo agotado · Gris: sin datos suficientes · Pausa: archivo temporal. "
                "Se conservan los plazos hábiles de lunes a viernes y las alertas especiales de pagos.")
     if table.empty:
-        st.info("No hay pedidos activos para mostrar.")
+        columns = list(read_sheet_df(SHEET_ESTATUS).columns)
+        missing = [column for column in (ID_COLUMN, STATUS_COLUMN) if not get_header_position(columns, column)]
+        if missing and columns:
+            st.error(f"No encontré el título {' ni '.join(missing)} en la fila 2 de {SHEET_ESTATUS}, por eso no "
+                     "aparecen los pedidos. Corrígelo en Google Sheets y pulsa Actualizar datos.")
+        else:
+            st.info("No hay pedidos activos para mostrar.")
     # Siempre ocupa el mismo espacio: editar una celda no empuja la tabla.
     bar_text = ("👁️ Puedes consultar los pedidos y agregar nuevos; los pedidos existentes son de sólo lectura."
                 if not can_edit_orders(current_user) else
