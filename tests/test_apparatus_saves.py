@@ -438,6 +438,40 @@ def test_new_order_reads_each_sheet_once_and_starts_its_time(book, new_order):
     assert open_stages(book, "24122026-001") == ["ORDEN RECIBIDA"]
 
 
+def press_save_in_threads(monkeypatch, comments=None):
+    """Cada hilo pulsa Guardar con su nombre como paciente; AppTest no corre en dos hilos."""
+    name = lambda: threading.current_thread().name
+    # Sin st.form: sin página marca como formulario toda la app de las demás pruebas.
+    monkeypatch.setattr(app.st, "form", lambda *_: contextlib.nullcontext())
+    monkeypatch.setattr(app.st, "selectbox", lambda label, options, key, **_: "MSE" if "aparato" in key else "")
+    monkeypatch.setattr(app.st, "text_input", lambda label, key, **_: name().split(",")[0])
+    monkeypatch.setattr(app.st, "text_area", lambda *_, **__: name().partition(",")[2])
+    monkeypatch.setattr(app.st, "form_submit_button", lambda *_, **__: True)
+    monkeypatch.setattr(app, "rerun_active_tab", lambda: None)
+
+
+@pytest.mark.parametrize("where", [("write", ESTATUS), ("append", TIEMPOS)])
+@pytest.mark.parametrize("again, patients_saved", [
+    ("Ana", ["Ana"]), ("Ana,con nota", ["Ana"]), ("Beto", ["Ana", "Beto"])])
+def test_form_sent_again_while_it_is_being_saved_creates_one_order(book, monkeypatch, where, again, patients_saved):
+    """La página se redibuja a medio guardado (volvió la señal) y la persona pulsa Guardar otra vez."""
+    press_save_in_threads(monkeypatch)
+    second = threading.Thread(target=app.render_nuevo_pedido_tab, name=again)
+
+    def press_again(_):
+        second.start()
+        second.join(.3)
+
+    book.plan[where] = [press_again]
+    first = threading.Thread(target=app.render_nuevo_pedido_tab, name="Ana")
+    first.start(), first.join(5), second.join(5)
+    created = [(row[0], row[4]) for row in book.rows[ESTATUS] if row[0].startswith("24122026")]
+    assert sorted(patient for _, patient in created) == patients_saved
+    assert all(open_stages(book, folio) == ["ORDEN RECIBIDA"] for folio, _ in created)
+    message = app.st.session_state["nuevo_pedido_success_message"]
+    assert created[-1][0] in message and ("revisa los demás datos" in message) == (again == "Ana,con nota")
+
+
 def test_two_new_orders_at_once_never_share_a_folio(book, monkeypatch):
     meet = threading.Barrier(2, timeout=1)
 
@@ -447,13 +481,7 @@ def test_two_new_orders_at_once_never_share_a_folio(book, monkeypatch):
         except threading.BrokenBarrierError:
             pass  # Con el candado sólo una persona lee a la vez.
 
-    # AppTest no corre en dos hilos: el formulario se llena sin página (y sin
-    # st.form, que sin página marca como formulario toda la app de las demás pruebas).
-    monkeypatch.setattr(app.st, "form", lambda *_: contextlib.nullcontext())
-    monkeypatch.setattr(app.st, "selectbox", lambda label, options, key, **_: "MSE" if "aparato" in key else "")
-    monkeypatch.setattr(app.st, "text_input", lambda label, key, **_: threading.current_thread().name)
-    monkeypatch.setattr(app.st, "form_submit_button", lambda *_, **__: True)
-    monkeypatch.setattr(app, "rerun_active_tab", lambda: None)
+    press_save_in_threads(monkeypatch)
     book.plan["read", ESTATUS] = [together, together]
     people = [threading.Thread(target=app.render_nuevo_pedido_tab, name=name) for name in ("Uno", "Dos")]
     [person.start() for person in people], [person.join() for person in people]

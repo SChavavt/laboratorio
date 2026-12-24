@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import re
+import threading
 from functools import lru_cache
 from pathlib import PurePosixPath
 from datetime import date, datetime, timedelta
@@ -3608,9 +3609,28 @@ def append_estatus_row(
 
 
 @uninterrupted
-def save_new_order(row_dict: dict[str, Any]) -> str:
-    """Crea el pedido con su primer tiempo y deja listo el aviso; devuelve el motivo si no se guardó."""
+def save_new_order(row_dict: dict[str, Any], form_version: int) -> str:
+    """Crea el pedido con su primer tiempo y deja listo el aviso; devuelve el motivo si no se guardó.
 
+    Si la página se vuelve a cargar a medio guardado (regresó la señal, cambió de
+    vista), el mismo formulario ``form_version`` se puede enviar otra vez: espera
+    al primero y no crea otro pedido.
+    """
+
+    with st.session_state.setdefault("nuevo_pedido_lock", threading.Lock()):
+        saved_version, identifier, saved_order = st.session_state.get("nuevo_pedido_saved", (None, "", {}))
+        if saved_version == form_version and all(
+                saved_order[column] == row_dict[column]
+                for column in (APARATO_COLUMN, "NOMBRE DOCTOR", "NOMBRE PACIENTE")):
+            if saved_order != row_dict:
+                st.session_state["nuevo_pedido_success_message"] = (
+                    f"{st.session_state.get('nuevo_pedido_success_message', '')} Quedó con lo que capturaste "
+                    f"primero: abre {identifier} y revisa los demás datos.")
+            return ""
+        return _save_new_order(row_dict, form_version)
+
+
+def _save_new_order(row_dict: dict[str, Any], form_version: int) -> str:
     # Un alta sin confirmar conserva su folio: al pulsar otra vez con los mismos
     # datos primero se busca en la hoja, en vez de crear un pedido repetido.
     pending = st.session_state.get("nuevo_pedido_pending") or {}
@@ -3647,6 +3667,7 @@ def save_new_order(row_dict: dict[str, Any]) -> str:
     clear_sheet_data_cache()
     st.session_state["nuevo_pedido_success_message"] = " ".join(filter(None, (
         f"Pedido {identifier} guardado en ESTATUS APARATOS en la fila {target_row}; {log_text}", warning)))
+    st.session_state["nuevo_pedido_saved"] = (form_version, identifier, dict(row_dict))
     st.session_state["nuevo_pedido_form_version"] = st.session_state.get("nuevo_pedido_form_version", 0) + 1
     st.session_state["nuevo_pedido_show_celebration"] = True
     reset_workbench()
@@ -4337,7 +4358,7 @@ def render_nuevo_pedido_tab() -> None:
         "FECHA DE RECEPCIÓN": format_sheet_date(fecha_recepcion),
     }
 
-    if error := save_new_order(row_dict):
+    if error := save_new_order(row_dict, form_version):
         st.error(error)
         return
     rerun_active_tab()

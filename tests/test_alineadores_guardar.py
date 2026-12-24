@@ -493,6 +493,49 @@ def test_another_patient_after_an_unconfirmed_order_keeps_both(book):
     assert [open_stages(book, new_folio(number)) for number in (1, 2)] == [[FIRST], [FIRST]]
 
 
+class Fields:
+    """Campos del formulario sin página: cada hilo es quien captura («paciente,nota»)."""
+    def selectbox(self, label, options, **_):
+        return options[0]
+
+    def multiselect(self, *_, **__):
+        return []
+
+    def text_input(self, label, **_):
+        return threading.current_thread().name.split(",")[0]
+
+
+@pytest.mark.parametrize("where", [("append", MAIN), ("append", LOG)])
+@pytest.mark.parametrize("again, patients_saved", [
+    ("Ana", ["Ana"]), ("Ana,con nota", ["Ana"]), ("Beto", ["Ana", "Beto"])])
+def test_form_sent_again_while_it_is_being_saved_creates_one_order(book, monkeypatch, where, again, patients_saved):
+    """La página se redibuja a medio guardado (volvió la señal) y la persona pulsa Guardar otra vez."""
+    import contextlib
+
+    catalog = {column: ["Graphy" if column == app.PRODUCT_COLUMN else "Opción"] for column in app.NEW_ORDER_SELECT_COLUMNS}
+    monkeypatch.setattr(app, "get_order_form_catalog", lambda: catalog)
+    monkeypatch.setattr(app, "rerun_active_tab", lambda: None)
+    monkeypatch.setattr(app.st, "form", lambda *_: contextlib.nullcontext())
+    monkeypatch.setattr(app.st, "columns", lambda spec: [Fields()] * (spec if isinstance(spec, int) else len(spec)))
+    monkeypatch.setattr(app.st, "text_area", lambda *_, **__: threading.current_thread().name.partition(",")[2])
+    monkeypatch.setattr(app.st, "form_submit_button", lambda *_, **__: True)
+    press = lambda: app.render_new_order("Jime", {"definitions": definitions()})
+    second = threading.Thread(target=press, name=again)
+
+    def press_again(_):
+        second.start()
+        second.join(.3)
+
+    book.on(*where, do=press_again)
+    first = threading.Thread(target=press, name="Ana")
+    first.start(), first.join(5), second.join(5)
+    orders = created(book)
+    assert sorted(patient for _, patient in orders) == patients_saved
+    assert all(open_stages(book, identifier) == [FIRST] for identifier, _ in orders)
+    saved, notices, _ = app.st.session_state["aligners_feedback"]
+    assert saved == [orders[-1][0]] and ("revisa los demás datos" in " ".join(notices)) == (again == "Ana,con nota")
+
+
 def test_catalog_value_with_trailing_space_is_recognized(book):
     catalog = {column: [] for column in app.NEW_ORDER_SELECT_COLUMNS} | {app.PRODUCT_COLUMN: ["Graphy "]}
     assert app.create_order({app.PRODUCT_COLUMN: "Graphy ", "NOMBRE DOCTOR": "Dra.", "NOMBRE PACIENTE": "Ana"},

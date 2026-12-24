@@ -3523,6 +3523,35 @@ def create_order(values: dict[str, Any], current_user: str,
     return identifier, " ".join(filter(None, notices))
 
 
+@uninterrupted
+def save_new_order(values: dict[str, Any], current_user: str, definitions: dict[str, ProcessDefinition],
+                   version: int, *, catalog: dict[str, list[str]] | None = None) -> None:
+    """Crea la orden y deja listos su aviso y un formulario vacío, sin que Streamlit lo corte.
+
+    Si la página se vuelve a cargar a medio guardado (regresó la señal, cambió de
+    vista), el mismo formulario ``version`` se puede enviar otra vez: espera al
+    primero y no crea otra orden.
+    """
+    def captured(data: dict[str, Any]) -> list[str]:
+        return [prepare_sheet_value(data.get(column)).strip() for column in NEW_ORDER_REQUIRED_COLUMNS]
+
+    with st.session_state.setdefault(tracking_key("aligners_new_lock"), threading.Lock()):
+        saved_version, identifier, saved_values = st.session_state.get(
+            tracking_key("aligners_new_saved"), (None, "", {}))
+        if saved_version == version and captured(saved_values) == captured(values):
+            if saved_values != values:
+                _, notices, message = st.session_state.get(tracking_key("aligners_feedback")) or ([], [], "")
+                st.session_state[tracking_key("aligners_feedback")] = (
+                    [identifier], [*notices, f"La orden {identifier} quedó con lo que capturaste primero: "
+                                             "ábrela y revisa los demás datos."], message)
+            return
+        identifier, warning = create_order(values, current_user, definitions, catalog=catalog)
+        st.session_state[tracking_key("aligners_new_saved")] = (version, identifier, dict(values))
+        st.session_state[tracking_key("aligners_new_version")] = version + 1
+        st.session_state[tracking_key("aligners_feedback")] = (
+            [identifier], [warning] if warning else [], f"Orden {identifier} creada en {current_order_sheet()}.")
+
+
 def locate_new_order(values: list[list[Any]], headers: list[str], order: dict[str, str]) -> int:
     """Renglón donde quedó ``order``: su folio una sola vez y con los mismos datos; 0 si no está."""
     def cell(item: list[Any], column: str) -> str:
@@ -3720,14 +3749,11 @@ def render_new_order(current_user: str, snapshot: dict[str, Any]) -> None:
         submitted = st.form_submit_button("💾 Guardar nueva orden")
     if submitted:
         try:
-            identifier, warning = create_order(row, current_user, definitions, catalog=catalog)
+            save_new_order(row, current_user, definitions, version, catalog=catalog)
         except Exception as exc:
             st.error(f"No se pudo confirmar el guardado: {exc}")
             st.info("Si hubo un error de conexión, actualiza la tabla y verifica la orden antes de reintentar.")
             return
-        st.session_state[tracking_key("aligners_new_version")] = version + 1
-        st.session_state[tracking_key("aligners_feedback")] = (
-            [identifier], [warning] if warning else [], f"Orden {identifier} creada en {current_order_sheet()}.")
         rerun_active_tab()
 
 
