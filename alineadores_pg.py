@@ -42,9 +42,9 @@ from user_permissions import (APP_USERS, VIEW_AND_CREATE_USERS, can_change_statu
                               can_edit_orders, status_only)
 from grid_interactions import pressed_with_last_cell, response_frame
 import dropdown_fields
-from google_access import (REQUEST_TIMEOUT, RowChanged, TabMissing, UnconfirmedWrite, confirmed_request, forget_tabs, google_error_kind,
-                           google_error_text, is_google_sheets_rate_limit_error, limit_client, literal_text,
-                           open_workbook, run_gsheets_request, write_row)
+from google_access import (REQUEST_TIMEOUT, RowChanged, TabMissing, UnconfirmedWrite, confirmed_request, forget_tabs,
+                           google_error_kind, google_error_text, is_google_sheets_rate_limit_error, limit_client,
+                           literal_text, open_workbook, run_gsheets_request, write_row)
 from page_errors import show_load_error
 from save_guard import one_press, uninterrupted, wait_out_quota
 from text_cache import clean_column, normalize_key
