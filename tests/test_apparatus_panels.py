@@ -127,3 +127,85 @@ def test_storage_failure_is_told_in_plain_words_and_keeps_the_stage(book, planni
     press(at, "Guardar cambio de planeación")
     assert "no se guardó" in errors(at).lower() and "endpoint" not in errors(at)
     assert book.find("002")["STATUS"] == "STL PSM ENVIADO" and not book.count("write", "append")
+
+
+# ==============================
+# Pago
+# ==============================
+RECEIPT = ("recibo.pdf", b"%PDF-1.4 demo", "application/pdf")
+
+
+@pytest.fixture
+def payment(book, panel):  # noqa: F811
+    """002 espera el pago de confección y tiene un anticipo registrado."""
+    book.rows[ESTATUS][3] = order("002", "PAGO CONFECCIÓN", PAGO="ANTICIPO")
+    book.rows[TIEMPOS][2] = log(2, "002", "PAGO CONFECCIÓN", **app.get_payment_defaults("PAGO CONFECCIÓN"))
+
+    def open_panel(receipt=False):
+        at = panel("render_pagos_tab", "002")
+        at.selectbox[0].select("TOTAL").run()
+        if receipt:
+            at.file_uploader[0].set_value(RECEIPT).run()
+        book.calls.clear()
+        return at
+    return open_panel
+
+
+def test_payment_is_saved_in_the_order_and_then_in_its_time(book, payment, storage):  # noqa: F811
+    press(payment(receipt=True), "Guardar estado del pago")
+    [key] = storage.objects
+    timed = book.find("002", TIEMPOS)
+    assert book.find("002")["PAGO"] == "TOTAL"
+    assert (timed["PAGO_ESTADO"], timed["PUEDE_AVANZAR"], timed["PAGO_COMPROBANTE"]) == ("Aprobado", "Sí", key)
+    # Se dibuja con una lectura de tiempos, comprueba el pedido antes de subir y otra vez al escribir.
+    assert book.calls[:6] == [("read", TIEMPOS), ("read", ESTATUS), ("read", ESTATUS), ("write", ESTATUS),
+                              ("colour", ESTATUS), ("write", TIEMPOS)]
+
+
+@pytest.mark.parametrize("receipt", [True, False])
+@pytest.mark.parametrize("column, value", [("STATUS", "PAGO PLANEACIÓN"), ("PAGO", "SIN PAGO")])
+def test_an_old_payment_panel_changes_and_uploads_nothing(book, payment, storage, receipt, column, value):  # noqa: F811
+    at = payment(receipt)
+    book.rows[ESTATUS][3][HEADERS.index(column)] = value
+    press(at, "Guardar estado del pago")
+    assert f"Otro usuario cambió {column}" in errors(at)
+    assert not storage.objects and not book.count("write")
+    assert book.find("002")[column] == value and book.find("002", TIEMPOS)["PAGO_ESTADO"] == "Pendiente"
+
+
+def test_payment_without_its_time_is_told_and_can_be_repeated(book, payment):  # noqa: F811
+    book.plan["write", TIEMPOS] = [api_error(400)]
+    at = press(payment(), "Guardar estado del pago")
+    assert book.find("002")["PAGO"] == "TOTAL" and book.find("002", TIEMPOS)["PUEDE_AVANZAR"] == "No"
+    assert "ya quedó en el pedido, pero falta en su registro de tiempo" in errors(at)
+    at.session_state["workbench_feedback"] = ([], [])
+    press(at, "Guardar estado del pago")
+    assert not errors(at) and book.find("002", TIEMPOS)["PUEDE_AVANZAR"] == "Sí"
+
+
+def test_payment_panel_says_the_order_was_moved(book, payment):  # noqa: F811
+    at = payment()
+    book.rows[TIEMPOS][2] = log(2, "002", "EN PLANEACIÓN", PAGO_REQUERIDO="No")
+    at.run()
+    assert any("EN PLANEACIÓN" in warning.value and "Actualizar datos" in warning.value for warning in at.warning)
+
+
+def test_payment_panel_that_cannot_be_read_lets_retry(book, payment):  # noqa: F811
+    at = payment()
+    book.plan["read", TIEMPOS] = [api_error(503)]
+    at.run()
+    assert not at.exception and google_access.DOWN_TEXT in errors(at)
+    press(at, "Reintentar")
+    assert not errors(at) and any("Guardar estado del pago" in button.label for button in at.button)
+
+
+@pytest.mark.parametrize("function, label", [("payment", "Guardar estado del pago"),
+                                             ("planning", "Guardar cambio de planeación")])
+def test_a_started_panel_save_never_runs_in_the_page_thread(request, book, monkeypatch, function, label):  # noqa: F811
+    """Streamlit corta el hilo de la página al recargar; el guardado va en otro."""
+    at = request.getfixturevalue(function)()
+    names = []
+    note = [lambda _: names.append(save_guard.threading.current_thread().name)] * 3
+    book.plan = {("write", ESTATUS): list(note), ("write", TIEMPOS): list(note)}
+    press(at, label)
+    assert len(names) >= 2 and set(names) == {"guardado"}

@@ -5343,23 +5343,41 @@ def upload_error_text(exc: Exception) -> str:
             "en un momento; si se repite, avisa a quien da soporte.")
 
 
-def changed_since_shown(identifier: str, expected_values: dict[str, Any]) -> str:
-    """Motivo para no guardar si el pedido ya no está como se ve en pantalla, o "".
+def upload_if_unchanged(
+    folder: str, identifier: str, files: list[Any], expected_values: dict[str, Any]
+) -> tuple[str, str]:
+    """Sube archivos si el pedido sigue como se ve en pantalla: (dónde quedaron, por qué no se subieron).
 
-    Se consulta antes de subir archivos: un guardado rechazado los dejaría
-    sueltos. Al escribir se comprueba otra vez, porque la subida puede tardar.
+    Se relee antes de subir: un guardado rechazado dejaría archivos sueltos. Al
+    escribir se comprueba otra vez, porque la subida puede tardar.
     """
 
     read_sheet_df.clear(SHEET_ESTATUS)
     try:
         current = get_estatus_row_by_identifier(identifier)
     except Exception as exc:
-        return save_error_text(exc)
+        return "", f"No se guardó nada. {save_error_text(exc)}"
     if current is None:
-        return f"No encontré el registro con {ID_COLUMN} {identifier}."
+        return "", f"No encontré el registro con {ID_COLUMN} {identifier}."
     for column, expected in expected_values.items():
         if not values_equivalent_for_column(column, expected, get_row_value_by_column(current, column, "")):
-            return f"Otro usuario cambió {column}. Pulsa Actualizar datos, revisa el pedido y vuelve a capturarlo."
+            return "", (f"Otro usuario cambió {column}. Pulsa Actualizar datos, revisa el pedido "
+                        "y vuelve a capturarlo.")
+    try:
+        return "\n".join(upload_order_files(folder, identifier, files)), ""
+    except Exception as exc:
+        return "", f"No se guardó nada. {upload_error_text(exc)}"
+
+
+@uninterrupted
+def advance_from_panel(identifier: str, **change: Any) -> str:
+    """Cambia la etapa y deja el aviso para Seguimiento; devuelve por qué no se guardó, o ""."""
+
+    outcome: dict[str, Any] = {}
+    if not advance_case_status(identifier=identifier, outcome=outcome, **change):
+        return outcome.get("error") or "No se pudo cambiar la etapa."
+    warning = outcome.get("warning")
+    st.session_state["workbench_feedback"] = ([identifier], [f"{identifier}: {warning}"] if warning else [])
     return ""
 
 
@@ -5372,23 +5390,53 @@ def save_planning_change(
 
     files_value = file_url.strip()
     if uploaded_files:
-        expected = {STATUS_COLUMN: get_row_value_by_column(row, STATUS_COLUMN, "")}
-        reason = changed_since_shown(identifier, expected)
-        if not reason:
-            try:
-                files_value = "\n".join(upload_order_files("estefano", identifier, uploaded_files))
-            except Exception as exc:
-                reason = upload_error_text(exc)
-        if reason:
-            return f"No se guardó nada. {reason}"
+        files_value, problem = upload_if_unchanged(
+            "estefano", identifier, uploaded_files,
+            {STATUS_COLUMN: get_row_value_by_column(row, STATUS_COLUMN, "")})
+        if problem:
+            return problem
     if files_value:
         comment = f"{comment}\nArchivos de planeación: {files_value}".strip()
-    outcome: dict[str, Any] = {}
-    if not advance_case_status(identifier=identifier, row=row, new_status=new_status, current_user=current_user,
-                               comment=comment, files_url=files_value, outcome=outcome):
-        return outcome.get("error") or "No se pudo cambiar la etapa."
-    warning = outcome.get("warning")
-    st.session_state["workbench_feedback"] = ([identifier], [f"{identifier}: {warning}"] if warning else [])
+    return advance_from_panel(identifier, row=row, new_status=new_status, current_user=current_user,
+                              comment=comment, files_url=files_value)
+
+
+@uninterrupted
+def save_payment(
+    identifier: str, row: pd.Series, *, payment_status: str, authorized_advance: bool, receipt_value: str,
+    receipt_file: Any, tiempos_values: list[list[str]], current_user: str,
+) -> str:
+    """Guarda el pago en el pedido y después en su registro de tiempo.
+
+    Devuelve por qué no se guardó, o "" si ya quedó en el pedido. En ese orden
+    un pago que alguien cambió se rechaza antes de autorizar el avance.
+    """
+
+    expected = {column: get_row_value_by_column(row, column, "") for column in (STATUS_COLUMN, "PAGO")}
+    if receipt_file is not None:
+        receipt_value, problem = upload_if_unchanged("pagos", identifier, [receipt_file], expected)
+        if problem:
+            return problem
+    tiempo_changes = build_payment_authorization_changes(
+        payment_status=payment_status, receipt_value=receipt_value, current_user=current_user,
+        authorized_advance=authorized_advance)
+    result = update_row_by_columna_1(identifier, build_payment_estatus_changes(
+        current_status=normalize_status_alias(expected[STATUS_COLUMN]), payment_status=payment_status,
+        can_advance=tiempo_changes["PUEDE_AVANZAR"] == "Sí", today=app_today()), expected_values=expected)
+    if not result["success"]:
+        return result["error"] or "No se pudo guardar el pago."
+    problems = [f"{identifier}: {result['warning']}"] if result.get("warning") else []
+    try:
+        reason = ("" if update_active_tiempo_row(identifier, tiempo_changes, values=tiempos_values)
+                  else "No encontré su registro activo.")
+    except Exception as exc:
+        reason = save_error_text(exc)
+    if reason:
+        problems.append(f"{identifier}: el pago ya quedó en el pedido, pero falta en su registro de tiempo. "
+                        f"{reason} Vuelve a pulsar Guardar estado del pago.")
+    clear_sheet_data_cache()
+    reset_workbench()
+    st.session_state["workbench_feedback"] = ([] if reason else [identifier], problems)
     return ""
 
 
@@ -5808,8 +5856,17 @@ def render_pagos_tab(current_user: str, selected_row: pd.Series | None = None) -
         selected_id = clean_cell(row[ID_COLUMN]).strip()
     if row is None:
         return
-    row_number, active_payment = get_active_tiempo_row(selected_id)
+    try:
+        tiempos_values = read_tiempos_values(retries=3)
+    except Exception as exc:
+        show_load_error(exc, "el pago de este pedido")
+        return
+    active_payment = next((values for _, values in open_tiempo_rows(tiempos_values, selected_id)), {})
     current_status = normalize_status_alias(get_row_value_by_column(row, STATUS_COLUMN, ""))
+    timed_status = normalize_status_alias(active_payment.get("STATUS", ""))
+    if timed_status and timed_status != current_status:
+        st.warning(f"El registro de tiempo de este pedido ya está en {timed_status}, no en {current_status}. "
+                   "Pulsa Actualizar datos para ver su etapa actual.")
     active_payment_required = clean_cell(active_payment.get("PAGO_REQUERIDO", "")).strip() == "Sí"
     if active_payment:
         render_payment_summary_card(active_payment)
@@ -5837,10 +5894,13 @@ def render_pagos_tab(current_user: str, selected_row: pd.Series | None = None) -
     )
     payment_kind = clean_cell(active_payment.get("TIPO_PAGO_REQUERIDO", "")).strip() or describe_payment_to_validate(row)
     st.info(f"Pago a validar: {payment_kind}.")
+    saved_receipt = clean_cell(active_payment.get("PAGO_COMPROBANTE", "")).strip()
     comprobante_url = st.text_input(
         "Link del comprobante (opcional)",
-        value=clean_cell(active_payment.get("PAGO_COMPROBANTE", "")),
+        value=saved_receipt,
         disabled=not can_edit or not active_payment_required,
+        # Con el folio no pasa a otro pedido; con lo guardado se ve el comprobante recién subido.
+        key=f"pago_link_{selected_id}_{saved_receipt}",
     )
     comprobante_file = st.file_uploader(
         "Subir comprobante (opcional)",
@@ -5865,37 +5925,16 @@ def render_pagos_tab(current_user: str, selected_row: pd.Series | None = None) -
     else:
         st.warning(f"{selected_payment_status} no autoriza el pago ni el avance de STATUS.")
 
-    if st.button("💾 Guardar estado del pago", disabled=not can_edit or not active_payment_required):
-        receipt_value = comprobante_url.strip()
-        if comprobante_file is not None:
-            try:
-                [receipt_value] = upload_order_files("pagos", selected_id, [comprobante_file])
-            except Exception as exc:
-                st.error(f"No se guardó nada. {upload_error_text(exc)}")
-                return
-        tiempo_changes = build_payment_authorization_changes(
-            payment_status=selected_payment_status,
-            receipt_value=receipt_value,
-            current_user=current_user,
-            authorized_advance=authorize_advance,
-        )
-        if not update_active_tiempo_row(selected_id, tiempo_changes):
-            st.error("No se pudo registrar la autorización de pago. Actualiza el pedido e inténtalo de nuevo.")
-            return
-        estatus_changes = build_payment_estatus_changes(
-            current_status=current_status,
-            payment_status=selected_payment_status,
-            can_advance=tiempo_changes["PUEDE_AVANZAR"] == "Sí",
-            today=app_today(),
-        )
-        result = update_row_by_columna_1(selected_id, estatus_changes)
-        if result["success"]:
-            clear_sheet_data_cache()
-            reset_workbench()
-            st.success("Estado de pago guardado.")
-            rerun_active_tab()
+    if st.button("💾 Guardar estado del pago", disabled=not can_edit or not active_payment_required,
+                 key=f"pago_guardar_{selected_id}"):
+        problem = save_payment(
+            selected_id, row, payment_status=selected_payment_status, authorized_advance=authorize_advance,
+            receipt_value=comprobante_url.strip(), receipt_file=comprobante_file,
+            tiempos_values=tiempos_values, current_user=current_user)
+        if problem:
+            st.error(problem)
         else:
-            st.error(result["error"] or "No se pudo actualizar el estado de pago.")
+            rerun_active_tab()
     if current_status in PAYMENT_STATUSES:
         can_advance, _ = can_advance_from_payment(selected_id, current_status, current_user)
         if can_advance:
@@ -5905,8 +5944,14 @@ def render_pagos_tab(current_user: str, selected_row: pd.Series | None = None) -
             else:
                 options = [status for status in get_allowed_next_statuses(apparatus, current_status) if status != current_status and status != "CANCELO"]
                 next_status = options[0] if options else current_status
-            if st.button(f"➡️ Avanzar al siguiente proceso: {next_status}", disabled=not can_edit):
-                if advance_case_status(identifier=selected_id, row=row, new_status=next_status, current_user=current_user, comment="Avance posterior a aprobación de pago"):
+            if st.button(f"➡️ Avanzar al siguiente proceso: {next_status}", disabled=not can_edit,
+                         key=f"pago_avanzar_{selected_id}_{current_status}"):
+                problem = advance_from_panel(
+                    selected_id, row=row, new_status=next_status, current_user=current_user,
+                    comment="Avance posterior a aprobación de pago")
+                if problem:
+                    st.error(problem)
+                else:
                     rerun_active_tab()
 
 
