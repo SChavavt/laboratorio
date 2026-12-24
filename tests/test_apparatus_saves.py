@@ -196,3 +196,49 @@ def test_colour_never_fails_a_save(book, failure):
     result = app.update_row_by_columna_1("002", {"STATUS": "EN PLANEACIÓN"})
     assert result["success"] and book.find("002")["STATUS"] == "EN PLANEACIÓN"
     assert sum(book.waits) <= 1  # Corre con el candado de todos tomado: casi no espera.
+
+
+@pytest.mark.parametrize("checked", [None, {"NOMBRE PACIENTE": "Paciente 002"}])
+def test_row_deleted_while_saving_never_changes_another_order(book, checked):
+    book.plan["write", ESTATUS] = [delete_first_order]
+    result = app.update_row_by_columna_1("002", {"NOMBRE PACIENTE": "Nuevo", "PAGO": "TOTAL"}, expected_values=checked)
+    assert result["success"]
+    assert (book.find("002")["NOMBRE PACIENTE"], book.find("002")["PAGO"]) == ("Nuevo", "TOTAL")
+    assert (book.find("003")["NOMBRE PACIENTE"], book.find("003")["PAGO"]) == ("Paciente 003", "")
+    assert "002" in result["warning"] and "003" in result["warning"]
+
+
+def test_lost_reply_is_a_good_save_and_an_unknown_one_says_so(book):
+    book.lose = [("write", ESTATUS)]
+    assert app.update_row_by_columna_1("002", {"NOMBRE PACIENTE": "Nuevo"})["success"]
+    book.plan["write", ESTATUS] = [requests.exceptions.ConnectionError("corte")]
+    result = app.update_row_by_columna_1("003", {"NOMBRE PACIENTE": "Nuevo"})
+    assert not result["success"] and result["service_error"]
+    assert "no se pudo confirmar" in result["error"]
+    assert book.find("003")["NOMBRE PACIENTE"] == "Paciente 003"
+
+
+@pytest.mark.parametrize("operation", ["read", "write"])
+def test_google_failures_are_explained_in_plain_words(book, operation):
+    book.plan[operation, ESTATUS] = [api_error(429)] * 9
+    result = app.update_row_by_columna_1("002", {"NOMBRE PACIENTE": "Nuevo"})
+    assert not result["success"] and result["service_error"]
+    assert google_access.QUOTA_TEXT in result["error"] and "429" not in result["error"]
+
+
+@pytest.mark.parametrize("text", ["3/7", "10-12", "00123", "- falta STL", "+ agregar banda", "=mordida abierta",
+                                  "'entre comillas'", "Falta STL"])
+def test_free_text_stays_as_written(book, text):
+    assert app.update_row_by_columna_1("002", {"DETALLE COMENTARIOS": text, "NOMBRE DOCTOR": text,
+                                               "FECHA DE RECEPCIÓN": "2026/12/24"})["success"]
+    saved = book.find("002")
+    assert (saved["DETALLE COMENTARIOS"], saved["NOMBRE DOCTOR"]) == (text, text)
+    # Las fechas se siguen tecleando: la fórmula de la hoja las necesita.
+    assert saved["FECHA DE RECEPCIÓN"] == "2026/12/24"
+
+
+def test_repeated_folio_is_never_guessed(book):
+    book.rows[ESTATUS].append(order("002", patient="Copia"))
+    result = app.update_row_by_columna_1("002", {"NOMBRE PACIENTE": "Nuevo"})
+    assert not result["success"] and "duplicado" in result["error"] and not result["service_error"]
+    assert not book.count("write")

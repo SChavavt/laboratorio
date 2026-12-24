@@ -15,7 +15,8 @@ from typing import Any
 import boto3
 import gspread
 import pandas as pd
-from google_access import limit_client, run_gsheets_request
+from google_access import (RowChanged, UnconfirmedWrite, google_error_text, limit_client,
+                           run_gsheets_request, write_row)
 from order_identifiers import identifier_resolver
 from page_errors import show_load_error
 from text_cache import normalize_key
@@ -668,6 +669,7 @@ TEXT_AREA_COLUMNS = {
 # rango (incluso con USER_ENTERED) rompe la fórmula (#REF!) y deja en blanco
 # todas las fechas de entrega: la app sólo la lee y nunca la escribe.
 ESTATUS_FORMULA_COLUMNS = ("FECHA PARA ENTREGA",)
+FREE_TEXT_COLUMNS = {"NOMBRE DOCTOR", "NOMBRE PACIENTE", "DETALLE COMENTARIOS", "DETALLES & COMENTARIOS FINALES"}
 FORMULA_DELIVERY_HELP = (
     "La calcula la hoja: FECHA/HORA ENVÍO STEFANO + 6 días hábiles. La app no la "
     "modifica; la salida proyectada por etapas está en ENTREGA ESTIMADA."
@@ -1017,6 +1019,12 @@ def clean_cell(value: Any) -> str:
     return "" if text.strip().lower() == "nan" else text
 
 
+def row_cell(row: list[Any], position: int | None) -> str:
+    """Texto de una celda por posición (desde 1); "" si el renglón es más corto o falta la columna."""
+
+    return clean_cell(row[position - 1]).strip() if position and position <= len(row) else ""
+
+
 def prepare_sheet_value(value: Any) -> str:
     """Formatea valores para enviarlos de forma segura a Google Sheets."""
 
@@ -1029,6 +1037,20 @@ def prepare_sheet_value(value: Any) -> str:
     if isinstance(value, float) and value.is_integer():
         value = int(value)
     return str(value)
+
+
+def estatus_cell_value(column: str, value: Any) -> str:
+    """Valor para ESTATUS APARATOS; el texto libre queda tal como se escribió.
+
+    Google interpreta lo que recibe como si se tecleara: «3/7» sería una fecha,
+    «00123» un número y «- falta STL» un error. El apóstrofo inicial lo evita y
+    no se guarda ni se muestra. Fechas, montos, listas y folios van sin él.
+    """
+
+    text = prepare_sheet_value(value)
+    if canonical_column_name(column) in FREE_TEXT_COLUMNS and not re.fullmatch(r"([^\W\d_]\D*)?", text):
+        return f"'{text}"
+    return text
 
 
 def ensure_unique_column_names(columns: list[str]) -> list[str]:
@@ -3169,6 +3191,18 @@ def estatus_formula_positions(headers: list[str]) -> set[int]:
             if (position := get_header_position(headers, column)) is not None}
 
 
+def save_error_text(exc: Exception) -> str:
+    """Motivo de un guardado fallido en palabras sencillas; lo técnico va al registro."""
+
+    logging.getLogger("laboratorio").error("Guardado fallido", exc_info=exc)
+    if isinstance(exc, (RowChanged, UnconfirmedWrite)):
+        return str(exc)
+    return google_error_text(exc) or (
+        str(exc) if isinstance(exc, ValueError) else
+        f"Algo inesperado lo impidió ({type(exc).__name__}). Vuelve a intentar; "
+        "si se repite, avisa a quien da soporte.")
+
+
 @serialized_order_write
 def update_row_by_columna_1(
     identifier: str, changes: dict[str, Any], *, expected_values: dict[str, Any] | None = None
@@ -3177,15 +3211,24 @@ def update_row_by_columna_1(
 
     Las columnas de ESTATUS_FORMULA_COLUMNS se descartan siempre (quedan en
     ``protected_columns``): escribirlas rompería la fórmula de la hoja.
+
+    ``error`` explica por qué no se guardó; ``service_error`` dice que el
+    problema es de Google y no de este pedido (un lote debe detenerse), y
+    ``warning`` avisa si hubo que corregir un renglón que alguien movió.
     """
 
     result = {"success": False, "updated_columns": [], "skipped_columns": [],
-              "protected_columns": [], "error": ""}
+              "protected_columns": [], "error": "", "service_error": False, "warning": ""}
     if not changes:
         return result
 
-    worksheet = get_worksheet(SHEET_ESTATUS)
-    values = run_gsheets_request(lambda: worksheet.get_all_values())
+    try:
+        worksheet = get_worksheet(SHEET_ESTATUS)
+        values = run_gsheets_request(lambda: worksheet.get_all_values())
+    except Exception as exc:
+        result["skipped_columns"] = list(changes)
+        result.update(error=f"No se guardó nada. {save_error_text(exc)}", service_error=True)
+        return result
     if not values:
         result["skipped_columns"] = list(changes)
         result["error"] = "La hoja ESTATUS APARATOS está vacía."
@@ -3203,33 +3246,27 @@ def update_row_by_columna_1(
         result["error"] = f"No encontré la columna obligatoria {ID_COLUMN}."
         return result
 
-    id_index = id_position - 1
-    target_row_number: int | None = None
-    for row_number, row in enumerate(values[2:], start=3):
-        row_identifier = row[id_index] if id_index < len(row) else ""
-        if clean_cell(row_identifier).strip() == clean_cell(identifier).strip():
-            target_row_number = row_number
-            break
-
-    if target_row_number is None:
+    folio = clean_cell(identifier).strip()
+    target_rows = [row_number for row_number, row in enumerate(values[2:], start=3)
+                   if row_cell(row, id_position) == folio]
+    if len(target_rows) != 1:
         result["skipped_columns"] = list(changes)
-        result["error"] = f"No encontré el registro con {ID_COLUMN} {identifier}."
+        result["error"] = (
+            f"El folio {folio} está duplicado en ESTATUS APARATOS (renglones "
+            f"{', '.join(map(str, target_rows))}). Corrígelo en Google Sheets antes de editar."
+            if target_rows else f"No encontré el registro con {ID_COLUMN} {identifier}.")
         return result
 
-    if expected_values is not None:
-        matches = [item for item in values[2:]
-                   if id_index < len(item) and clean_cell(item[id_index]).strip() == clean_cell(identifier).strip()]
-        if len(matches) != 1:
-            result["error"] = "El folio está duplicado. Corrige el identificador antes de editar."
+    target_row_number = target_rows[0]
+    current_row = values[target_row_number - 1]
+    for column, expected in (expected_values or {}).items():
+        actual = row_cell(current_row, get_header_position(headers, column))
+        if not values_equivalent_for_column(column, expected, actual):
+            result["error"] = (f"Otro usuario cambió {column}. Pulsa Actualizar datos, "
+                               "revisa el pedido y vuelve a capturarlo.")
             return result
-        for column, expected in expected_values.items():
-            position = get_header_position(headers, column)
-            actual = matches[0][position - 1] if position and position <= len(matches[0]) else ""
-            if not values_equivalent_for_column(column, expected, actual):
-                result["error"] = f"Otro usuario cambió {column}. Actualiza la tabla antes de guardar."
-                return result
 
-    updates = []
+    cells: dict[int, str] = {}
     canonical_changes: dict[str, Any] = {}
     protected_positions = estatus_formula_positions(headers)
     for column, value in changes.items():
@@ -3243,13 +3280,11 @@ def update_row_by_columna_1(
         if column_position in protected_positions:
             result["protected_columns"].append(column)
             continue
-        updates.append(
-            Cell(target_row_number, column_position, prepare_sheet_value(value))
-        )
+        cells[column_position] = estatus_cell_value(column, value)
         result["updated_columns"].append(column)
         canonical_changes[canonical_column_name(column)] = value
 
-    if not updates:
+    if not cells:
         result["error"] = (
             f"{', '.join(result['protected_columns'])}: la calcula la hoja y la app no la modifica."
             if result["protected_columns"]
@@ -3260,20 +3295,21 @@ def update_row_by_columna_1(
     try:
         # Guardar una corrección real registra su fecha en el mismo write que
         # los datos; una lectura, un fallo o un guardado sin cambios no la mueve.
-        current_row = values[target_row_number - 1]
+        stamp, stamp_position, header_cells = "", 0, []
         if any(not values_equivalent_for_column(
-            column, current_row[position - 1] if position <= len(current_row) else "", value
-        ) for column, value in canonical_changes.items()
-            if (position := get_header_position(headers, column)) is not None):
-            headers, activity_position, header_cells = prepare_activity_column(worksheet, values)
-            updates.extend([*header_cells, Cell(target_row_number, activity_position, edit_timestamp(app_now()))])
-        run_gsheets_request(
-        lambda: worksheet.update_cells(updates, value_input_option="USER_ENTERED")
-    )
+                column, row_cell(current_row, get_header_position(headers, column)), value)
+                for column, value in canonical_changes.items()):
+            headers, stamp_position, header_cells = prepare_activity_column(worksheet, values)
+            stamp = cells[stamp_position] = edit_timestamp(app_now())
+        target_row_number, result["warning"] = write_row(
+            worksheet, target_row_number, cells, key={id_position: folio}, values=values, first_row=3,
+            header_cells=header_cells,
+            # La fecha (con microsegundos) viaja con los datos: si está, esta escritura llegó.
+            was_saved=lambda row: not stamp or row_cell(row, stamp_position) == stamp)
     except Exception as exc:
         result["skipped_columns"] = [*result["updated_columns"], *result["skipped_columns"]]
         result["updated_columns"] = []
-        result["error"] = f"Google Sheets rechazó la actualización: {exc}"
+        result.update(error=save_error_text(exc), service_error=not isinstance(exc, RowChanged))
         return result
 
     apply_estatus_row_styles(worksheet, headers, target_row_number, canonical_changes)
