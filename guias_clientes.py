@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
 from typing import Mapping
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -27,6 +28,9 @@ from guias_lectura import ADDRESS_KEYS, leer_texto, nombre_estado, normalizar
 
 MAX_ADDRESSES_PER_CLIENT = 3
 SOURCE_SHEETS = ("data_pedidos", "datos_pedidos")
+APP_TIMEZONE = ZoneInfo("America/Mexico_City")
+# "…15:00:00Z" o "…15:00-06:00": una hora con zona no se puede ordenar con las demás.
+_ZONED_TIME = r"(?i)\d:\d{2}(?::\d{2}(?:\.\d+)?)?\s*(?:Z|UTC|GMT|[+-]\d{2}(?::?\d{2})?)$"
 
 # Etiqueta que escribe build_dhl_mexico_address_payload (app_v y guias_pg) → campo.
 PAYLOAD_LABELS = {
@@ -91,6 +95,21 @@ def _name_key(name: str) -> str:
     return re.sub(r"[^a-z0-9 ]", "", normalizar(name)).strip()
 
 
+def parse_datetime_series(series: pd.Series) -> pd.Series:
+    """Fechas de la hoja, sin zona; las que traen zona horaria pasan a hora de México."""
+
+    text = series.astype(str).str.strip()
+    zoned = text.str.contains(_ZONED_TIME, regex=True)
+    try:
+        dates = pd.to_datetime(text.mask(zoned), errors="coerce", format="mixed")
+    except (TypeError, ValueError):
+        dates = pd.to_datetime(text.mask(zoned), errors="coerce")
+    if zoned.any():
+        moments = pd.to_datetime(text[zoned], errors="coerce", format="mixed", utc=True)
+        dates[zoned] = moments.dt.tz_convert(APP_TIMEZONE).dt.tz_localize(None)
+    return dates
+
+
 def _rows(sources: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
     columns = ["ID_Pedido", "Cliente", "Folio_Factura", "Hora_Registro", "Fecha_Entrega", "Direccion_Guia_Retorno"]
     frames = []
@@ -105,13 +124,7 @@ def _rows(sources: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
     if not frames:
         return pd.DataFrame(columns=[*columns, "Hoja", "Fecha"])
     rows = pd.concat(frames, ignore_index=True)
-    try:
-        registered = pd.to_datetime(rows["Hora_Registro"], errors="coerce", format="mixed")
-        delivery = pd.to_datetime(rows["Fecha_Entrega"], errors="coerce", format="mixed")
-    except (TypeError, ValueError):
-        registered = pd.to_datetime(rows["Hora_Registro"], errors="coerce")
-        delivery = pd.to_datetime(rows["Fecha_Entrega"], errors="coerce")
-    rows["Fecha"] = registered.fillna(delivery)
+    rows["Fecha"] = parse_datetime_series(rows["Hora_Registro"]).fillna(parse_datetime_series(rows["Fecha_Entrega"]))
     # Un mismo registro puede estar en las dos hojas: se cuenta una sola vez.
     with_id = rows["ID_Pedido"].str.strip().ne("")
     rows = pd.concat([rows[with_id].drop_duplicates("ID_Pedido"), rows[~with_id]], ignore_index=True)

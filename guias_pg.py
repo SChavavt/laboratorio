@@ -26,7 +26,7 @@ import streamlit as st
 from google.oauth2.service_account import Credentials
 from google_access import limit_client, run_gsheets_request
 from streamlit.errors import StreamlitAPIException
-from guias_clientes import SavedAddress, build_client_directory, saved_address_label
+from guias_clientes import SavedAddress, build_client_directory, parse_datetime_series, saved_address_label
 from guias_lectura import UPLOAD_TYPES, Lectura, combinar_lecturas, leer_archivo, leer_texto, normalizar
 from user_permissions import can_edit_orders
 
@@ -460,13 +460,6 @@ def _with_columns(df: pd.DataFrame | None, columns: Sequence[str]) -> pd.DataFra
         if column not in df.columns:
             df[column] = ""
     return df.fillna("").astype(str)
-
-
-def parse_datetime_series(series: pd.Series) -> pd.Series:
-    try:
-        return pd.to_datetime(series, errors="coerce", format="mixed")
-    except (TypeError, ValueError):
-        return pd.to_datetime(series, errors="coerce")
 
 
 def _with_request_dates(df: pd.DataFrame) -> pd.DataFrame:

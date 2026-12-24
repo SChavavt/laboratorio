@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import guias_pg as guides
@@ -150,6 +151,18 @@ def sources():
          "Tipo_Envio": guia, "Hora_Registro": "2026-07-02 09:00:00"},
     ])
     return {guides.SHEET_PEDIDOS_OPERATIVOS: pedidos, guides.SHEET_PEDIDOS_HISTORICOS: viejo}
+
+
+@pytest.mark.parametrize("typed", ["2026-09-24T17:00:00Z", "2026-09-24 11:00-06:00", "2026-09-24T11:00:00.000-0600"])
+def test_one_time_with_zone_does_not_break_the_lists(typed):
+    book = sources()
+    orders = book[guides.SHEET_PEDIDOS_OPERATIVOS]
+    orders.loc[orders["ID_Pedido"].eq("PED-A"), "Hora_Registro"] = typed
+    dataset = guides.build_guides_dataset(book)
+    # Queda en hora de México y en su lugar, entre las demás.
+    assert dataset["ID_Pedido"].tolist() == ["PED-A", "PED-D", "PED-F", "PED-B", "PED-OLD"]
+    assert dataset.loc[0, "Hora_Registro_dt"] == datetime(2026, 9, 24, 11)
+    assert guides.recent_guides(dataset, now=NOW)["ID_Pedido"].tolist()[0] == "PED-A"
 
 
 def test_dataset_keeps_only_guide_requests_that_already_have_a_guide():
