@@ -15,10 +15,11 @@ from typing import Any
 import boto3
 import gspread
 import pandas as pd
-from google_access import (RowChanged, UnconfirmedWrite, confirmed_request, google_error_text,
-                           limit_client, run_gsheets_request, write_row)
+from google_access import (RowChanged, UnconfirmedWrite, confirmed_request, give_back, google_error_text,
+                           limit_client, run_gsheets_request, send_cells, write_row)
 from order_identifiers import identifier_resolver, matches_identifier
 from page_errors import show_load_error
+from save_guard import uninterrupted
 from text_cache import normalize_key
 import streamlit as st
 import streamlit.components.v1 as components
@@ -3396,94 +3397,194 @@ NEW_ORDER_ESTATUS_FIELDS = [
     "ARCHIVOS RECIBIDOS",
     "FECHA DE RECEPCIÓN",
 ]
+# Renglones que se agregan de una vez cuando ESTATUS APARATOS se llena.
+NEW_ORDER_EXTRA_ROWS = 100
 
 
 def find_first_available_estatus_row(values: list[list[str]], headers: list[str]) -> int:
-    """Encuentra la primera fila donde Columna 1 esté vacía."""
+    """Encuentra el primer renglón sin datos de un pedido.
 
-    id_position = get_header_position(headers, ID_COLUMN)
-    if id_position is None:
-        raise ValueError(f"No se encontró la columna {ID_COLUMN} en ESTATUS APARATOS.")
+    Uno sin folio pero con doctor o paciente se está capturando a mano: no está
+    libre. Otras columnas (listas, casillas o fórmulas ya preparadas) no cuentan.
+    """
 
-    id_index = id_position - 1
+    protected_positions = estatus_formula_positions(headers)
+    positions = [position for column in NEW_ORDER_ESTATUS_FIELDS
+                 if (position := get_header_position(headers, column)) and position not in protected_positions]
     for row_number, row in enumerate(values[2:], start=3):
-        current_id = row[id_index] if id_index < len(row) else ""
-        if not clean_cell(current_id).strip():
+        if not any(row_cell(row, position) for position in positions):
             return row_number
 
     return len(values) + 1
 
 
+def generate_unique_columna_1_id(existing_ids: set[str]) -> str:
+    """Genera un ID con formato DDMMAAAA-NNN para Columna 1 que no esté en ``existing_ids``."""
+
+    date_prefix = app_today().strftime("%d%m%Y")
+    sequence = 1
+    while (candidate := f"{date_prefix}-{sequence:03d}") in existing_ids:
+        sequence += 1
+    return candidate
+
+
+def give_back_covered_order(
+    worksheet, values: list[list[str]], row_number: int, cells: dict[int, Any], *,
+    folio: str, id_position: int, above: str,
+) -> tuple[bool, str]:
+    """Repara el pedido que un alta tapó porque alguien insertó renglones en ese instante.
+
+    ``values`` es la hoja antes de escribir y ``above`` el folio que quedó arriba
+    del alta. Devuelve (hay que escribir el alta en otro renglón, aviso).
+    """
+
+    moved = f"Alguien movió renglones en la hoja mientras se guardaba {folio}."
+    try:
+        present = {row_cell(row, id_position) for row in run_gsheets_request(worksheet.get_all_values)[2:]} - {""}
+    except Exception:
+        return False, f"{moved} Revisa en Google Sheets que no falte ningún pedido."
+    last = max((number for number, row in enumerate(values[2:], start=3)
+                if row_cell(row, id_position) in present), default=2)
+    covered = row_cell(values[last], id_position) if last + 1 < row_number else ""
+    if not covered:
+        return False, ""  # Se ordenaron o borraron renglones: el alta no tapó a nadie.
+    if above != row_cell(values[last - 1], id_position):
+        return False, f"{moved} Ya no encuentro {covered}; revísalo en Google Sheets."
+    give_back(worksheet, row_number, cells, {id_position: covered}, values, 3, folio)
+    return True, f"{moved} El alta cayó un momento en {covered} y se corrigió; revisa los dos."
+
+
 @serialized_order_write
-def append_estatus_row(row_dict: dict[str, Any]) -> int:
-    """Escribe un nuevo pedido en ESTATUS APARATOS y devuelve el renglón usado."""
+def append_estatus_row(
+    row_dict: dict[str, Any], *, reserved_ids: set[str] = frozenset(), pending: dict[str, Any] | None = None
+) -> tuple[int, str, str]:
+    """Crea un pedido en ESTATUS APARATOS y devuelve (renglón, folio, aviso).
+
+    El folio y el renglón se eligen con la misma lectura y el candado tomado:
+    dos altas a la vez no se enciman. ``reserved_ids`` son folios ya usados en
+    la bitácora. ``pending`` conserva folio y marca de un alta cuyo resultado no
+    se supo: si ya está en la hoja, no se crea otra.
+    """
 
     worksheet = get_worksheet(SHEET_ESTATUS)
     values = run_gsheets_request(lambda: worksheet.get_all_values())
     if len(values) < 2:
         raise ValueError("No se encontraron encabezados en la fila 2 de ESTATUS APARATOS.")
-
-    headers = values[1]
-    target_row = find_first_available_estatus_row(values, headers)
-
-    updates = []
-    # Nunca se escribe una columna calculada por la hoja, ni siquiera vacía.
-    protected_positions = estatus_formula_positions(headers)
-    for column in NEW_ORDER_ESTATUS_FIELDS:
-        if column not in row_dict:
-            continue
-
-        column_position = get_header_position(headers, column)
-        if column_position is None or column_position in protected_positions:
-            continue
-
-        updates.append(
-            Cell(
-                row=target_row,
-                col=column_position,
-                value=prepare_sheet_value(row_dict[column]),
-            )
-        )
-
-    if not updates:
-        raise ValueError("No hay campos válidos para guardar en ESTATUS APARATOS.")
-
-    headers, activity_position, header_cells = prepare_activity_column(worksheet, values)
-    updates.extend([*header_cells, Cell(target_row, activity_position, edit_timestamp(app_now()))])
-    run_gsheets_request(
-        lambda: worksheet.update_cells(updates, value_input_option="USER_ENTERED")
-    )
-    apply_estatus_row_styles(worksheet, headers, target_row, row_dict)
-    return target_row
-
-
-def generate_unique_columna_1_id() -> str:
-    """Genera un ID único con formato DDMMAAAA-NNN para Columna 1."""
-
-    values = run_gsheets_request(lambda: get_worksheet(SHEET_ESTATUS).get_all_values())
-    if len(values) < 2:
-        raise ValueError("No se encontraron encabezados en la fila 2 de ESTATUS APARATOS.")
-
-    headers = values[1]
-    id_position = get_header_position(headers, ID_COLUMN)
+    id_position = get_header_position(values[1], ID_COLUMN)
     if id_position is None:
         raise ValueError(f"No se encontró la columna {ID_COLUMN} en ESTATUS APARATOS.")
+    headers, stamp_position, header_cells = prepare_activity_column(worksheet, values)
+    pending = {} if pending is None else pending
 
-    id_index = id_position - 1
-    existing_ids = {
-        clean_cell(row[id_index]).strip()
-        for row in values[2:]
-        if id_index < len(row) and clean_cell(row[id_index]).strip()
-    }
-    date_prefix = app_today().strftime("%d%m%Y")
-    sequence = 1
-    candidate = f"{date_prefix}-{sequence:03d}"
+    def saved_row(rows: list[list[str]]) -> int:
+        return next((number for number, row in enumerate(rows[2:], start=3)
+                     if pending.get("id") and row_cell(row, id_position) == pending["id"]
+                     and row_cell(row, stamp_position) == pending["stamp"]), 0)
 
-    while candidate in existing_ids:
-        sequence += 1
-        candidate = f"{date_prefix}-{sequence:03d}"
+    if row_number := saved_row(values):
+        return row_number, pending["id"], ""
 
-    return candidate
+    used_ids = {row_cell(row, id_position) for row in values[2:]} | set(reserved_ids)
+    folio = clean_cell(row_dict.get(ID_COLUMN, "")).strip()
+    if not folio:
+        folio = pending.get("id", "")
+        folio = folio if folio and folio not in used_ids else generate_unique_columna_1_id(used_ids)
+    pending.update(id=folio, stamp=edit_timestamp(app_now()))
+
+    # Nunca se escribe una columna calculada por la hoja, ni siquiera vacía.
+    protected_positions = estatus_formula_positions(headers)
+    cells = {position: sheet_cell_value(column, row_dict[column]) for column in NEW_ORDER_ESTATUS_FIELDS
+             if column in row_dict and (position := get_header_position(headers, column))
+             and position not in protected_positions}
+    cells.update({id_position: folio, stamp_position: pending["stamp"]})
+
+    def send():
+        nonlocal values, row_number
+        if row_number:  # Tras una espera, el renglón libre pudo ocuparse.
+            values = worksheet.get_all_values()
+        row_number = find_first_available_estatus_row(values, headers)
+        # El folio de arriba viaja sin tocarse: si vuelve otro, alguien movió renglones.
+        return send_cells(worksheet, [*header_cells, Cell(row_number - 1, id_position, None),
+                                      *(Cell(row_number, position, value) for position, value in cells.items())])
+
+    def send_with_room():
+        try:
+            return send()
+        except gspread.exceptions.APIError as exc:
+            if "exceeds grid limits" not in str(exc):
+                raise
+        # La hoja se quedó sin renglones y Google rechazó toda la escritura.
+        worksheet.spreadsheet.batch_update({"requests": [{"appendDimension": {
+            "sheetId": worksheet.id, "dimension": "ROWS", "length": NEW_ORDER_EXTRA_ROWS}}]})
+        return send()
+
+    def was_saved() -> bool:
+        nonlocal row_number
+        found = saved_row(worksheet.get_all_values())
+        row_number = found or row_number
+        return bool(found)
+
+    warning = ""
+    for _ in range(3):
+        landed = confirmed_request(send_with_room, was_saved)
+        above = landed(row_number - 1, id_position) if landed else ""
+        if landed is None or above == row_cell(values[row_number - 2], id_position):
+            break
+        again, warning = give_back_covered_order(
+            worksheet, values, row_number, cells, folio=folio, id_position=id_position, above=above)
+        if not again:
+            break
+    else:
+        raise RowChanged(f"Los renglones de la hoja se están moviendo y {folio} no se guardó. Vuelve a intentar.")
+
+    apply_estatus_row_styles(worksheet, headers, row_number, row_dict)
+    return row_number, folio, warning
+
+
+@uninterrupted
+def save_new_order(row_dict: dict[str, Any]) -> str:
+    """Crea el pedido con su primer tiempo y deja listo el aviso; devuelve el motivo si no se guardó."""
+
+    # Un alta sin confirmar conserva su folio: al pulsar otra vez con los mismos
+    # datos primero se busca en la hoja, en vez de crear un pedido repetido.
+    pending = st.session_state.get("nuevo_pedido_pending") or {}
+    if pending.get("order") != row_dict:
+        pending = {"order": dict(row_dict)}
+    st.session_state["nuevo_pedido_pending"] = pending
+    try:
+        tiempos_values = read_tiempos_values()
+        id_position = canonical_tiempos_headers(tiempos_values[0]).index(ID_COLUMN) + 1
+        target_row, identifier, warning = append_estatus_row(
+            row_dict, reserved_ids={row_cell(row, id_position) for row in tiempos_values[1:]}, pending=pending)
+    except UnconfirmedWrite as exc:
+        save_error_text(exc)
+        return ("Google no contestó y no se pudo confirmar si el pedido quedó guardado. Vuelve a pulsar "
+                "Guardar nuevo pedido sin cambiar los datos: si ya está en la hoja, no se repite.")
+    except Exception as exc:
+        return f"No se guardó el pedido. {save_error_text(exc)}"
+    st.session_state.pop("nuevo_pedido_pending", None)
+
+    log_text = "y también se registró el log inicial en TIEMPOS_APARATOS."
+    try:
+        if not open_tiempo_rows(tiempos_values, identifier):
+            register_status_change(
+                identifier=identifier,
+                apparatus=row_dict[APARATO_COLUMN],
+                previous_status="",
+                new_status=row_dict[STATUS_COLUMN],
+                change_comment="Registro inicial desde app",
+                values=tiempos_values,
+            )
+    except Exception as exc:
+        log_text = ("pero quedó pendiente el log inicial en TIEMPOS_APARATOS. "
+                    f"{save_error_text(exc)} No captures otra vez el pedido: su tiempo empezará en la siguiente etapa.")
+    clear_sheet_data_cache()
+    st.session_state["nuevo_pedido_success_message"] = " ".join(filter(None, (
+        f"Pedido {identifier} guardado en ESTATUS APARATOS en la fila {target_row}; {log_text}", warning)))
+    st.session_state["nuevo_pedido_form_version"] = st.session_state.get("nuevo_pedido_form_version", 0) + 1
+    st.session_state["nuevo_pedido_show_celebration"] = True
+    reset_workbench()
+    return ""
 
 
 def columna_1_exists(identifier: str) -> bool:
@@ -4150,13 +4251,6 @@ def render_nuevo_pedido_tab() -> None:
         st.error("Elige el APARATO: con él se asigna la etapa inicial y empieza a contar su tiempo.")
         return
 
-    try:
-        cleaned_identifier = generate_unique_columna_1_id()
-    except Exception as exc:
-        st.error("No se pudo generar automáticamente un ID único para Columna 1.")
-        st.exception(exc)
-        return
-
     clean_aparato = clean_display_value(aparato)
     clean_vendedor = dropdown_fields.canonical_vendor(vendedor)
     clean_servicio = clean_display_value(servicio)
@@ -4166,7 +4260,6 @@ def render_nuevo_pedido_tab() -> None:
     default_status = default_flow[0][0] if default_flow else ""
 
     row_dict = {
-        ID_COLUMN: cleaned_identifier,
         "APARATO": clean_aparato,
         STATUS_COLUMN: default_status,
         "NOMBRE DOCTOR": nombre_doctor,
@@ -4178,44 +4271,9 @@ def render_nuevo_pedido_tab() -> None:
         "FECHA DE RECEPCIÓN": format_sheet_date(fecha_recepcion),
     }
 
-    try:
-        target_row = append_estatus_row(row_dict)
-    except Exception as exc:
-        st.error("No se pudo guardar el nuevo pedido en ESTATUS APARATOS.")
-        st.exception(exc)
+    if error := save_new_order(row_dict):
+        st.error(error)
         return
-
-    timing_log_saved = False
-    if default_status:
-        try:
-            register_status_change(
-                identifier=cleaned_identifier,
-                apparatus=clean_aparato,
-                previous_status="",
-                new_status=default_status,
-                change_comment="Registro inicial desde app",
-            )
-            timing_log_saved = True
-        except Exception as exc:
-            st.warning(
-                "El pedido sí se guardó en ESTATUS APARATOS, "
-                "pero no se pudo registrar el log inicial en TIEMPOS_APARATOS."
-            )
-            st.exception(exc)
-
-    clear_sheet_data_cache()
-    log_text = (
-        "y también se registró el log inicial en TIEMPOS_APARATOS"
-        if timing_log_saved
-        else "pero quedó pendiente el log inicial en TIEMPOS_APARATOS"
-    )
-    st.session_state["nuevo_pedido_success_message"] = (
-        f"Pedido {cleaned_identifier} guardado en ESTATUS APARATOS "
-        f"en la fila {target_row}; {log_text}."
-    )
-    st.session_state["nuevo_pedido_form_version"] = form_version + 1
-    st.session_state["nuevo_pedido_show_celebration"] = True
-    reset_workbench()
     rerun_active_tab()
 
 

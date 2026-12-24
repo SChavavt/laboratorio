@@ -1,12 +1,16 @@
 """Guardar en Aparatos: cada cambio en su pedido, sin dejar nada a medias ni callado."""
+import contextlib
 import re
+import threading
 from datetime import datetime
+from pathlib import Path
 
 import gspread
 import pandas as pd
 import pytest
 import requests
 from gspread.utils import a1_to_rowcol
+from streamlit.testing.v1 import AppTest
 
 import google_access
 import lab_pg as app
@@ -18,8 +22,9 @@ REAL = {name: getattr(app, name) for name in (
     "read_sheet_values", "get_worksheet", "register_status_change", "advance_case_status",
     "ensure_tiempos_headers", "clear_sheet_data_cache", "get_active_tiempo_row", "update_active_tiempo_row",
     "close_previous_active_time", "reset_workbench", "get_current_user", "app_now", "app_today",
-    "save_workbench_changes", "pause_workbench_cases", "mark_case_for_printing",
+    "save_workbench_changes", "pause_workbench_cases", "mark_case_for_printing", "read_tiempos_values",
 )}
+PAGE_STATE, ROOT = app.st.session_state, str(Path(__file__).resolve().parents[1])
 ESTATUS, TIEMPOS, ID = app.SHEET_ESTATUS, app.SHEET_TIEMPOS, app.ID_COLUMN
 NOW = datetime(2026, 12, 24, 10, 0)
 
@@ -129,8 +134,8 @@ class Tab(gspread.Worksheet):
                                 "gridProperties": {"rowCount": 200, "columnCount": 12}})
 
     def get_all_values(self, **_):
-        self.spreadsheet.step("read", self.title)
         rows = [list(row) for row in self.spreadsheet.rows[self.title]]
+        self.spreadsheet.step("read", self.title)
         while rows and not any(rows[-1]):
             rows.pop()
         width = max(map(len, rows), default=0)
@@ -380,3 +385,141 @@ def test_time_log_writes_only_the_open_row_of_the_order(book):
     assert [row["PAGO_ESTADO"] for folio in ("002", "003", "004") for row in book.all(folio, TIEMPOS)] == [
         "Aprobado", "Pendiente", ""]
     assert not app.update_active_tiempo_row("999", {"PAGO_ESTADO": "Aprobado"})
+
+
+# ==============================
+# Pedido nuevo
+# ==============================
+@pytest.fixture
+def new_order(book, monkeypatch):
+    """Captura y guarda un pedido desde el formulario; devuelve la pantalla ya guardada."""
+    monkeypatch.setattr(app.st, "session_state", PAGE_STATE)
+    monkeypatch.setattr(app, "rerun_active_tab", app.st.rerun)
+
+    def save(patient="Nuevo", at=None, **texts):
+        if at is None:
+            at = AppTest.from_string(f"import sys\nsys.path.insert(0, {ROOT!r})\n"
+                                     "import lab_pg as app\napp.render_nuevo_pedido_tab()", default_timeout=20).run()
+            version = 0
+            at.selectbox(key=f"nuevo_pedido_aparato_{version}").set_value(app.display_selectbox_value("APARATO", "MSE"))
+            at.text_input(key=f"nuevo_pedido_paciente_{version}").set_value(patient)
+            for name, text in texts.items():
+                (at.text_area if name == "comentarios" else at.text_input)(
+                    key=f"nuevo_pedido_{name}_{version}").set_value(text)
+        at.button[0].click().run()
+        assert not at.exception, at.exception[0].value
+        return at
+    return save
+
+
+def patients(book):
+    return {row[0]: row[4] for row in book.rows[ESTATUS][2:] if any(row)}
+
+
+def test_new_order_reads_each_sheet_once_and_starts_its_time(book, new_order):
+    app.ensure_tiempos_headers()
+    book.calls.clear()
+    new_order(comentarios="3/7", doctor="- Dr. Uno")
+    assert book.calls == [("read", TIEMPOS), ("read", ESTATUS), ("write", ESTATUS), ("colour", ESTATUS),
+                          ("append", TIEMPOS)]
+    saved = book.find("24122026-001")
+    assert (saved["NOMBRE PACIENTE"], saved["DETALLE COMENTARIOS"], saved["NOMBRE DOCTOR"]) == ("Nuevo", "3/7", "- Dr. Uno")
+    assert open_stages(book, "24122026-001") == ["ORDEN RECIBIDA"]
+
+
+def test_two_new_orders_at_once_never_share_a_folio(book, monkeypatch):
+    meet = threading.Barrier(2, timeout=1)
+
+    def together(_):
+        try:
+            meet.wait()
+        except threading.BrokenBarrierError:
+            pass  # Con el candado sólo una persona lee a la vez.
+
+    # AppTest no corre en dos hilos: el formulario se llena sin página (y sin
+    # st.form, que sin página marca como formulario toda la app de las demás pruebas).
+    monkeypatch.setattr(app.st, "form", lambda *_: contextlib.nullcontext())
+    monkeypatch.setattr(app.st, "selectbox", lambda label, options, key, **_: "MSE" if "aparato" in key else "")
+    monkeypatch.setattr(app.st, "text_input", lambda label, key, **_: threading.current_thread().name)
+    monkeypatch.setattr(app.st, "form_submit_button", lambda *_, **__: True)
+    monkeypatch.setattr(app, "rerun_active_tab", lambda: None)
+    book.plan["read", ESTATUS] = [together, together]
+    people = [threading.Thread(target=app.render_nuevo_pedido_tab, name=name) for name in ("Uno", "Dos")]
+    [person.start() for person in people], [person.join() for person in people]
+    created = [row for row in book.rows[ESTATUS] if row[0].startswith("24122026")]
+    assert sorted(row[0] for row in created) == ["24122026-001", "24122026-002"]
+    assert {row[4] for row in created} == {"Uno", "Dos"}
+
+
+def test_new_order_never_takes_the_folio_or_row_of_another(book, new_order):
+    # 001 se borró de la tabla pero su historial sigue; y alguien captura a mano sin folio todavía.
+    book.rows[TIEMPOS].append(log(9, "24122026-001"))
+    by_hand = order("", status="", patient="Escrito a mano", APARATO="")
+    book.rows[ESTATUS].append(by_hand)
+    new_order()
+    assert book.rows[ESTATUS][6] == by_hand
+    assert book.find("24122026-002")["NOMBRE PACIENTE"] == "Nuevo"
+    assert not book.all("24122026-001")
+
+
+def test_full_sheet_gets_more_rows(book, new_order):
+    book.grid[ESTATUS] = len(book.rows[ESTATUS])
+    new_order()
+    assert book.count("grow") == 1 and book.find("24122026-001")["NOMBRE PACIENTE"] == "Nuevo"
+
+
+def test_new_order_with_a_lost_reply_is_saved_once(book, new_order):
+    book.lose = [("write", ESTATUS)]
+    at = new_order()
+    assert "24122026-001" in at.success[0].value
+    assert open_stages(book, "24122026-001") == ["ORDEN RECIBIDA"]
+
+
+def test_unconfirmed_new_order_is_found_by_the_next_click(book, new_order):
+    book.lose = [("write", ESTATUS)]
+    # Tampoco contesta la lectura que lo comprueba.
+    book.plan["read", ESTATUS] = [None, requests.exceptions.ConnectionError("corte")]
+    at = new_order()
+    assert "no se pudo confirmar" in at.error[0].value and not at.success
+    assert at.text_input(key="nuevo_pedido_paciente_0").value == "Nuevo"  # No hay que capturar otra vez.
+    at = new_order(at=at)
+    assert "24122026-001" in at.success[0].value
+    assert list(patients(book)).count("24122026-001") == 1 and "24122026-002" not in patients(book)
+    assert open_stages(book, "24122026-001") == ["ORDEN RECIBIDA"]
+
+
+@pytest.mark.parametrize("where", [("read", TIEMPOS), ("read", ESTATUS), ("write", ESTATUS)])
+def test_new_order_that_fails_saves_nothing_and_says_why(book, new_order, where):
+    app.ensure_tiempos_headers()
+    book.plan[where] = [api_error(429)] * 9
+    at = new_order()
+    assert google_access.QUOTA_TEXT in at.error[0].value and "APIError" not in at.error[0].value
+    assert not at.success and not any(folio.startswith("24122026") for folio in patients(book))
+    assert not book.count("append")
+
+
+def test_new_order_without_its_time_says_so(book, new_order):
+    book.plan["append", TIEMPOS] = [api_error(503)]
+    at = new_order()
+    assert "24122026-001 guardado" in at.success[0].value and "pendiente" in at.success[0].value
+    assert "Google no contestó" in at.success[0].value
+
+
+def test_row_inserted_by_hand_never_loses_the_order_below(book, new_order):
+    before = book.find("004")
+    book.plan["write", ESTATUS] = [lambda rows: rows.insert(2, [""] * len(HEADERS))]
+    new_order()
+    assert book.find("004") == before
+    assert book.find("24122026-001")["NOMBRE PACIENTE"] == "Nuevo"
+    assert sorted(patients(book)) == ["001", "002", "003", "004", "24122026-001"]
+
+
+@pytest.mark.parametrize("move", [delete_first_order, lambda rows: rows.__setitem__(slice(2, 6), rows[5:1:-1])])
+def test_deleting_or_sorting_rows_never_revives_an_order(book, new_order, move):
+    expected = [list(row) for row in book.rows[ESTATUS]]
+    move(expected)
+    book.plan["write", ESTATUS] = [move]
+    new_order()
+    others = [row for row in book.rows[ESTATUS] if any(row) and row[0] != "24122026-001"]
+    assert others == [row for row in expected if any(row)]
+    assert book.find("24122026-001")["NOMBRE PACIENTE"] == "Nuevo" and book.count("write") == 1

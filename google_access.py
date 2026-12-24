@@ -170,24 +170,23 @@ def _rows_with_key(values: list[list[Any]], key: dict[int, str], first_row: int)
 
 def _restorable(text: str) -> str:
     """Una fecha mostrada día/mes/año se devuelve en ISO para que Sheets no la cambie."""
+    if re.fullmatch(r"0\d+", text):
+        return f"'{text}"  # Un folio «001» tecleado como número perdería sus ceros.
     match = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{4})((?: .*)?)", text)
     if match:
         return f"{match[3]}-{int(match[2]):02d}-{int(match[1]):02d}{match[4]}"
     return text if re.fullmatch(r"[+-]?\d+(?:[.,]\d+)*", text) else literal_text(text)
 
 
-def _send_row(worksheet, row_number: int, cells: dict[int, Any], key: dict[int, str],
-              header_cells: list[Cell], option: str) -> dict[int, str] | None:
-    """Escribe el renglón y devuelve el folio que Google dice que quedó en él.
+def send_cells(worksheet, updates: list[Cell], option: str = "USER_ENTERED") -> Callable[[int, int], str] | None:
+    """Escribe celdas (None = no tocar) y devuelve cómo consultar lo que quedó por (renglón, columna).
 
-    El folio viaja vacío (None = no tocar) dentro del mismo rango; pedir los
-    valores en la respuesta no gasta otra consulta.
+    Pedir los valores en la misma respuesta no gasta otra consulta. Devuelve
+    None si la hoja no los informa.
     """
-    updates = [Cell(row_number, position, value) for position, value in cells.items()] + list(header_cells)
     if not isinstance(worksheet, gspread.Worksheet):
-        worksheet.update_cells(updates, value_input_option=option)
+        worksheet.update_cells([cell for cell in updates if cell.value is not None], value_input_option=option)
         return None
-    updates.extend(Cell(row_number, position, None) for position in key if position not in cells)
     top, bottom = min(cell.row for cell in updates), max(cell.row for cell in updates)
     left, right = min(cell.col for cell in updates), max(cell.col for cell in updates)
     response = worksheet.spreadsheet.values_update(
@@ -199,8 +198,19 @@ def _send_row(worksheet, row_number: int, cells: dict[int, Any], key: dict[int, 
     if not isinstance(data, dict):
         return None
     rows = data.get("values") or []
-    written = rows[row_number - top] if row_number - top < len(rows) else []
-    return {position: _cell_text(written, position - left + 1) for position in key}
+    return lambda row, column: _cell_text(rows[row - top] if row - top < len(rows) else [], column - left + 1)
+
+
+def _send_row(worksheet, row_number: int, cells: dict[int, Any], key: dict[int, str],
+              header_cells: list[Cell], option: str) -> dict[int, str] | None:
+    """Escribe el renglón y devuelve el folio que Google dice que quedó en él.
+
+    El folio viaja vacío (None = no tocar) dentro del mismo rango.
+    """
+    landed = send_cells(worksheet, [
+        *(Cell(row_number, position, value) for position, value in cells.items()), *header_cells,
+        *(Cell(row_number, position, None) for position in key if position not in cells)], option)
+    return landed and {position: landed(row_number, position) for position in key}
 
 
 def write_row(
@@ -259,13 +269,13 @@ def write_row(
         if landed is None or all(landed[position] == text.strip() for position, text in key.items()):
             return row_number, warning
         other = next(iter(landed.values()), "")
-        _give_back(worksheet, row_number, cells, landed, values, first_row, name)
+        give_back(worksheet, row_number, cells, landed, values, first_row, name)
         warning = (f"Alguien movió renglones en la hoja mientras se guardaba {name}. "
                    f"El cambio cayó un momento en {other or 'un renglón vacío'} y se corrigió; revisa los dos.")
     raise RowChanged(f"Los renglones de la hoja se están moviendo y {name} no se guardó. Vuelve a intentar.")
 
 
-def _give_back(worksheet, row_number: int, cells: dict[int, Any], landed: dict[int, str],
+def give_back(worksheet, row_number: int, cells: dict[int, Any], landed: dict[int, str],
                values: list[list[Any]], first_row: int, name: str) -> None:
     """Regresa al pedido equivocado lo que tenía en las celdas que se acaban de escribir."""
     other = next(iter(landed.values()), "")
