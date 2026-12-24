@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import time
 import uuid
@@ -24,7 +25,7 @@ import gspread
 import pandas as pd
 import streamlit as st
 from google.oauth2.service_account import Credentials
-from google_access import limit_client, literal_text, run_gsheets_request
+from google_access import google_error_kind, google_error_text, limit_client, literal_text, run_gsheets_request
 from streamlit.errors import StreamlitAPIException
 from guias_clientes import SavedAddress, build_client_directory, parse_datetime_series, saved_address_label
 from guias_lectura import UPLOAD_TYPES, Lectura, combinar_lecturas, leer_archivo, leer_texto, normalizar
@@ -354,7 +355,11 @@ def realign_appended_row(worksheet, response: Any, values: Sequence[Any]) -> Non
 
 def append_row_with_confirmation(worksheet, values: Sequence[Any], pedido_id: str, id_col_index: int,
                                  retries: int = 5, base_delay: float = 1.0) -> None:
-    """Agrega el renglón una sola vez: si el ID ya existe no lo vuelve a escribir."""
+    """Agrega el renglón una sola vez: si el ID ya existe no lo vuelve a escribir.
+
+    Si Google contestó en qué renglón lo agregó y luego no deja releer, vale esa
+    respuesta: decir que no se registró hacía capturar otra vez la solicitud.
+    """
 
     last_error: Exception | None = None
     for attempt in range(retries):
@@ -364,13 +369,19 @@ def append_row_with_confirmation(worksheet, values: Sequence[Any], pedido_id: st
             # "A1" ancla el append a la tabla que inicia en la columna A.
             response = worksheet.append_row(list(values), value_input_option="USER_ENTERED", table_range="A1")
             realign_appended_row(worksheet, response, values)
-            if pedido_id in worksheet.col_values(id_col_index + 1):
+            try:
+                written = pedido_id in worksheet.col_values(id_col_index + 1)
+            except Exception as exc:
+                if google_error_kind(exc) not in {"quota", "down"} or not appended_range_start(response):
+                    raise
+                written = True
+            if written:
                 return
             raise RuntimeError("La escritura no se confirmó")
         except Exception as exc:
             last_error = exc
             time.sleep(base_delay * (attempt + 1))
-    raise RuntimeError(f"No se pudo confirmar la escritura en Google Sheets: {last_error}")
+    raise RuntimeError(f"No se pudo confirmar la escritura en Google Sheets: {last_error}") from last_error
 
 
 def request_fingerprint(request: Mapping[str, Any]) -> str:
@@ -381,16 +392,16 @@ def submission_identity_for(request: Mapping[str, Any]) -> tuple[str, str]:
     """Reutiliza el ID si se reenvía la misma solicitud tras un error de conexión.
 
     Así un reintento no duplica el renglón cuando la primera escritura sí llegó.
+    La fecha no cuenta para reconocerla: la pone la app y cambia a medianoche. La
+    hora se renueva por si el renglón apenas se va a escribir.
     """
 
-    fingerprint = request_fingerprint(request)
+    fingerprint = request_fingerprint({key: value for key, value in request.items() if key != "fecha_entrega"})
+    pedido_id, hora_registro = build_submission_identity()
     pending = st.session_state.get("guides_pending_identity") or {}
     if pending.get("fingerprint") == fingerprint:
-        return pending["pedido_id"], pending["hora_registro"]
-    pedido_id, hora_registro = build_submission_identity()
-    st.session_state["guides_pending_identity"] = {
-        "fingerprint": fingerprint, "pedido_id": pedido_id, "hora_registro": hora_registro,
-    }
+        return pending["pedido_id"], hora_registro
+    st.session_state["guides_pending_identity"] = {"fingerprint": fingerprint, "pedido_id": pedido_id}
     return pedido_id, hora_registro
 
 
@@ -1094,9 +1105,11 @@ def render_request_tab(current_user: str = "Admin") -> None:
         with st.spinner("Registrando la solicitud de guía..."):
             destinatario, pedido_id = register_guide_request(request)
     except Exception as exc:
-        st.error(f"❌ No se pudo registrar la solicitud de guía.\n\n🔍 Detalle: {exc}")
-        st.info("Si fue un error de conexión, vuelve a presionar Registrar solicitud de guía: "
-                "la misma solicitud no se duplica.")
+        logging.getLogger("laboratorio").error("No se pudo registrar la solicitud de guía", exc_info=exc)
+        st.error("❌ No se pudo confirmar que la solicitud de guía quedó registrada.\n\n"
+                 f"🔍 {google_error_text(exc) or f'Detalle: {exc}'}")
+        st.info("Lo que escribiste sigue aquí. Vuelve a presionar Registrar solicitud de guía sin "
+                "cambiar los datos: si ya había quedado registrada, no se duplica.")
         return
     st.session_state["guides_request_success"] = (
         f"✅ Solicitud de guía registrada para {destinatario} (ID {pedido_id})."

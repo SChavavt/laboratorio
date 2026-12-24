@@ -4,8 +4,10 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import gspread
 import pandas as pd
 import pytest
+import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import guias_pg as guides
@@ -88,6 +90,11 @@ def test_sheet_id_and_credentials_come_from_secrets():
     assert guides.configured_credentials_info(own) == {"client_email": "v@x"}
 
 
+def api_error(status):
+    body = {"error": {"code": status, "message": f"error {status}", "status": "X"}}
+    return gspread.exceptions.APIError(SimpleNamespace(status_code=status, text=str(body), json=lambda: body))
+
+
 class FakeWorksheet:
     def __init__(self, ids, updated_range="'data_pedidos'!A5:C5", left=None):
         self.ids, self.updated_range, self.left = list(ids), updated_range, left or []
@@ -117,6 +124,37 @@ def test_append_is_skipped_when_the_same_id_was_already_written():
     assert worksheet.appended == []
     guides.append_row_with_confirmation(worksheet, ["PED-2", "x"], "PED-2", 0, base_delay=0)
     assert worksheet.appended == [["PED-2", "x"]]
+
+
+class RereadFails(FakeWorksheet):
+    """Google agrega el renglón y después no deja releer la columna de ID."""
+
+    def __init__(self, failure, **kwargs):
+        super().__init__(["ID_Pedido"], **kwargs)
+        self.failure = failure
+
+    def col_values(self, column):
+        if self.appended:
+            raise self.failure
+        return super().col_values(column)
+
+
+@pytest.mark.parametrize("failure", [
+    api_error(429), api_error(503), requests.exceptions.ReadTimeout("read timed out")])
+def test_answered_append_counts_as_saved_when_google_does_not_let_reread(failure):
+    worksheet = RereadFails(failure)
+    guides.append_row_with_confirmation(worksheet, ["PED-1", "x"], "PED-1", 0, base_delay=0)
+    assert worksheet.appended == [["PED-1", "x"]]
+
+
+def test_append_is_not_trusted_without_its_row_or_when_the_reread_does_not_show_it():
+    for worksheet in (RereadFails(api_error(503), updated_range=""), RereadFails(api_error(403))):
+        with pytest.raises(RuntimeError, match="No se pudo confirmar"):
+            guides.append_row_with_confirmation(worksheet, ["PED-1"], "PED-1", 0, base_delay=0)
+    lost = FakeWorksheet(["ID_Pedido"])
+    lost.append_row = lambda values, **_: {"updates": {"updatedRange": "'data_pedidos'!A5:C5"}}
+    with pytest.raises(RuntimeError, match="La escritura no se confirmó"):
+        guides.append_row_with_confirmation(lost, ["PED-1"], "PED-1", 0, base_delay=0)
 
 
 def test_shifted_append_is_moved_back_to_column_a():
@@ -460,10 +498,16 @@ def test_register_adds_missing_columns_and_writes_one_row(monkeypatch):
 
 def test_retry_of_same_request_reuses_the_order_id(monkeypatch):
     monkeypatch.setattr(guides.st, "session_state", {})
-    request = {"folio_factura": "", "comentario": "", "direccion": ADDRESS, "fecha_entrega": NOW.date()}
-    first = guides.submission_identity_for(request)
-    assert guides.submission_identity_for(request) == first
-    assert guides.submission_identity_for({**request, "comentario": "otro"}) != first
+    clock = [datetime(2026, 9, 24, 23, 59, 50)]
+    monkeypatch.setattr(guides, "app_now", lambda: clock[0])
+    request = {"folio_factura": "", "comentario": "", "direccion": ADDRESS, "fecha_entrega": clock[0].date()}
+    first, hour = guides.submission_identity_for(request)
+    assert hour == "2026-09-24 23:59:50" and guides.submission_identity_for(request) == (first, hour)
+    # Pasada la medianoche es la misma solicitud, con la hora en que de verdad se escribe.
+    clock[0] = datetime(2026, 9, 25, 0, 0, 30)
+    again = guides.submission_identity_for({**request, "fecha_entrega": clock[0].date()})
+    assert again == (first, "2026-09-25 00:00:30")
+    assert guides.submission_identity_for({**request, "comentario": "otro"})[0] != first
 
 
 # ---------------------------------------------------------------------------
@@ -554,6 +598,21 @@ def test_registering_rereads_only_the_sheet_it_changed(book):
     button(on_tab(at, guides.GUIDES_TAB_LOADED), "🔄 Actualizar guías").click().run()
     assert (book.current.reads, book.history.reads) == (3, 2)
     assert at.dataframe[1].value["Folio / ID"].tolist() == ["PED-VIEJO"]
+
+
+def test_failed_registration_is_explained_and_pressing_again_does_not_duplicate(book, monkeypatch):
+    monkeypatch.setattr(guides.time, "sleep", lambda seconds: None)
+    at = open_guides()
+    fill_address(at)
+    answers = [api_error(503)] * 5  # Google no contesta ninguna de las comprobaciones.
+    ids = book.current.col_values
+    book.current.col_values = lambda column: (_ for _ in ()).throw(answers.pop()) if answers else ids(column)
+    at.button(key="guides_submit_0").click().run()
+    assert not at.exception and book.current.rows() == []
+    assert "Google Sheets no contestó" in at.error[0].value and "APIError" not in at.error[0].value
+    assert at.text_input(key="guides_calle_numero_0").value == ADDRESS["calle_numero"]
+    at.button(key="guides_submit_0").click().run()
+    assert not at.error and [row["Cliente"] for row in book.current.rows()] == ["JUAN MEJIA"]
 
 
 CORREO_GUIA = """REMITENTE
