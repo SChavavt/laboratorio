@@ -865,6 +865,8 @@ def test_column_order_is_normalized_and_persisted_per_user(monkeypatch):
         def append_row(self, row, **kwargs):
             pytest.fail("Jime ya debe actualizar su fila")
     monkeypatch.setattr(app, "get_user_preferences_worksheet", lambda: Worksheet())
+    monkeypatch.setattr(app, "get_worksheet", lambda _: Worksheet())
+    app.read_user_preferences_values.clear()
     assert app.read_user_column_order("Jime", columns) == ["STATUS", "APARATO", "NOMBRE DOCTOR"]
     ok, _ = app.save_user_column_order("Jime", ["NOMBRE DOCTOR", "STATUS"], columns)
     assert ok

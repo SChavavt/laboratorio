@@ -105,6 +105,8 @@ valida este permiso antes de escribir, además de bloquear los controles.
 4. Buscar casos y Recibidos de Forms tienen sus propias pestañas.
    Las etapas de los pedidos permanecen juntas en Seguimiento.
 5. **Actualizar datos** vuelve a leer los pedidos y calcular el semáforo.
+   También vuelve a buscar las pestañas, por si alguien reemplazó una en Google
+   Sheets por una copia con el mismo nombre.
    La hora de consulta es visible. Los filtros y las acciones quedan bloqueados
    mientras hay celdas pendientes, para no perder cambios sin guardarlos.
 
@@ -260,7 +262,8 @@ de Sheets se pueden corregir. Las columnas automáticas se pueden ocultar en gru
 Las columnas no fijas se pueden arrastrar desde su encabezado. **Guardar orden**
 se activa después de mover una columna y persiste el acomodo por usuario en
 `PREFERENCIAS APP`, dentro del mismo archivo de Google Sheets configurado para
-la app, por lo que se recupera en otra sesión o equipo. El historial de cada
+la app, por lo que se recupera en otra sesión o equipo (en una sesión nueva puede
+tardar hasta un minuto si la hoja se cambió a mano). El historial de cada
 pedido ya muestra `USUARIO`, que se registra en `TIEMPOS_APARATOS` al cambiar de
 etapa.
 

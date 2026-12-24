@@ -242,6 +242,8 @@ nueva a un formulario que puede abrir: Admin, Jime, Lesly, Juan y Paula los 5
   en un aviso flotante que se desvanece solo y en el botón **🔔 N respuestas
   nuevas de Forms** debajo del encabezado. La pestaña del navegador muestra
   `(N)` para notarlo aunque la app esté en segundo plano.
+- La campana es un extra: espera 10 s como máximo y no reintenta. Si Google no
+  contesta, nadie vuelve a preguntar en 50 s y se conserva la última lectura.
 - **Ver** abre la vista, la pestaña 📥 Recibidos de Forms, la subpestaña del
   formulario y deja seleccionada esa respuesta. Si hay cambios sin guardar, avisa
   y no cambia de vista, igual que el selector de vista.

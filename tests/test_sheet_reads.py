@@ -1,0 +1,231 @@
+"""Cuántas lecturas de Google cuesta abrir la app y qué pasa si una pestaña o la campana fallan."""
+import importlib.util
+import sys
+
+import gspread
+import pytest
+import requests
+
+import google_access as access
+
+
+def fresh(name):
+    """Copia propia del módulo: otras pruebas dejan cambiadas las lecturas del compartido."""
+    spec = importlib.util.spec_from_file_location(f"{name}_reads", importlib.util.find_spec(name).origin)
+    module = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+lab, align = fresh("lab_pg"), fresh("alineadores_pg")
+
+
+class Reply:
+    ok = True
+    status_code = 200
+
+    def __init__(self, data):
+        self.data = data
+
+    def json(self):
+        return self.data
+
+
+class Refusal(Reply):
+    ok = False
+    status_code = 400
+
+    @property
+    def text(self):
+        return str(self.data)
+
+
+class Google:
+    """Cliente mínimo: libros con pestañas {título: (id, valores)} y registro de lecturas."""
+
+    def __init__(self, **books):
+        self.books, self.calls, self.failure = books, [], None
+
+    def open_by_key(self, key):
+        return gspread.Spreadsheet(self, {"id": key})
+
+    def request(self, method, url, params=None, **_):
+        book, _, rest = url.split("/spreadsheets/")[1].partition("/")
+        self.calls.append((book, rest or "descripción"))
+        if self.failure:
+            raise self.failure
+        tabs = self.books[book]
+        if not rest:
+            return Reply({"properties": {"title": book}, "sheets": [
+                {"properties": {"title": title, "sheetId": number, "index": 0,
+                                "gridProperties": {"rowCount": 9, "columnCount": 9}}}
+                for title, (number, _) in tabs.items()]})
+        title = requests.utils.unquote(rest).removeprefix("values/").split("!")[0].strip("'")
+        if title not in tabs:
+            raise gspread.exceptions.APIError(Refusal({"error": {
+                "code": 400, "message": f"Unable to parse range: {title}", "status": "INVALID_ARGUMENT"}}))
+        return Reply({"range": f"'{title}'!A1:Z9", "majorDimension": "ROWS", "values": tabs[title][1]})
+
+
+@pytest.fixture
+def google(monkeypatch):
+    fake = Google(
+        lab={lab.SHEET_ESTATUS: (1, [["a"]]), lab.SHEET_TIEMPOS: (2, []), lab.SHEET_PROCESOS: (3, []),
+             lab.SHEET_USER_PREFERENCES: (4, [lab.USER_PREFERENCE_HEADERS, ["Jime", '["STATUS"]', "x"]]),
+             lab.SHEET_FORMS_NOTICES: (5, [lab.FORMS_NOTICE_HEADERS])},
+        ali={title: (number, []) for number, title in enumerate([*align.ORDER_TIME_SHEETS, align.SHEET_PROCESSES])},
+        f1={"Respuestas de formulario 1": (1, [["Marca temporal"], ["1/1/2026 10:00:00"]])},
+        f2={"Respuestas de formulario 1": (1, [["Marca temporal"], ["1/1/2026 10:00:00"]])})
+    secrets = {"gsheets": {"sheet_id": "lab", "alineadores_sheet_id": "ali"}}
+    for module in (lab, align):
+        monkeypatch.setattr(module.st, "secrets", secrets)
+        monkeypatch.setattr(module, "_get_gs_client", lambda **_: fake)
+    monkeypatch.setattr(access, "_extras_resume_at", 0.0, raising=False)
+    monkeypatch.setattr(access.time, "sleep", lambda _: None)
+    clear()
+    yield fake
+    clear()
+
+
+def clear():
+    lab.st.cache_resource.clear()
+    lab.st.cache_data.clear()
+
+
+def test_each_workbook_is_described_once_for_all_its_tabs(google):
+    for title in (lab.SHEET_ESTATUS, lab.SHEET_TIEMPOS, lab.SHEET_PROCESOS):
+        assert lab.get_worksheet(title).title == title
+    assert lab.get_spreadsheet_by_id("lab") is lab.get_spreadsheet()
+    for title in (*align.ORDER_TIME_SHEETS, align.SHEET_PROCESSES):
+        assert align.get_worksheet(title).title == title
+    assert google.calls == [("lab", "descripción"), ("ali", "descripción")]
+
+
+def test_a_tab_created_after_opening_is_found_and_a_missing_one_is_reported(google):
+    lab.get_worksheet(lab.SHEET_ESTATUS)
+    google.books["lab"]["NUEVA"] = (9, [])
+    assert lab.get_worksheet("NUEVA").id == 9
+    with pytest.raises(gspread.WorksheetNotFound):
+        lab.get_worksheet("NO EXISTE")
+
+
+@pytest.mark.parametrize("module,sheet,book", [
+    (lab, lab.SHEET_ESTATUS, "lab"), (align, align.SHEET_ORDERS, "ali")])
+def test_a_replaced_tab_is_opened_again_when_asked(google, monkeypatch, module, sheet, book):
+    """Alguien guarda la pestaña como respaldo y deja una copia con el mismo nombre."""
+    now = [1000.0]
+    monkeypatch.setattr(access.time, "monotonic", lambda: now[0])
+    old = module.get_worksheet(sheet)
+    google.books[book]["RESPALDO"] = google.books[book].pop(sheet)
+    google.books[book][sheet] = (77, [])
+    now[0] += 600
+    assert module.get_worksheet(sheet) is old
+    module.get_worksheet.clear()  # Lo que hace "Actualizar datos".
+    assert module.get_worksheet(sheet).id == 77
+
+
+@pytest.mark.parametrize("message", ["Invalid requests[0].repeatCell: No grid with id: 1", "Unable to parse range: X"])
+def test_when_google_says_the_tab_is_gone_the_next_try_opens_the_new_one(google, monkeypatch, message):
+    now = [1000.0]
+    monkeypatch.setattr(access.time, "monotonic", lambda: now[0])
+    lab.get_worksheet(lab.SHEET_ESTATUS), align.get_worksheet(align.SHEET_ORDERS)
+    google.books["lab"][lab.SHEET_ESTATUS] = google.books["ali"][align.SHEET_ORDERS] = (77, [])
+    now[0] += 600
+
+    def color():
+        raise gspread.exceptions.APIError(Refusal({"error": {"code": 400, "message": message, "status": "X"}}))
+    with pytest.raises(gspread.exceptions.APIError):
+        access.run_gsheets_request(color)
+    assert lab.get_worksheet(lab.SHEET_ESTATUS).id == align.get_worksheet(align.SHEET_ORDERS).id == 77
+
+
+def test_renamed_tab_is_named_in_the_message_instead_of_an_internal_error(google, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(access.time, "monotonic", lambda: now[0])
+    lab.read_sheet_values(lab.SHEET_ESTATUS)
+    google.books["lab"]["ESTATUS 2"] = google.books["lab"].pop(lab.SHEET_ESTATUS)
+    lab.clear_sheet_data_cache()
+    now[0] += 600
+    with pytest.raises(gspread.exceptions.APIError):
+        lab.read_sheet_values(lab.SHEET_ESTATUS)
+    with pytest.raises(gspread.WorksheetNotFound) as missing:
+        lab.read_sheet_values(lab.SHEET_ESTATUS)
+    assert "«ESTATUS APARATOS»" in access.google_error_text(missing.value)
+
+
+def test_column_order_is_read_once_for_everybody_and_again_after_saving(google, monkeypatch):
+    columns = ["STATUS", "APARATO"]
+    reads = lambda: sum(call[1].startswith("values/") for call in google.calls)
+    assert lab.read_user_column_order("Jime", columns) == columns
+    assert lab.read_user_column_order("Lesly", columns) == []
+    assert reads() == 1
+
+    sheet = google.books["lab"][lab.SHEET_USER_PREFERENCES][1]
+    monkeypatch.setattr(gspread.Worksheet, "update_cells",
+                        lambda _, cells, **__: sheet[1].__setitem__(slice(None), [cell.value for cell in cells]))
+    assert lab.save_user_column_order("Jime", ["APARATO", "STATUS"], columns)[0]
+    assert lab.read_user_column_order("Jime", columns) == ["APARATO", "STATUS"]
+
+
+def test_without_a_preferences_tab_nobody_repeats_the_search(google):
+    del google.books["lab"][lab.SHEET_USER_PREFERENCES]
+    assert lab.read_user_column_order("Jime", ["STATUS"]) == []
+    before = len(google.calls)
+    assert lab.read_user_column_order("Lesly", ["STATUS"]) == []
+    assert len(google.calls) == before
+
+
+@pytest.mark.parametrize("module", [lab, align])
+def test_forms_tab_finds_its_responses_sheet_only_once(google, module):
+    for _ in range(2):
+        assert len(module.read_forms_responses_df("f1", "Respuestas de formulario 1")) == 1
+        module.read_forms_responses_df.clear()
+    assert [kind for _, kind in google.calls].count("descripción") == 1
+
+
+# --- La campana de Forms es un extra: nunca detiene a nadie ---
+
+def test_bell_client_waits_little_and_never_repeats(monkeypatch):
+    clear()
+    monkeypatch.setattr(lab.st, "secrets", {"gsheets": {"google_credentials": "{}"}})
+    monkeypatch.setattr(lab.Credentials, "from_service_account_info", lambda *_, **__: None)
+    monkeypatch.setattr(gspread, "authorize", lambda _: gspread.Client(None, requests.Session()))
+    bell, normal = lab._get_gs_client(for_notices=True), lab._get_gs_client()
+    retries = lambda client: client.session.get_adapter(access.SHEETS_HOST).max_retries.total
+    assert (bell.timeout, retries(bell)) == ((5, 10), 0)
+    assert (normal.timeout, retries(normal)) == (access.REQUEST_TIMEOUT, 2)
+    clear()
+
+
+@pytest.mark.parametrize("failure", [requests.exceptions.ReadTimeout(), requests.exceptions.ConnectionError()])
+def test_bell_stops_at_the_first_silence_and_everybody_waits_for_the_next_cycle(google, monkeypatch, failure):
+    import forms_notices
+    now = [1000.0]
+    monkeypatch.setattr(access.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(forms_notices.st, "session_state", {})
+    sources = [{"key": key, "read": lambda key=key: lab.read_forms_notice_responses(key, "Respuestas de formulario 1")}
+               for key in ("f1", "f2")]
+    assert set(forms_notices._read_frames(sources)) == {"f1", "f2"}
+    lab.read_forms_notice_responses.clear()
+    google.calls.clear()
+    google.failure = failure
+    # Conserva lo último que leyó y sólo una petición esperó respuesta.
+    assert set(forms_notices._read_frames(sources)) == {"f1", "f2"}
+    assert len(google.calls) == 1
+    # Otra persona, en el mismo minuto, ya no espera.
+    with pytest.raises(access.ExtraPaused):
+        lab.read_forms_notice_rows()
+    assert len(google.calls) == 1
+    # Los pedidos no dependen de la pausa de la campana.
+    google.failure = None
+    assert lab.read_sheet_values(lab.SHEET_ESTATUS) == [["a"]]
+    now[0] += 60
+    lab.read_forms_notice_rows()
+    assert lab.read_forms_notice_responses("f2", "Respuestas de formulario 1").shape == (1, 1)
+
+
+def test_a_refused_form_does_not_silence_the_others(google):
+    """Un 400/403/5xx se contesta enseguida: no hace esperar a nadie."""
+    with pytest.raises(gspread.exceptions.APIError):
+        lab.extra_request(lambda: google.request("get", "https://x/spreadsheets/lab/values/NO"))
+    assert len(lab.read_forms_notice_responses("f1", "Respuestas de formulario 1")) == 1

@@ -22,6 +22,12 @@ SHEETS_HOST = "https://sheets.googleapis.com/"
 # Segundos para conectar y para esperar la respuesta. Sin límite, una petición que
 # Google no contesta detenía a todas las personas.
 REQUEST_TIMEOUT = (10, 45)
+# Lo mismo para la campana de Forms, que es un extra, y cuánto deja de preguntar
+# si Google no contesta: un poco menos que su ciclo de 60 s.
+EXTRA_TIMEOUT = (5, 10)
+EXTRA_PAUSE_SECONDS = 50
+# Cuánto sirve la lista de pestañas recién bajada: lo que tarda en abrirse una vista.
+TABS_SECONDS = 60
 
 QUOTA_TEXT = ("Google pidió esperar porque hubo demasiadas consultas en un minuto. "
               "Espera 1 minuto y vuelve a intentar.")
@@ -34,6 +40,32 @@ class RowChanged(RuntimeError):
 
 class UnconfirmedWrite(RuntimeError):
     """Google no contestó y no se pudo comprobar si el cambio quedó guardado."""
+
+
+class ExtraPaused(RuntimeError):
+    """Google no contestó hace un momento: la campana espera a su siguiente ciclo."""
+
+
+class Workbook(gspread.Spreadsheet):
+    """Libro que aprovecha la lista de pestañas que acaba de bajar.
+
+    gspread descarga la descripción completa al abrir el libro y otra vez por
+    cada pestaña: 16 de las 29 lecturas de la primera apertura de Aparatos. Si
+    la pestaña no está en la lista, o la lista ya es vieja, se vuelve a leer.
+    """
+
+    def fetch_sheet_metadata(self, params=None):
+        metadata = super().fetch_sheet_metadata(params)
+        if params is None:
+            self._tabs = (time.monotonic(), {sheet["properties"]["title"]: sheet["properties"]
+                                             for sheet in metadata["sheets"]})
+        return metadata
+
+    def worksheet(self, title):
+        read_at, tabs = self._tabs
+        if title in tabs and time.monotonic() - read_at < TABS_SECONDS:
+            return gspread.Worksheet(self, dict(tabs[title]))
+        return super().worksheet(title)
 
 
 # ==============================
@@ -53,6 +85,11 @@ def limit_client(client, *, timeout: tuple[float, float] = REQUEST_TIMEOUT, retr
     return client
 
 
+def open_workbook(client, sheet_id: str) -> Workbook:
+    """Abre un libro sin gastar después otra lectura por cada pestaña."""
+    return Workbook(client, {"id": sheet_id})
+
+
 def is_google_sheets_rate_limit_error(exc: BaseException) -> bool:
     """Detecta errores 429 de cuota/rate limit de Google Sheets."""
 
@@ -60,6 +97,16 @@ def is_google_sheets_rate_limit_error(exc: BaseException) -> bool:
         return False
     text = str(exc).upper()
     return _status_code(exc) == 429 or "RATE_LIMIT_EXCEEDED" in text or "RESOURCE_EXHAUSTED" in text
+
+
+# Cómo suelta cada vista las pestañas que tiene abiertas ({vista: función}).
+forget_tabs: dict[str, Callable[[], None]] = {}
+
+
+def _tab_is_gone(exc: BaseException) -> bool:
+    """La pestaña abierta ya no existe en el libro: la renombraron, borraron o reemplazaron."""
+    return (isinstance(exc, gspread.exceptions.APIError) and _status_code(exc) == 400
+            and any(text in str(exc) for text in ("No grid with id", "Unable to parse range")))
 
 
 def run_gsheets_request(operation: Callable[[], Any], *, retries: int = 3, base_delay: float = 1.0) -> Any:
@@ -71,10 +118,34 @@ def run_gsheets_request(operation: Callable[[], Any], *, retries: int = 3, base_
         try:
             return operation()
         except Exception as exc:
+            if _tab_is_gone(exc):
+                for forget in list(forget_tabs.values()):
+                    forget()
             if not is_google_sheets_rate_limit_error(exc) or attempt >= retries:
                 raise
             time.sleep(base_delay * (2 ** attempt))
     raise RuntimeError("No se pudo completar la operación de Google Sheets.")
+
+
+_extras_resume_at = 0.0
+
+
+def extra_request(operation: Callable[[], Any]) -> Any:
+    """Consulta de un extra (la campana de Forms): una sola vez y sin detener a nadie.
+
+    Si Google no contesta, ninguna sesión vuelve a preguntar en
+    EXTRA_PAUSE_SECONDS; si no, cada formulario y cada persona esperarían su
+    propio límite, uno tras otro.
+    """
+    global _extras_resume_at
+    if time.monotonic() < _extras_resume_at:
+        raise ExtraPaused("Google no contestó hace un momento.")
+    try:
+        return run_gsheets_request(operation, retries=0)
+    except Exception as exc:
+        if _is_service_failure(exc) and not isinstance(exc, gspread.exceptions.APIError):
+            _extras_resume_at = time.monotonic() + EXTRA_PAUSE_SECONDS
+        raise
 
 
 def _status_code(exc: BaseException) -> int | None:

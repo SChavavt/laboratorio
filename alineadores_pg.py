@@ -38,7 +38,8 @@ from user_permissions import (APP_USERS, VIEW_AND_CREATE_USERS, can_change_statu
                               can_edit_orders, status_only)
 from grid_interactions import response_frame
 import dropdown_fields
-from google_access import is_google_sheets_rate_limit_error, limit_client, run_gsheets_request
+from google_access import (forget_tabs, is_google_sheets_rate_limit_error, limit_client, open_workbook,
+                           run_gsheets_request)
 from page_errors import show_load_error
 from text_cache import normalize_key
 from order_identifiers import identifier_resolver
@@ -1063,6 +1064,7 @@ def _get_service_account_credentials() -> Credentials:
     return Credentials.from_service_account_info(credentials_info, scopes=SCOPE)
 
 
+@st.cache_resource(show_spinner=False)
 def _get_gs_client():
     return limit_client(gspread.authorize(_get_service_account_credentials()))
 
@@ -1092,10 +1094,8 @@ def configured_spreadsheet_id(secret_source: Any | None = None) -> str:
     return value or DEFAULT_SPREADSHEET_ID
 
 
-@st.cache_resource
 def get_spreadsheet():
-    client = _get_gs_client()
-    return run_gsheets_request(lambda: client.open_by_key(configured_spreadsheet_id()))
+    return get_spreadsheet_by_id(configured_spreadsheet_id())
 
 
 @st.cache_resource
@@ -1103,7 +1103,7 @@ def get_spreadsheet_by_id(sheet_id: str):
     """Abre cualquier Google Sheet compartido con el mismo service account."""
 
     client = _get_gs_client()
-    return run_gsheets_request(lambda: client.open_by_key(sheet_id))
+    return run_gsheets_request(lambda: open_workbook(client, sheet_id))
 
 
 @st.cache_resource
@@ -1280,12 +1280,10 @@ def get_aligners_form_config(form: dict[str, str]) -> dict[str, str]:
     }
 
 
-@st.cache_data(ttl=30)
-def read_forms_responses_df(sheet_id: str, worksheet_name: str) -> pd.DataFrame:
-    """Lee la hoja de respuestas de un Google Form como DataFrame."""
+@st.cache_resource(ttl=3600, show_spinner=False)
+def get_forms_worksheet(sheet_id: str, worksheet_name: str):
+    """Pestaña de respuestas de un Form; buscarla costaba otra lectura en cada consulta."""
 
-    if not sheet_id:
-        return pd.DataFrame()
     spreadsheet = get_spreadsheet_by_id(sheet_id)
     candidate_names = [worksheet_name, *FORMS_WORKSHEET_FALLBACKS]
     worksheet = None
@@ -1302,13 +1300,24 @@ def read_forms_responses_df(sheet_id: str, worksheet_name: str) -> pd.DataFrame:
     if worksheet is None:
         worksheets = run_gsheets_request(lambda: spreadsheet.worksheets())
         if not worksheets:
-            return pd.DataFrame()
+            return None
         worksheet = worksheets[0]
         st.info(
             "No encontré las pestañas de Forms esperadas "
             f"({', '.join(tried_names)}). Usaré la primera pestaña: {worksheet.title}."
         )
+    return worksheet
 
+
+@st.cache_data(ttl=30)
+def read_forms_responses_df(sheet_id: str, worksheet_name: str) -> pd.DataFrame:
+    """Lee la hoja de respuestas de un Google Form como DataFrame."""
+
+    if not sheet_id:
+        return pd.DataFrame()
+    worksheet = get_forms_worksheet(sheet_id, worksheet_name)
+    if worksheet is None:
+        return pd.DataFrame()
     values = run_gsheets_request(lambda: worksheet.get_all_values())
     if not values:
         return pd.DataFrame()
@@ -1325,6 +1334,15 @@ def read_forms_responses_df(sheet_id: str, worksheet_name: str) -> pd.DataFrame:
         axis=1,
     )
     return df[non_empty_rows].reset_index(drop=True)
+
+
+def forget_worksheets() -> None:
+    """Suelta las pestañas abiertas: alguien pudo reemplazarlas en Google Sheets."""
+    get_worksheet.clear()
+    get_forms_worksheet.clear()
+
+
+forget_tabs["alineadores"] = forget_worksheets
 
 
 def forms_title_key(value: Any) -> str:

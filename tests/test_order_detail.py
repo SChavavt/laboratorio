@@ -215,6 +215,15 @@ def test_form_saves_only_selected_id_and_changed_fields_then_stays_open():
     assert not at.text_input(key='workbench_search').disabled
 
 
+def test_refresh_button_opens_the_sheet_tabs_again(monkeypatch):
+    """Si alguien reemplazó la pestaña en Google Sheets, el botón deja de usar la vieja."""
+    at, released = apparatus_app(), []
+    monkeypatch.setattr(lab, 'forget_worksheets', lambda: released.append(True), raising=False)
+    button(at, 'Actualizar datos').click().run()
+    assert not at.exception
+    assert released == [True]
+
+
 @pytest.mark.parametrize('user', ['Admin', 'Jime', 'Lesly'])
 def test_status_choices_follow_saved_stage_until_next_save(user):
     at = apparatus_app()

@@ -14,7 +14,8 @@ from typing import Any
 import boto3
 import gspread
 import pandas as pd
-from google_access import limit_client, run_gsheets_request
+from google_access import (EXTRA_TIMEOUT, extra_request, forget_tabs, limit_client, open_workbook,
+                           run_gsheets_request)
 from order_identifiers import identifier_resolver
 from page_errors import show_load_error
 from text_cache import normalize_key
@@ -2638,18 +2639,20 @@ def calculate_alert_state(
 # ==============================
 # 🔐 CLIENTE GOOGLE SHEETS
 # ==============================
-def _get_gs_client():
+@st.cache_resource(show_spinner=False)
+def _get_gs_client(for_notices: bool = False):
     creds_str = st.secrets["gsheets"]["google_credentials"]
     creds_info = json.loads(creds_str)
     credentials = Credentials.from_service_account_info(creds_info, scopes=SCOPE)
-    return limit_client(gspread.authorize(credentials))
+    client = gspread.authorize(credentials)
+    if for_notices:
+        # La campana es un extra: espera poco y no reintenta.
+        return limit_client(client, timeout=EXTRA_TIMEOUT, retry_reads=False)
+    return limit_client(client)
 
 
-@st.cache_resource
 def get_spreadsheet():
-    client = _get_gs_client()
-    sheet_id = st.secrets["gsheets"]["sheet_id"]
-    return run_gsheets_request(lambda: client.open_by_key(sheet_id))
+    return get_spreadsheet_by_id(st.secrets["gsheets"]["sheet_id"])
 
 
 @st.cache_resource
@@ -2657,7 +2660,14 @@ def get_spreadsheet_by_id(sheet_id: str):
     """Abre cualquier Google Sheet compartido con el service account configurado."""
 
     client = _get_gs_client()
-    return run_gsheets_request(lambda: client.open_by_key(sheet_id))
+    return run_gsheets_request(lambda: open_workbook(client, sheet_id))
+
+
+@st.cache_resource(show_spinner=False)
+def get_notices_spreadsheet(sheet_id: str):
+    """Lo mismo para la campana, con su propio límite de espera."""
+
+    return extra_request(lambda: open_workbook(_get_gs_client(for_notices=True), sheet_id))
 
 
 @st.cache_resource
@@ -2679,11 +2689,10 @@ def get_worksheet(sheet_name: str):
 
 def get_user_preferences_worksheet():
     """Obtiene la hoja pequeña donde se conserva el orden elegido por cada usuario."""
-    spreadsheet = get_spreadsheet()
     try:
-        worksheet = run_gsheets_request(lambda: spreadsheet.worksheet(SHEET_USER_PREFERENCES))
+        worksheet = get_worksheet(SHEET_USER_PREFERENCES)
     except gspread.WorksheetNotFound:
-        worksheet = run_gsheets_request(lambda: spreadsheet.add_worksheet(
+        worksheet = run_gsheets_request(lambda: get_spreadsheet().add_worksheet(
             title=SHEET_USER_PREFERENCES, rows="30", cols=str(len(USER_PREFERENCE_HEADERS))
         ))
     headers = run_gsheets_request(lambda: worksheet.row_values(1))
@@ -2718,11 +2727,20 @@ def normalize_column_order(order: Any, available_columns: Any) -> list[str]:
     return result
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def read_user_preferences_values() -> list[list[str]]:
+    """Una lectura para todas las sesiones; cada persona o recarga gastaba tres."""
+    try:
+        worksheet = get_worksheet(SHEET_USER_PREFERENCES)
+    except gspread.WorksheetNotFound:
+        return []
+    return run_gsheets_request(lambda: worksheet.get_all_values())
+
+
 def read_user_column_order(current_user: str, available_columns: Any) -> list[str]:
     """Lee una preferencia persistente; si no existe, conserva el orden de la app."""
     try:
-        worksheet = get_user_preferences_worksheet()
-        values = run_gsheets_request(lambda: worksheet.get_all_values())
+        values = read_user_preferences_values()
         if len(values) < 2:
             return []
         headers = values[0]
@@ -2757,6 +2775,7 @@ def save_user_column_order(current_user: str, order: list[str], available_column
             cells = [Cell(row_number, user_pos + 1, payload[0]), Cell(row_number, order_pos + 1, payload[1]),
                      Cell(row_number, updated_pos + 1, payload[2])]
             run_gsheets_request(lambda: worksheet.update_cells(cells, value_input_option="RAW"))
+        read_user_preferences_values.clear()
     except Exception as exc:
         return False, f"No se pudo guardar el orden: {exc}"
     return True, "Orden de columnas guardado para tu usuario."
@@ -2765,18 +2784,18 @@ def save_user_column_order(current_user: str, order: list[str], available_column
 @st.cache_resource
 def get_forms_notices_worksheet():
     """Hoja pequeña con una fila por usuario: qué respuestas de Forms ya vio."""
-    spreadsheet = get_spreadsheet()
+    spreadsheet = get_notices_spreadsheet(st.secrets["gsheets"]["sheet_id"])
     try:
-        worksheet = run_gsheets_request(lambda: spreadsheet.worksheet(SHEET_FORMS_NOTICES))
+        worksheet = extra_request(lambda: spreadsheet.worksheet(SHEET_FORMS_NOTICES))
     except gspread.WorksheetNotFound:
-        worksheet = run_gsheets_request(lambda: spreadsheet.add_worksheet(
+        worksheet = extra_request(lambda: spreadsheet.add_worksheet(
             title=SHEET_FORMS_NOTICES, rows="30", cols=str(len(FORMS_NOTICE_HEADERS))
         ))
-    headers = run_gsheets_request(lambda: worksheet.row_values(1))
+    headers = extra_request(lambda: worksheet.row_values(1))
     if headers != FORMS_NOTICE_HEADERS:
         if headers and any(clean_cell(value).strip() for value in headers):
             raise ValueError(f"{SHEET_FORMS_NOTICES} tiene encabezados incompatibles.")
-        run_gsheets_request(lambda: worksheet.update("A1", [FORMS_NOTICE_HEADERS]))
+        extra_request(lambda: worksheet.update("A1", [FORMS_NOTICE_HEADERS]))
     return worksheet
 
 
@@ -2784,7 +2803,7 @@ def get_forms_notices_worksheet():
 def read_forms_notice_rows() -> list[list[str]]:
     """Una lectura compartida por todas las sesiones; la campana consulta cada minuto."""
     worksheet = get_forms_notices_worksheet()
-    return run_gsheets_request(lambda: worksheet.get_all_values())
+    return extra_request(lambda: worksheet.get_all_values())
 
 
 def forms_notice_row(values: list[list[str]], current_user: str) -> tuple[int | None, str]:
@@ -2799,13 +2818,13 @@ def forms_notice_row(values: list[list[str]], current_user: str) -> tuple[int | 
 @st.cache_resource(show_spinner=False)
 def get_forms_notice_response_worksheet(sheet_id: str, worksheet_name: str):
     """Pestaña de respuestas que lee la campana; se busca una sola vez."""
-    spreadsheet = get_spreadsheet_by_id(sheet_id)
+    spreadsheet = get_notices_spreadsheet(sheet_id)
     for name in dict.fromkeys([worksheet_name, *FORMS_WORKSHEET_FALLBACKS]):
         try:
-            return run_gsheets_request(lambda: spreadsheet.worksheet(name), retries=0)
+            return extra_request(lambda: spreadsheet.worksheet(name))
         except gspread.WorksheetNotFound:
             continue
-    return run_gsheets_request(lambda: spreadsheet.worksheets(), retries=0)[0]
+    return extra_request(lambda: spreadsheet.worksheets())[0]
 
 
 @st.cache_data(ttl=FORMS_NOTICE_READ_TTL_SECONDS, show_spinner=False)
@@ -2819,7 +2838,7 @@ def read_forms_notice_responses(sheet_id: str, worksheet_name: str) -> pd.DataFr
     """
     worksheet = get_forms_notice_response_worksheet(sheet_id, worksheet_name)
     try:
-        values = run_gsheets_request(lambda: worksheet.get_all_values(), retries=0)
+        values = extra_request(lambda: worksheet.get_all_values())
     except gspread.exceptions.APIError:
         # Si la pestaña cambió o se borró, la próxima vez se vuelve a buscar.
         get_forms_notice_response_worksheet.clear(sheet_id, worksheet_name)
@@ -2841,15 +2860,15 @@ def load_forms_notice_states(current_user: str) -> dict[str, dict[str, Any]]:
 def save_forms_notice_states(current_user: str, states: dict[str, dict[str, Any]]) -> None:
     """Guarda uniendo con lo último del Sheet para no perder lo visto en otro dispositivo."""
     worksheet = get_forms_notices_worksheet()
-    values = run_gsheets_request(lambda: worksheet.get_all_values())
+    values = extra_request(lambda: worksheet.get_all_values())
     row_number, raw = forms_notice_row(values, current_user)
     merged = forms_notices.merge_states(forms_notices.load_states(raw), states)
     payload = [current_user, forms_notices.dump_states(merged), format_sheet_datetime(app_now())]
     if row_number is None:
-        run_gsheets_request(lambda: worksheet.append_row(payload, value_input_option="RAW"))
+        extra_request(lambda: worksheet.append_row(payload, value_input_option="RAW"))
     else:
         cells = [Cell(row_number, column, value) for column, value in enumerate(payload, start=1)]
-        run_gsheets_request(lambda: worksheet.update_cells(cells, value_input_option="RAW"))
+        extra_request(lambda: worksheet.update_cells(cells, value_input_option="RAW"))
     read_forms_notice_rows.clear()
 
 
@@ -3065,12 +3084,10 @@ def rerun_active_tab() -> None:
         st.rerun()
 
 
-@st.cache_data(ttl=30)
-def read_forms_responses_df(sheet_id: str, worksheet_name: str) -> pd.DataFrame:
-    """Lee la hoja de respuestas de Google Forms como DataFrame."""
+@st.cache_resource(ttl=3600, show_spinner=False)
+def get_forms_worksheet(sheet_id: str, worksheet_name: str):
+    """Pestaña de respuestas de un Form; buscarla costaba otra lectura en cada consulta."""
 
-    if not sheet_id:
-        return pd.DataFrame()
     spreadsheet = get_spreadsheet_by_id(sheet_id)
     candidate_names = [
         worksheet_name,
@@ -3092,12 +3109,24 @@ def read_forms_responses_df(sheet_id: str, worksheet_name: str) -> pd.DataFrame:
     if worksheet is None:
         worksheets = run_gsheets_request(lambda: spreadsheet.worksheets())
         if not worksheets:
-            return pd.DataFrame()
+            return None
         worksheet = worksheets[0]
         st.info(
             "No encontré las pestañas de Forms esperadas "
             f"({', '.join(tried_names)}). Usaré la primera pestaña: {worksheet.title}."
         )
+    return worksheet
+
+
+@st.cache_data(ttl=30)
+def read_forms_responses_df(sheet_id: str, worksheet_name: str) -> pd.DataFrame:
+    """Lee la hoja de respuestas de Google Forms como DataFrame."""
+
+    if not sheet_id:
+        return pd.DataFrame()
+    worksheet = get_forms_worksheet(sheet_id, worksheet_name)
+    if worksheet is None:
+        return pd.DataFrame()
     values = run_gsheets_request(lambda: worksheet.get_all_values())
     if not values:
         return pd.DataFrame()
@@ -3114,6 +3143,16 @@ def read_forms_responses_df(sheet_id: str, worksheet_name: str) -> pd.DataFrame:
         axis=1,
     )
     return df[non_empty_rows].reset_index(drop=True)
+
+
+def forget_worksheets() -> None:
+    """Suelta las pestañas abiertas: alguien pudo reemplazarlas en Google Sheets."""
+    get_worksheet.clear()
+    get_forms_worksheet.clear()
+    get_forms_notices_worksheet.clear()
+
+
+forget_tabs["aparatos"] = forget_worksheets
 
 
 def build_forms_review_df(forms_df: pd.DataFrame) -> pd.DataFrame:
@@ -7124,6 +7163,7 @@ def render_workbench(current_user: str) -> None:
         if st.button("Actualizar datos", disabled=pending, use_container_width=True):
             st.session_state.pop("apparatus_form_catalog", None)
             read_workbench_form_catalog.clear()
+            forget_worksheets()
             clear_sheet_data_cache()
             reset_workbench()
             rerun_active_tab()
