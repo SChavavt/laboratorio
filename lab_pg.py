@@ -7737,6 +7737,7 @@ def guard_workbench_tab_change(current_user: str) -> None:
 def render_workbench_tabs(current_user: str) -> None:
     """Ejecuta únicamente el contenido de la pestaña visible."""
     labels = workbench_tab_options(current_user)
+    pending = workbench_has_pending_edits()
     # Arriba y fuera de las pestañas: el navegador se queda en la que se pulsó, y un
     # aviso que empuja la tabla la vuelve a montar y le hace olvidar lo editado.
     with st.container():
@@ -7763,6 +7764,10 @@ def render_workbench_tabs(current_user: str) -> None:
                 show_unseen_save_results()
                 show_load_error(exc, f"la pestaña {label}", source="CONTROL APARATOS")
         break
+    if not pending and workbench_has_pending_edits():
+        # Al reconectarse, el navegador devuelve la tabla ya editada; Actualizar datos
+        # y los filtros se dibujaron antes de saberlo y borrarían esos cambios.
+        rerun_active_tab()
 
 
 def normalize_workspace_view(value: Any) -> str:

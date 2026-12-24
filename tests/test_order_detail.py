@@ -694,6 +694,48 @@ def test_equal_folios_have_isolated_drafts_between_areas(monkeypatch):
     assert detail.pending_count('polanco_aligners') == 0
 
 
+RESTORED = """
+import sys
+sys.path.insert(0, {root!r})
+import streamlit as st
+import pandas as pd
+import order_detail as detail
+import lab_pg as app
+row = pd.Series({{'id': '001', 'NOMBRE DOCTOR': 'Doctora', 'VENDEDOR': 'JIME', 'TRATAMIENTO': 'MSE',
+                 'FECHA PAGO': '', 'FECHA CITA': '2 septiembre 2026 09:15', 'DETALLE COMENTARIOS': 'Nota'}})
+result = detail.render_editor(row, namespace='demo', id_column='id', columns=list(row.index[1:]),
+    catalog={{'VENDEDOR': ['JIME', 'MICHELLE'], 'TRATAMIENTO': ['MSE', 'TIGER']}}, labels={{}}, palettes={{}},
+    option_label=lambda column, value: value, equivalent=app.values_equivalent_for_column,
+    multiple=('TRATAMIENTO',), datetime_columns=('FECHA CITA',),
+    parse_date=app.parse_simple_date, format_date=app.format_sheet_date,
+    parse_datetime=app.parse_spanish_datetime, format_datetime=app.format_sheet_datetime, now=app.app_now)
+if result:
+    st.session_state['saved'] = result
+"""
+
+
+@pytest.mark.parametrize('column,suffix,typed,saved', [
+    ('NOMBRE DOCTOR', '', 'Doctora corregida', 'Doctora corregida'),
+    ('DETALLE COMENTARIOS', '', 'Nota nueva', 'Nota nueva'),
+    ('VENDEDOR', '', 'MICHELLE', 'MICHELLE'),
+    ('TRATAMIENTO', '', ['MSE', 'TIGER'], 'MSE, TIGER'),
+    ('FECHA PAGO', '', date(2026, 9, 1), lab.format_sheet_date(date(2026, 9, 1))),
+    ('FECHA CITA', '_date', date(2026, 9, 1), lab.format_sheet_datetime(datetime(2026, 9, 1, 9, 15))),
+])
+def test_what_the_browser_restores_after_a_restart_can_be_saved(column, suffix, typed, saved):
+    """El navegador devuelve lo escrito a una sesión nueva sin avisar que cambió."""
+    at = AppTest.from_string(RESTORED.format(root=ROOT)).run()
+    assert not at.exception and button(at, '💾 Guardar este pedido').disabled
+    key = next(item.key for kind in ('text_input', 'text_area', 'selectbox', 'multiselect', 'date_input')
+               for item in at.get(kind) if item.key.endswith(f'_{column}{suffix}'))
+    at.session_state[key] = typed
+    at.run()
+    assert not at.exception
+    assert not button(at, '💾 Guardar este pedido').disabled
+    button(at, '💾 Guardar este pedido').click().run()
+    assert at.session_state['saved'][1] == {column: saved}
+
+
 def test_compact_selection_opens_last_checked_order_and_retains_manual_choice():
     at = AppTest.from_string(APPARATUS_SCRIPT, default_timeout=15).run()
     key = at.session_state['workbench_editor_key']

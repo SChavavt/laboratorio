@@ -312,3 +312,40 @@ def test_failed_read_after_a_save_says_what_was_saved_and_retries_in_place():
     next(item for item in at.button if "Reintentar" in item.label).click().run()
     assert not at.exception
     assert button(at, "Guardar cambios") and not any("No se pudo cargar" in item.value for item in at.error)
+
+
+def test_edits_the_browser_brings_back_after_a_restart_lock_the_refresh_at_once():
+    at = apparatus()
+    key = at.session_state["workbench_editor_key"]
+    edit(at, "workbench", "001", "NOMBRE DOCTOR", "Doctora corregida")
+    returned = at.session_state[key]
+    fresh = AppTest.from_string(APPARATUS.format(root=str(ROOT), rows=ROWS), default_timeout=20)
+    fresh.query_params["vista"] = "aparatos"
+    fresh.session_state[key] = returned
+    fresh.run()
+    assert not fresh.exception
+    assert not button(fresh, "Guardar cambios").disabled
+    assert button(fresh, "Actualizar datos").disabled
+
+
+def test_aligners_edits_the_browser_brings_back_are_counted_at_once():
+    at = AppTest.from_string(f'''
+import sys
+sys.path.insert(0, {str(ROOT)!r})
+import alineadores_pg as app
+import pandas as pd
+import streamlit as st
+from unittest.mock import patch
+
+def table(user):
+    st.write(f"pendientes: {{app.workspace_pending_edits()}}")
+    row = {{app.GENERAL_ROW_KEY_COLUMN: "a", app.ID_COLUMN: "001", "ADEUDO": "500"}}
+    st.session_state["grid"] = {{"rows": [{{**row, "ADEUDO": "250"}}]}}
+    st.session_state[app.GENERAL_EDITOR_KEY_STATE] = "grid"
+    st.session_state[app.GENERAL_EDITOR_BASELINE_STATE] = pd.DataFrame([row])
+
+with patch.multiple(app, render_general_workbench=table):
+    app.render_app_tabs("Jime")
+''').run()
+    assert not at.exception
+    assert [item.value for item in at.markdown if "pendientes" in item.value] == ["pendientes: 1"]

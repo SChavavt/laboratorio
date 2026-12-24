@@ -6163,6 +6163,7 @@ def render_app_tabs(current_user: str) -> None:
         if warned := st.session_state.pop("aligners_tab_warning", ""):
             st.warning(f"Tienes cambios sin guardar. Regresa a {warned} y guárdalos o descártalos "
                        "antes de cambiar de pestaña.")
+    pending = workspace_pending_edits() > 0
     tabs = st.tabs(
         labels,
         key=f"aligners_primary_tabs_{current_user}",
@@ -6197,6 +6198,10 @@ def render_app_tabs(current_user: str) -> None:
             else:
                 render_aligners_forms_tab()
         break
+    if not pending and workspace_pending_edits():
+        # Al reconectarse, el navegador devuelve la tabla ya editada; Actualizar datos
+        # y los filtros se dibujaron antes de saberlo y borrarían esos cambios.
+        rerun_active_tab()
 
 
 def apply_custom_css() -> None:

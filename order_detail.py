@@ -331,6 +331,12 @@ def render_editor(row, *, namespace, id_column, columns, catalog, labels,
                   fields, (section_extras or {}).get(group))
                  for group, fields in groups.items()]
     styles = []
+
+    def recover(drawn, typed, remember, args):
+        """Al reconectarse, el navegador devuelve lo escrito sin avisar que cambió: se anota como pendiente."""
+        if typed != drawn and not blocked:
+            remember(*args)
+
     for section, fields, section_extra in sections:
         with section:
             regular = [column for column in fields if "COMENTARIO" not in column]
@@ -363,6 +369,7 @@ def render_editor(row, *, namespace, id_column, columns, catalog, labels,
                             shown = st.multiselect(label, choices, default=values,
                                 format_func=lambda value, col=column: option_label(col, value),
                                 placeholder="Elige una o varias opciones", **common)
+                            recover(values, shown, _remember, common["args"])
                         else:
                             choices = list(dict.fromkeys([*([] if column in required else [""]), *catalog[column]]))
                             normal_choices = choices.copy()
@@ -391,6 +398,8 @@ def render_editor(row, *, namespace, id_column, columns, catalog, labels,
                                          format_func=lambda value, col=column: (MORE_STAGES_LABEL if value == MORE_STAGES
                                              else option_label(col, value) if value else "— Sin dato —"),
                                          **common)]
+                            if shown[0] != MORE_STAGES:
+                                recover(text, shown[0], common["on_change"], common["args"])
                             if all_choices and draft.get("expanded_columns", {}).get(column):
                                 st.caption("Todas las etapas del aparato. Elige una y guarda el pedido.")
                                 selected = st.selectbox("Etapa del flujo", all_choices,
@@ -406,34 +415,41 @@ def render_editor(row, *, namespace, id_column, columns, catalog, labels,
                     elif column in automatic_time_columns:
                         parsed = parse_datetime(text) if text else None
                         dt_args = (namespace, identifier, column, key, equivalent, format_datetime)
-                        st.date_input(label, value=parsed.date() if parsed else None, key=key + "_date",
-                                      format="DD/MM/YYYY", disabled=blocked,
-                                      on_change=_remember_date_with_auto_time, args=(*dt_args, now),
-                                      help=(f"{common['help']} " if common["help"] else "Elige el día. ")
-                                      + "La hora se registra automáticamente al guardar (Ciudad de México).")
+                        day = st.date_input(label, value=parsed.date() if parsed else None, key=key + "_date",
+                                            format="DD/MM/YYYY", disabled=blocked,
+                                            on_change=_remember_date_with_auto_time, args=(*dt_args, now),
+                                            help=(f"{common['help']} " if common["help"] else "Elige el día. ")
+                                            + "La hora se registra automáticamente al guardar (Ciudad de México).")
+                        recover(parsed and parsed.date(), day, _remember_date_with_auto_time, (*dt_args, now))
                         st.button("Ahora", key=key + "_now", disabled=blocked, use_container_width=True,
                                   on_click=_now, args=(*dt_args, now))
                     elif column in datetime_columns and (not text or parse_datetime(text) is not None):
                         parsed = parse_datetime(text) if text else None
                         dt_args = (namespace, identifier, column, key, equivalent, format_datetime)
-                        st.date_input(label, value=parsed.date() if parsed else None, key=key + "_date",
-                                      format="DD/MM/YYYY", disabled=blocked, on_change=_remember_datetime,
-                                      args=dt_args, help=common["help"])
+                        day = st.date_input(label, value=parsed.date() if parsed else None, key=key + "_date",
+                                            format="DD/MM/YYYY", disabled=blocked, on_change=_remember_datetime,
+                                            args=dt_args, help=common["help"])
                         # Hora y Ahora comparten fila bajo la fecha, sin otra etiqueta.
                         clock, instant = st.columns([3, 2], gap="small")
-                        clock.time_input("🕒 Hora", value=(parsed or now()).time().replace(second=0, microsecond=0),
-                                         key=key + "_time", disabled=blocked, on_change=_remember_datetime,
-                                         args=dt_args, label_visibility="collapsed")
+                        hour = clock.time_input(
+                            "🕒 Hora", value=(parsed or now()).time().replace(second=0, microsecond=0),
+                            key=key + "_time", disabled=blocked, on_change=_remember_datetime,
+                            args=dt_args, label_visibility="collapsed")
+                        # La hora sola, sin día, todavía no es un dato.
+                        recover(parsed and parsed.replace(second=0, microsecond=0),
+                                datetime.combine(day, hour) if day and hour else None, _remember_datetime, dt_args)
                         instant.button("Ahora", key=key + "_now", disabled=blocked, use_container_width=True,
                                        on_click=_now, args=(*dt_args, now))
                     elif "FECHA" in column and column not in datetime_columns and (not text or parse_date(text) is not None):
                         common["args"] = (namespace, identifier, column, key, equivalent,
                                           lambda value: format_date(value) if value else "")
-                        st.date_input(label, value=parse_date(text) if text else None, format="DD/MM/YYYY", **common)
+                        parsed = parse_date(text) if text else None
+                        recover(parsed, st.date_input(label, value=parsed, format="DD/MM/YYYY", **common),
+                                _remember, common["args"])
                     elif "COMENTARIO" in column:
-                        st.text_area(label, value=text, height=100, **common)
+                        recover(text, st.text_area(label, value=text, height=100, **common), _remember, args)
                     else:
-                        st.text_input(label, value=text, **common)
+                        recover(text, st.text_input(label, value=text, **common), _remember, args)
                         if "FECHA" in column and text:
                             st.caption("Se conserva el texto de esta fecha; puedes corregirlo aquí.")
             if section_extra is not None and section.open:
