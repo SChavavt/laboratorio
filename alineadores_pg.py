@@ -3756,7 +3756,7 @@ def _create_order(values: dict[str, Any], current_user: str,
         notices.append(moved)
     except Exception as exc:
         if isinstance(exc, RowChanged):  # Pudo quedar en otro pedido: hay que nombrarlo.
-            notices.append(str(exc))
+            notices.append(f"La orden {identifier} sí se creó, pero falta revisar su fecha y su adeudo. {exc}")
         logging.getLogger("laboratorio").warning("Fecha y adeudo de %s quedaron como texto", identifier, exc_info=exc)
     return identifier, [*unmeasured, row], log_values, notices
 
@@ -4677,6 +4677,8 @@ def render_workbench(current_user: str) -> None:
         if new_order.open:
             render_new_order(current_user, snapshot, blocked=pending_before_grid)
 
+    if snapshot.get("titles_problem"):
+        st.error(f"{snapshot['titles_problem']} Corrígelo en Google Sheets y pulsa Actualizar datos.")
     signal = render_metrics(table, interactive=True, disabled=pending_before_grid)
     st.caption(
         "Selecciona una tarjeta para filtrar · Verde: menos del 80% del plazo · Amarillo: 80–99% · Rojo: plazo agotado · "

@@ -535,6 +535,7 @@ def test_new_order_names_the_order_that_got_its_date_when_rows_move(book, cannot
         book.on("write", MAIN, error=api_error(503), times=9)
     identifier, warning = create(ADEUDO=1500.5)
     assert identifier in warning and "001" in warning and "evisa" in warning
+    assert ("sí se creó" in warning) == cannot_return  # Que nadie la capture otra vez.
     if not cannot_return:
         assert book.column(MAIN, "ADEUDO", identifier) == 1500.5 and not book.column(MAIN, "ADEUDO", "001")
 

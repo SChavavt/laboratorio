@@ -231,6 +231,16 @@ def test_a_sheet_with_a_wrong_title_is_named_instead_of_disappearing(page, book,
     assert not at.warning and "📋 Seguimiento|001" in at.session_state["shown_rows"]
 
 
+def test_the_tab_of_a_sheet_with_a_wrong_title_does_not_just_say_there_are_no_orders(page, book):
+    right = book.tabs[MAIN][1]
+    book.tabs[MAIN][1] = ["ETAPA" if title == app.STATUS_COLUMN else title for title in right]
+    at = page(TRACKING)
+    assert "No encontré el título STATUS" in at.error[0].value and "Actualizar datos" in at.error[0].value
+    book.tabs[MAIN][1] = right
+    button(at, "Actualizar datos").click().run()
+    assert not at.error
+
+
 def test_only_one_sheet_waits_when_google_never_answers(page, book, monkeypatch):
     now = [0.0]
     monkeypatch.setattr(app, "time", SimpleNamespace(monotonic=lambda: now[0]))
