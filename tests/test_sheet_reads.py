@@ -252,27 +252,41 @@ def test_the_board_skips_a_tab_that_does_not_exist(google):
     assert [kind for _, kind in google.calls].count("values:batchGet") == 1
 
 
+def after_a_minute(now):
+    for cache in (align.read_order_values, align.read_times_values):
+        cache.clear()
+    now[0] += 600
+
+
 @pytest.mark.parametrize("renamed", [align.SHEET_POLANCO, align.SHEET_TIMES])
-def test_the_board_and_the_search_never_leave_out_a_renamed_tab_in_silence(google, monkeypatch, renamed):
-    now, searches = [1000.0], []
+def test_the_board_never_counts_zero_for_a_renamed_tab(google, monkeypatch, renamed):
+    now = [1000.0]
+    monkeypatch.setattr(access.time, "monotonic", lambda: now[0])
+    read = lambda: align.load_board_model(align.BOARD_ALL_SOURCES, screen=True)
+    tabs = board_sheets(google)
+    read()
+    tabs["RENOMBRADA"] = tabs.pop(renamed)
+    for _ in range(3):  # El primer ciclo descubre el cambio; los siguientes ya no la encuentran.
+        after_a_minute(now)
+        with pytest.raises((gspread.exceptions.APIError, access.TabMissing)) as failure:
+            read()
+    assert f"«{renamed}»" in access.google_error_text(failure.value)
+
+
+def test_the_search_names_a_renamed_tab_and_still_finds_the_other_cases(google, monkeypatch):
+    now, searches, notices = [1000.0], [], []
     monkeypatch.setattr(access.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(align.case_search, "render", lambda *_, load_cases, **__: searches.append(load_cases))
+    monkeypatch.setattr(align.st, "warning", notices.append)
     align.render_case_search("Jime")
-    readers = [lambda: align.load_board_model(align.BOARD_ALL_SOURCES, screen=True), *searches]
-    if renamed == align.SHEET_TIMES:
-        readers.pop()  # La búsqueda no usa las bitácoras.
-    for read in readers:
-        clear()
-        tabs = board_sheets(google)
-        read()
-        tabs["RENOMBRADA"] = tabs.pop(renamed)
-        for _ in range(3):  # El primer ciclo descubre el cambio; los siguientes ya no la encuentran.
-            for cache in (align.read_order_values, align.read_times_values):
-                cache.clear()
-            now[0] += 600
-            with pytest.raises((gspread.exceptions.APIError, access.TabMissing)) as failure:
-                read()
-        assert f"«{renamed}»" in access.google_error_text(failure.value)
+    tabs = board_sheets(google)
+    assert len(searches[0]()) == 3 and not notices
+    tabs["RENOMBRADA"] = tabs.pop(align.SHEET_POLANCO)
+    after_a_minute(now)
+    with pytest.raises(gspread.exceptions.APIError):
+        searches[0]()
+    after_a_minute(now)
+    assert len(searches[0]()) == 2 and f"«{align.SHEET_POLANCO}»" in notices[0]
 
 
 # --- La campana de Forms es un extra: nunca detiene a nadie ---

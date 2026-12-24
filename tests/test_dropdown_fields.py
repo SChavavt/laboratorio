@@ -179,7 +179,8 @@ def test_comments_keep_their_lines_and_count_when_leaving_the_table(id_column, b
     # Al tocar fuera de la tabla se confirma lo escrito, sólo si sigue abierta esa misma celda.
     stops = run_js('''
 let leave, text = 'Uno', stops = 0, open = true;
-const window = {addEventListener: (name, fn) => { leave = fn; }, removeEventListener() {}}, node = {}, column = {};
+const window = {addEventListener: (name, fn) => { leave = fn; }, removeEventListener() {}, frameElement: {},
+ parent: {document: {}}}, node = {}, column = {};
 const same = cell => open && cell.rowNodes[0] === node && cell.columns[0] === column;
 eval('(' + data.started + ')')({node, column, value: 'Uno', api: {stopEditing: () => stops++,
     getCellEditorInstances: cell => same(cell) ? [{getValue: () => text}] : []}});
@@ -190,6 +191,7 @@ console.log(JSON.stringify([count(), (text = 'Uno y dos', count()), (open = fals
 
 
 FAKE_DOM = '''
+const setTimeout = later => { window.later = later; };
 class Element {
  constructor(tag) { this.tag = tag; this.children = []; this.style = {}; this.listeners = {}; this.attrs = {}; this.value = ''; }
  appendChild(child) { this.children.push(child); }
@@ -199,7 +201,8 @@ class Element {
  focus() {}
 }
 const document = {createElement: tag => new Element(tag)};
-const window = {listeners: {}, addEventListener(name, fn) { this.listeners[name] = fn; },
+const window = {frameElement: {}, parent: {document: {}}, listeners: {},
+ addEventListener(name, fn) { this.listeners[name] = fn; },
  removeEventListener(name) { delete this.listeners[name]; }};
 '''
 APPARATUS_DOM = FAKE_DOM.replace('class Element {', '''class Element {
@@ -368,6 +371,25 @@ console.log(JSON.stringify({
         'date': (1, '2026/12/28'), 'empty': (0, ''), 'apparatus': (1, 'MSE + TIGER'),
         'options': (1, 'STLs, TOMO'), 'untouched': (0, 'STLs,TOMO')}  # Sin elegir nada sigue abierto y sin cambios.
     assert not any(seen['listening'] for seen in result.values())
+
+
+def test_a_popup_stays_open_while_the_focus_goes_to_the_calendar_or_another_program():
+    """Con la fecha elegida y sin la hora, se cerraba y quedaba la fecha nueva con la hora de antes."""
+    grid = pd.DataFrame([{'SELECCIONAR': False, 'Columna 1': '001', 'DETALLE COMENTARIOS': ''}])
+    options = interactions.configure_selection(GRIDS[0][1](grid), grid, 'Columna 1')
+    closed = run_js(FAKE_DOM + '''
+let closed = 0;
+eval('(' + data.started + ')')({node: {}, column: {}, value: 'Antes', api: {stopEditing: () => closed++,
+    getCellEditorInstances: () => [{getValue: () => 'Después'}]}});
+const seen = [], page = window.parent.document;
+page.activeElement = window.frameElement;  // La página sigue señalando a la tabla.
+window.listeners.blur({}); seen.push(closed); window.later(); seen.push(closed);
+window.listeners.blur({}); page.activeElement = {};  // Avisó antes de mover el foco.
+window.later(); seen.push(closed);
+window.listeners.blur({}); seen.push(closed);
+console.log(JSON.stringify(seen));
+''', started=javascript(options['onCellEditingStarted']))
+    assert closed == [0, 0, 1, 2]
 
 
 @pytest.mark.parametrize('width, fixed', [

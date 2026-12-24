@@ -3635,8 +3635,12 @@ def append_estatus_row(
         if row_number:  # Tras una espera, el renglón libre pudo ocuparse.
             values = worksheet.get_all_values()
             gone = lost_folios(pending["folios"], values)
-            if warning and (gone or any(folio == row_cell(row, id_position) for row in values[2:])):
-                raise RowChanged(f"{warning} Los renglones se siguen moviendo: revisa también {gone or folio}.")
+            here = any(folio == row_cell(row, id_position) for row in values[2:])
+            if warning and (gone or here):
+                raise RowChanged(" ".join(filter(None, [
+                    f"{folio} ya está en la hoja. Vuelve a pulsar Guardar nuevo pedido sin cambiar los datos para "
+                    "terminar su registro: no se repite." if here else "No se guardó el pedido.",
+                    warning, gone and f"Los renglones se siguen moviendo: revisa también {gone}."])))
         else:
             pending["folios"] = [row_cell(row, id_position) for row in values[2:]]
         row_number = find_first_available_estatus_row(values, headers, {*held, *range(mine)})
@@ -3737,6 +3741,8 @@ def _save_new_order(row_dict: dict[str, Any], form_version: int) -> str:
         save_error_text(exc)
         return ("Google no contestó y no se pudo confirmar si el pedido quedó guardado. Vuelve a pulsar "
                 "Guardar nuevo pedido sin cambiar los datos: si ya está en la hoja, no se repite.")
+    except RowChanged as exc:  # Su texto ya dice si el pedido quedó en la hoja.
+        return save_error_text(exc)
     except Exception as exc:
         return f"No se guardó el pedido. {save_error_text(exc)}"
     st.session_state.pop("nuevo_pedido_pending", None)
@@ -7051,7 +7057,9 @@ def _save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, change
                                        expected_values=expected, outcome=outcome, styles=styles):
                 outcome.setdefault("error", "no se pudo guardar el cambio de etapa.")
             return outcome
-        return one_stage_at_a_time(save_fields)(identifier=identifier, delta=delta, row=row, expected=expected)
+        # Sólo el aparato toca el tiempo de la etapa: lo demás no espera a quien la esté cambiando.
+        save = one_stage_at_a_time(save_fields) if APARATO_COLUMN in delta else save_fields
+        return save(identifier=identifier, delta=delta, row=row, expected=expected)
 
     def save_fields(*, identifier: str, delta: dict[str, Any], row: pd.Series, expected: dict[str, Any]) -> dict[str, Any]:
         # Se lee antes de escribir el aparato para no dejar su plazo a medias.
@@ -7881,13 +7889,13 @@ def render_workbench(current_user: str) -> None:
             cached = (config_signature, workbench_grid_options(
                 grid, filtered, current_user, preferred_order=saved_order,
                 hidden_columns=hidden, select_catalog=catalog))
+            # Van con la tabla nueva: quitarlos después vuelve a acomodar las columnas y cierra la celda abierta.
+            cached[1]["context"].update(scrollToId=st.session_state.pop("workbench_scroll_to_id", None),
+                                        scrollToColumn=st.session_state.pop("workbench_scroll_to_column", None))
             st.session_state["workbench_grid_configuration"] = cached
         grid_options = deepcopy(cached[1])
         form_pending = bool(order_detail.pending_count("apparatus"))
         order_detail.lock_grid(grid_options, form_pending)
-        # Se consume una sola vez: el próximo guardado deja su propio folio.
-        grid_options["context"]["scrollToId"] = st.session_state.pop("workbench_scroll_to_id", None)
-        grid_options["context"]["scrollToColumn"] = st.session_state.pop("workbench_scroll_to_column", None)
         initial_order = normalize_column_order(
             [column["field"] for column in grid_options["columnDefs"]], grid.columns
         )

@@ -3220,7 +3220,7 @@ def _save_workbench_changes(
             if log_problem:
                 errors.append(f"{identifier}: {log_problem}")
                 if outcome["stopped"]:
-                    outcome["untouched"] = not saved
+                    outcome["untouched"] = not (saved or outcome["conflicts"])
                     break
                 continue
         # Si Google pide esperar, se sigue con este mismo pedido en vez de detener el lote.
@@ -3231,7 +3231,8 @@ def _save_workbench_changes(
             if result.get("conflict"):
                 outcome["conflicts"].append(identifier)
             if result.get("service_error"):
-                outcome.update(stopped=True, untouched=not saved and not result.get("unconfirmed"))
+                outcome.update(stopped=True, untouched=not (
+                    saved or outcome["conflicts"] or result.get("unconfirmed")))
                 break
             continue
         saved.append(identifier)
@@ -3750,9 +3751,11 @@ def _create_order(values: dict[str, Any], current_user: str,
     # el adeudo se vuelven a teclear para que la hoja los ordene y sume.
     typed = {headers.index(column) + 1: row[column] for column in ("FECHA DE RECEPCIÓN", "ADEUDO")
              if column in headers and row.get(column)}
+    stamp = typed[activity_position] = edit_timestamp(app_now())  # Dice si llegó cuando se pierde la respuesta.
     try:
         _, moved = write_row(worksheet, row_number, typed, key={headers.index(ID_COLUMN) + 1: identifier},
-                             values=fresh, first_row=ORDER_HEADER_ROW + 1, was_saved=lambda _: True)
+                             values=fresh, first_row=ORDER_HEADER_ROW + 1,
+                             was_saved=lambda line: line[activity_position - 1:activity_position] == [stamp])
         notices.append(moved)
     except Exception as exc:
         if isinstance(exc, RowChanged):  # Pudo quedar en otro pedido: hay que nombrarlo.
@@ -3868,11 +3871,26 @@ def reset_workbench() -> None:
     st.session_state[tracking_key("aligners_revision")] = st.session_state.get(tracking_key("aligners_revision"), 0) + 1
 
 
-def show_untouched_save(errors: list[str]) -> None:
-    """Google falló antes de escribir: se dice junto a la tabla, que conserva lo capturado.
+def take_feedback(pending: int, origin: str = "") -> list[str]:
+    """Muestra el resultado del último guardado, también a quien perdió la señal mientras tanto.
 
-    Arriba empujaría la tabla y el navegador la volvería a montar sin lo editado.
+    Si no se guardó y hay cambios sin guardar devuelve los errores, para decirlos
+    junto a los botones: arriba empujarían la tabla y el navegador la volvería a
+    montar sin lo editado.
     """
+    saved, errors, message = st.session_state.pop(tracking_key("aligners_feedback"), None) or ([], [], "")
+    if saved:
+        st.toast(origin + (message or "Guardado: " + ", ".join(saved)), icon="✅")
+    errors = [origin + error for error in errors]
+    if pending and not saved:
+        return errors
+    for error in errors:
+        st.error(error)
+    return []
+
+
+def show_untouched_save(errors: list[str]) -> None:
+    """Google falló antes de escribir: se dice junto a la tabla, que conserva lo capturado."""
     st.session_state.pop(tracking_key("aligners_feedback"), None)
     st.error("  \n".join(errors))
 
@@ -4363,8 +4381,9 @@ def render_case_search(current_user: str) -> None:
         for sheet_name in ORDER_TIME_SHEETS:
             try:
                 orders = read_orders_df(sheet_name)
-            except TabMissing:
-                raise
+            except TabMissing as exc:  # Las demás hojas sí se pueden consultar.
+                st.warning(f"{google_error_text(exc)} Faltan sus casos en esta búsqueda.")
+                continue
             except gspread.WorksheetNotFound:
                 continue
             frames.append(case_search.source_cases(orders, invoice_case_type(sheet_name), ID_COLUMN))
@@ -4660,14 +4679,7 @@ def render_workbench(current_user: str) -> None:
             refresh_general_sources([{"sheet": current_order_sheet()}])
             rerun_active_tab()
 
-    feedback = st.session_state.pop(tracking_key("aligners_feedback"), None)
-    if feedback:
-        saved, errors, message = feedback
-        if saved:
-            st.toast(message or "Guardado: " + ", ".join(saved), icon="✅")
-        for error in errors:
-            st.error(error)
-
+    notices = take_feedback(stored_pending)
     if status_only_here(current_user):
         st.caption(STATUS_ONLY_CAPTION)
     elif not can_edit_orders(current_user):
@@ -4685,7 +4697,7 @@ def render_workbench(current_user: str) -> None:
         "Morado: pausa opcional · Gris: falta iniciar o reparar la medición. "
         "Los tiempos cuentan de lunes a viernes."
     )
-    render_active_orders(current_user, snapshot, signal, stored_pending)
+    render_active_orders(current_user, snapshot, signal, stored_pending, notices)
     render_paused_archive(current_user, snapshot)
     render_sent_archive(current_user, snapshot)
 
@@ -4695,12 +4707,15 @@ def render_active_orders(
     snapshot: dict[str, Any],
     signal: str,
     stored_pending: int,
+    notices: list[str],
 ) -> None:
     """Tabla editable de pedidos activos, con filtros y acciones por pedido."""
     definitions: dict[str, ProcessDefinition] = snapshot["definitions"]
     table: pd.DataFrame = snapshot["table"]
     pending_before_grid = stored_pending > 0
     if table.empty:
+        if notices:
+            show_untouched_save(notices)
         st.info(
             "No hay pedidos activos. Consulta abajo Caso en pausa o Enviados; "
             "los cancelados permanecen archivados en la hoja."
@@ -4818,13 +4833,14 @@ def render_active_orders(
     if not cached or cached[0] != key:
         cached = (key, build_grid_configuration(grid, source_grid, definitions,
             hidden_columns=hidden, select_catalog=catalog, current_user=current_user))
+        # Va con la tabla nueva: quitarla después vuelve a acomodar las columnas y cierra la celda abierta.
+        cached[1]["context"]["scrollToColumn"] = st.session_state.pop(SCROLL_COLUMN_KEY, None)
         st.session_state[config_key] = cached
     options = deepcopy(cached[1])
     form_pending = bool(order_detail.pending_count(tracking_key("aligners")))
     order_detail.lock_grid(options, form_pending)
     if repeated := repeated_order_ids(grid):
         st.warning(repeated_orders_text(repeated))
-    options["context"]["scrollToColumn"] = st.session_state.pop(SCROLL_COLUMN_KEY, None)
     edited = render_aligners_grid(grid, options, key)
     baseline, changed = without_repeated_orders(grid, edited)
     try:
@@ -4858,6 +4874,8 @@ def render_active_orders(
             st.session_state[SCROLL_COLUMN_KEY] = edited.attrs.get("lastColumn")
             rerun_active_tab()
         show_untouched_save(errors)
+    elif notices:
+        show_untouched_save(notices)
     discard_column.button(
         "Descartar cambios",
         disabled=not pending_before_grid and not pending,
@@ -5239,9 +5257,7 @@ def load_general_sources(current_user: str) -> tuple[list[dict[str, Any]], list[
                     unanswered = google_error_text(exc)
                 continue
             if problem := snapshot.get("titles_problem"):
-                # Ya corregido, «Reintentar» debe volver a leerla.
                 st.session_state.pop(tracking_key("aligners_snapshot"), None)
-                read_order_values.clear(sheet)
                 failed[origin] = (f"{origin}: no aparecen sus pedidos. {problem} "
                                   "Corrígelo en Google Sheets y pulsa Actualizar datos.")
                 continue
@@ -5296,19 +5312,13 @@ def build_general_table(sources: list[dict[str, Any]], key: str = "table") -> pd
     return table.fillna({column: "" for column in table if column not in hours})
 
 
-def show_general_feedback() -> None:
+def show_general_feedback(pending: int = 0) -> list[str]:
     """Los guardados de la ficha y de Nueva orden avisan en la hoja donde ocurrieron."""
-
+    notices = []
     for origin, sheet in GENERAL_ORIGINS:
         with order_sheet_scope(sheet):
-            feedback = st.session_state.pop(tracking_key("aligners_feedback"), None)
-        if not feedback:
-            continue
-        saved, errors, message = feedback
-        if saved:
-            st.toast(f"{origin} · " + (message or "Guardado: " + ", ".join(saved)), icon="✅")
-        for error in errors:
-            st.error(f"{origin} · {error}")
+            notices += take_feedback(pending, f"{origin} · ")
+    return notices
 
 
 def general_pending_count(sources: list[dict[str, Any]]) -> int:
@@ -5318,6 +5328,14 @@ def general_pending_count(sources: list[dict[str, Any]]) -> int:
         with order_sheet_scope(source["sheet"]):
             total += pending_change_count(source["snapshot"]["definitions"])
     return total
+
+
+def forget_failed_sheets() -> None:
+    """Reintentar vuelve a leer sólo las hojas que fallaron; las demás conservan su tabla."""
+    failed = st.session_state.get(GENERAL_FAILED_KEY, {})
+    for origin, sheet in GENERAL_ORIGINS:
+        if origin in failed:
+            read_order_values.clear(sheet)
 
 
 def refresh_general_sources(sources: list[dict[str, Any]]) -> None:
@@ -5517,7 +5535,6 @@ def _save_general_changes(batches: list[dict[str, Any]], current_user: str) -> l
                 stopped = outcome.get("stopped", False)
                 if outcome.get("untouched"):
                     if batch is batches[0]:
-                        st.session_state.pop(tracking_key("aligners_feedback"), None)
                         origin = source["origin"].split(" ", 1)[1]  # st.error separa el emoji del principio.
                         return [*(f"{origin} · {error}" for error in errors[:-1]), errors[-1]]
                     # Lo de la hoja anterior sí quedó y la tabla se vuelve a crear: aquí hay que capturar otra vez.
@@ -5555,7 +5572,8 @@ STATUS_ONLY_CAPTION = ("👁️ Puedes consultar los pedidos, agregar nuevos y c
                        "AERIS; lo demás es de sólo lectura.")
 
 
-def render_general_orders(current_user: str, sources: list[dict[str, Any]], stored_pending: int) -> None:
+def render_general_orders(current_user: str, sources: list[dict[str, Any]], stored_pending: int,
+                          notices: list[str]) -> None:
     """Tabla única y editable con las órdenes activas; cada cambio va a la hoja de su origen."""
 
     definitions: dict[str, ProcessDefinition] = sources[0]["snapshot"]["definitions"]
@@ -5569,6 +5587,8 @@ def render_general_orders(current_user: str, sources: list[dict[str, Any]], stor
         "Los tiempos cuentan de lunes a viernes."
     )
     if table.empty:
+        if notices:
+            show_untouched_save(notices)
         st.info(
             "No hay pedidos activos. Consulta abajo Caso en pausa o Enviados de cada origen."
         )
@@ -5677,6 +5697,7 @@ def render_general_orders(current_user: str, sources: list[dict[str, Any]], stor
     if not cached or cached[0] != key:
         cached = (key, general_grid_options(grid, filtered, sources, definitions, current_user,
                                             AUTOMATIC_COLUMNS if hide_automatic else set()))
+        cached[1]["context"]["scrollToColumn"] = st.session_state.pop(SCROLL_COLUMN_KEY, None)
         st.session_state[config_key] = cached
     options = deepcopy(cached[1])
     namespaces = []
@@ -5689,7 +5710,6 @@ def render_general_orders(current_user: str, sources: list[dict[str, Any]], stor
         if repeated := repeated_order_ids(grid.loc[grid[ORIGIN_COLUMN] == source["origin"]]):
             with order_sheet_scope(source["sheet"]):
                 st.warning(repeated_orders_text(repeated))
-    options["context"]["scrollToColumn"] = st.session_state.pop(SCROLL_COLUMN_KEY, None)
     edited = render_aligners_grid(grid, options, key, id_column=GENERAL_ROW_KEY_COLUMN)
     batches, change_errors = split_general_changes(grid, edited, filtered, sources, definitions)
     for error in change_errors:
@@ -5716,7 +5736,10 @@ def render_general_orders(current_user: str, sources: list[dict[str, Any]], stor
         if not problems:
             st.session_state[SCROLL_COLUMN_KEY] = edited.attrs.get("lastColumn")
             rerun_active_tab()
-        show_untouched_save(problems)
+        with order_sheet_scope(batches[0]["source"]["sheet"]):
+            show_untouched_save(problems)
+    elif notices:
+        show_untouched_save(notices)
     discard_column.button(
         "Descartar cambios",
         disabled=not pending_before_grid and not change_count,
@@ -5781,15 +5804,17 @@ def render_general_workbench(current_user: str) -> None:
              "Desactívalo aquí para mostrarlas otra vez.",
     )
     sources, problems = load_general_sources(current_user)
-    show_general_feedback()
+    notices = show_general_feedback(general_pending_count(sources))
     notice = st.warning if sources else st.error
     for problem in problems:
         notice(problem)
     if problems:
         blocked = general_grid_change_count() > 0
-        st.button("🔄 Reintentar", key=f"{GENERAL_KEY_PREFIX}retry", disabled=blocked,
+        st.button("🔄 Reintentar", key=f"{GENERAL_KEY_PREFIX}retry", disabled=blocked, on_click=forget_failed_sheets,
                   help="Primero guarda o descarta los cambios de la tabla." if blocked else None)
     if not sources:
+        if notices:
+            show_untouched_save(notices)
         return
     pending = general_pending_count(sources)
     if initialize_recent_order(st.session_state, f"{GENERAL_KEY_PREFIX}order_mode", pending=bool(pending)):
@@ -5806,14 +5831,14 @@ def render_general_workbench(current_user: str) -> None:
     )
     if refresh.button("Actualizar datos", disabled=bool(pending), width="stretch",
                       key=f"{GENERAL_KEY_PREFIX}refresh"):
-        refresh_general_sources(sources)
+        refresh_general_sources([{"sheet": sheet} for _, sheet in GENERAL_ORIGINS])
         rerun_active_tab()
     if not can_edit_orders(current_user):
         st.caption(STATUS_ONLY_CAPTION if any_status_access(current_user, sources) else
                    "👁️ Puedes consultar los pedidos y agregar nuevos; los pedidos existentes son de sólo lectura.")
 
     render_general_new_order(current_user, sources, pending)
-    render_general_orders(current_user, sources, pending)
+    render_general_orders(current_user, sources, pending, notices)
     render_general_archive(current_user, sources, "paused")
     render_general_archive(current_user, sources, "sent")
 

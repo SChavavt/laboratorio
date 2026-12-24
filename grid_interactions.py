@@ -110,10 +110,12 @@ def configure_selection(options, grid, id_column):
     # de ella, como en Guardar cambios, seguían abiertos y lo elegido no contaba como cambio.
     options["onCellEditingStarted"] = JsCode("""function(params) {
         const cell = {rowNodes: [params.node], columns: [params.column]};
-        const leave = () => {
+        const leave = event => {
             const editor = params.api.getCellEditorInstances(cell)[0];
             if (!editor) window.removeEventListener('blur', leave);
-            // Sin elegir nada sigue abierto: en un celular el calendario puede quitar el foco.
+            // El foco no pasó a la página: lo tomó el calendario del celular u otra aplicación y sigue abierto.
+            // Se mira dos veces porque algunos navegadores avisan antes de mover el foco.
+            else if (window.parent.document.activeElement === window.frameElement) event && setTimeout(leave, 0);
             else if (String(editor.getValue() ?? '') !== String(params.value ?? '')) params.api.stopEditing();
         };
         window.addEventListener('blur', leave);

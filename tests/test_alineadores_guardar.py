@@ -339,6 +339,31 @@ def test_a_write_in_doubt_does_not_say_that_nothing_was_saved(book):
     assert "no se pudo confirmar" in errors[0] and not outcome["untouched"]
 
 
+def test_a_change_left_in_another_order_does_not_say_that_nothing_was_saved(book):
+    source = table()
+    edited = source.copy()
+    edited.loc[1, "NOMBRE PACIENTE"] = "Ana"
+    book.on("write", MAIN, do=lambda rows: rows.insert(2, [""] * len(HEADERS)))
+    book.on("write", MAIN, error=api_error(503), times=99)
+    outcome = {}
+    _, errors = app.save_workbench_changes(source, source, edited, "Jime", definitions(), outcome=outcome)
+    assert book.column(MAIN, "NOMBRE PACIENTE", "001") == "Ana" and "quedó en 001" in errors[0]
+    assert not outcome["untouched"] and not any("No se guardó nada" in error for error in errors)
+
+
+def test_someone_elses_change_is_shown_although_google_fails_afterwards(book):
+    source = table()
+    app.st.session_state["aligners_snapshot"] = "tabla"
+    book.tabs[MAIN][2][HEADERS.index("NOMBRE PACIENTE")] = "De otra persona"
+    book.on("read", MAIN, error=api_error(503), times=99, skip=1)
+    outcome = {}
+    _, errors = app.save_workbench_changes(
+        source, source, source.assign(**{"NOMBRE PACIENTE": "Ana"}), "Jime", definitions(), outcome=outcome)
+    assert outcome["conflicts"] == ["001"] and errors[1].startswith("002: Google Sheets no contestó")
+    # «Ya se muestra el dato nuevo» sólo es cierto si la tabla se vuelve a leer.
+    assert not outcome["untouched"] and "aligners_snapshot" not in app.st.session_state
+
+
 @pytest.mark.parametrize("op, sheet, skip", [("write", MAIN, 1), ("read", MAIN, 1), ("read", LOG, 0)])
 def test_batch_waits_for_the_quota_and_goes_on_with_the_same_order(book, monkeypatch, op, sheet, skip):
     waits = []
@@ -524,6 +549,15 @@ def test_new_order_uses_fewer_requests_and_keeps_date_and_amount_as_such(book):
     book.on("write", MAIN, error=api_error(400))
     assert create("Otro") == (new_folio(2), "")
     assert book.column(MAIN, "FECHA DE RECEPCIÓN", new_folio(2)) == app.app_today().isoformat()
+
+
+def test_date_of_a_new_order_never_stays_in_another_when_the_answer_is_lost(book):
+    before = dict(zip(ORDERS, [book.column(MAIN, "ADEUDO", identifier) for identifier in ORDERS]))
+    book.on("write", MAIN, error=LOST, after=True, do=lambda rows: rows.insert(2, order_row("000")))
+    identifier, warning = create(ADEUDO=1500.5)
+    assert identifier in warning and "evisa" in warning
+    assert {one: book.column(MAIN, "ADEUDO", one) for one in ORDERS} == before
+    assert book.column(MAIN, "ADEUDO", identifier) == 1500.5
 
 
 @pytest.mark.parametrize("cannot_return", [False, True])

@@ -390,6 +390,19 @@ def test_the_same_order_never_ends_with_two_open_times(book):
     assert open_stages(book, "002") == ["PULIDO (EN CONFECCIÓN)"]
 
 
+def test_a_comment_does_not_wait_for_someone_changing_the_stage(book):
+    comment = threading.Thread(target=lambda: save_batch(book, _002={"DETALLE COMENTARIOS": "Listo"}))
+
+    def save_comment(_):  # El registro de tiempo puede esperar a Google un minuto.
+        comment.start()
+        comment.join(5)
+        assert not comment.is_alive()
+
+    book.plan["append", TIEMPOS] = [save_comment]
+    assert advance(book, "002", "EN PLANEACIÓN")
+    assert book.find("002")["DETALLE COMENTARIOS"] == "Listo"
+
+
 def test_apparatus_changed_during_a_stage_change_reaches_the_new_time(book):
     """Quien cambia el aparato espera a que el pedido termine de abrir el tiempo de su etapa nueva."""
     second = threading.Thread(target=lambda: save_batch(book, _002={"APARATO": "HYRAX"}))
@@ -685,6 +698,16 @@ def test_orders_lost_while_rows_keep_moving_are_named(book, new_order):
     lost = {"001", "002", "003", "004"} - set(patients(book))
     text = " ".join(item.value for item in [*at.success, *at.error])
     assert lost and all(folio in text for folio in lost)
+
+
+def test_order_already_in_the_sheet_never_says_that_it_was_not_saved(book, new_order):
+    """Los renglones se movieron dos veces: la app se detiene, pero el alta sí quedó."""
+    book.plan["write", ESTATUS] = [insert_blank, insert_blank]
+    at = new_order()
+    assert "24122026-001 ya está en la hoja" in at.error[0].value and "No se guardó" not in at.error[0].value
+    at = new_order(at=at)
+    assert "24122026-001 guardado" in at.success[0].value and len(book.all("24122026-001")) == 1
+    assert open_stages(book, "24122026-001") == ["ORDEN RECIBIDA"]
 
 
 @pytest.mark.parametrize("failure", [api_error(503), requests.exceptions.ConnectionError("corte")])

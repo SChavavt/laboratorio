@@ -213,11 +213,12 @@ def test_the_last_cell_arrives_after_the_press_and_the_table_returns_to_it(monke
     at = apparatus()
     edit(at, "workbench", "001", "NOMBRE DOCTOR", "Doctora corregida")
     at.run()
-    draw, scrolled = app.render_grid, []
+    draw, scrolled, shown = app.render_grid, [], []
 
     def last_cell_arrives(grid, options, key):
         edited, order = draw(grid, options, key)
         scrolled.append(options["context"]["scrollToColumn"])
+        shown.append(repr(options))
         if app.st.session_state.get("workbench_save_pressed"):
             edited.loc[edited[app.ID_COLUMN] == "003", "NOMBRE PACIENTE"] = "Última celda"
             edited.attrs["lastColumn"] = "NOMBRE PACIENTE"
@@ -229,7 +230,11 @@ def test_the_last_cell_arrives_after_the_press_and_the_table_returns_to_it(monke
     assert not at.exception
     assert sheet_row(at, "001")["NOMBRE DOCTOR"] == "Doctora corregida"
     assert sheet_row(at, "003")["NOMBRE PACIENTE"] == "Última celda"
-    assert [column for column in scrolled if column] == ["NOMBRE PACIENTE"]  # Regresa a ella una vez.
+    assert scrolled[-1] == "NOMBRE PACIENTE" and not any(scrolled[:-1])
+    # Si las opciones cambian en la primera edición, el navegador rehace las columnas y cierra la celda abierta.
+    edit(at, "workbench", "001", "NOMBRE DOCTOR", "Otra doctora")
+    at.run()
+    assert shown[-1] == shown[-2]
 
 
 def test_discarding_aligners_keeps_what_was_chosen_in_paused(monkeypatch):

@@ -1,4 +1,5 @@
 """Pantallas de Alineadores completas: tablas, avisos y formularios sobre un libro en memoria."""
+import re
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -182,6 +183,22 @@ def test_google_failing_before_writing_leaves_the_captured_cells_in_the_table(pa
 
 
 @pytest.mark.parametrize("view", VIEWS)
+def test_the_page_that_returns_after_a_signal_cut_says_that_nothing_was_saved(page, book, view):
+    at = page(view)
+    browser(at, {"001": {"NOMBRE PACIENTE": "Ana"}})
+    at.run()
+    table = editor_key(at)
+    book.on("read", MAIN, error=api_error(503), do=lambda _: cut_signal_once(), times=3)
+    press_save(at)
+    message, = [item.value for item in at.error]
+    assert "Google Sheets no contestó" in message and "lo que capturaste sigue aquí" in message
+    # Junto a los botones: arriba empujaría la tabla y el navegador la vuelve a montar sin lo capturado.
+    main = [type(item).__name__ for item in at.main if type(item).__name__ in ("Error", "Button")]
+    assert "Button" in main[:main.index("Error")]
+    assert editor_key(at) == table and not button(at, "Guardar cambios").disabled
+
+
+@pytest.mark.parametrize("view", VIEWS)
 def test_the_hourly_check_of_titles_never_closes_a_table_with_changes(page, book, view):
     at = page(view)
     browser(at, {"001": {"NOMBRE PACIENTE": "Ana"}})
@@ -218,16 +235,20 @@ def test_google_failing_before_reactivating_keeps_what_was_chosen_in_the_archive
 @pytest.mark.parametrize("titles, notice", [
     ({app.STATUS_COLUMN: "ETAPA"}, "No encontré el título STATUS"),
     ({"DETALLE COMENTARIOS": app.STATUS_COLUMN}, "Está repetido el título STATUS")])
-def test_a_sheet_with_a_wrong_title_is_named_instead_of_disappearing(page, book, titles, notice):
+@pytest.mark.parametrize("retry", ["🔄 Reintentar", "Actualizar datos"])
+def test_a_sheet_with_a_wrong_title_is_named_instead_of_disappearing(page, book, titles, notice, retry):
     right = book.tabs[MAIN][1]
     book.tabs[MAIN][1] = [titles.get(title, title) for title in right]
     at = page(GENERAL)
     text, = [item.value for item in at.warning]
     assert text.startswith("Seguimiento: no aparecen sus pedidos.") and notice in text and MAIN in text
     assert {key.split("|")[0] for key in at.session_state["shown_rows"]} == {"🏢 Polanco", "🌬️ AERIS"}
+    book.calls.clear()
+    at.run()
+    assert not book.count("read")  # Cada clic volvía a pedir la hoja completa.
     # Ya corregido en Google Sheets, reaparecen sin esperar a que venza la lectura guardada.
     book.tabs[MAIN][1] = right
-    button(at, "🔄 Reintentar").click().run()
+    button(at, retry).click().run()
     assert not at.warning and "📋 Seguimiento|001" in at.session_state["shown_rows"]
 
 
@@ -305,17 +326,24 @@ def test_a_new_order_google_did_not_confirm_gets_one_instruction(page, book, mon
 
 @pytest.mark.parametrize("view", VIEWS)
 def test_the_table_returns_to_the_column_being_captured(page, book, monkeypatch, view):
-    columns = []
+    columns, shown = [], []
     draw = aligners_grid.AgGrid
     monkeypatch.setattr(aligners_grid, "AgGrid", lambda grid, **options: (
-        columns.append(options["gridOptions"]["context"].get("scrollToColumn")), draw(grid, **options))[1])
+        columns.append(options["gridOptions"]["context"].get("scrollToColumn")),
+        shown.append(re.sub("0x[0-9a-f]+", "", repr(options))), draw(grid, **options))[2])
     at = page(view)
     browser(at, {"001": {"DETALLE COMENTARIOS": "Listo"}})
     at.session_state[editor_key(at)]["lastColumn"] = "DETALLE COMENTARIOS"
     at.run()
     press_save(at)
     assert book.column(MAIN, "DETALLE COMENTARIOS", "001") == "Listo"
-    assert [column for column in columns if column] == ["DETALLE COMENTARIOS"]
+    assert columns[-1] == "DETALLE COMENTARIOS" and not any(columns[:-1])
+    # Si las opciones cambian en la primera edición, el navegador rehace las columnas y cierra la celda abierta.
+    browser(at, {"002": {"DETALLE COMENTARIOS": "Otro"}})
+    at.run()
+    assert shown[-1] == shown[-2] and "DETALLE COMENTARIOS" in shown[-1]
+    press_save(at)  # Aquí la tabla no dijo en qué columna se quedó.
+    assert columns[-1] is None
 
 
 def test_discarding_with_something_chosen_in_paused_draws_a_clean_table(page, book):
