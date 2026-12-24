@@ -39,10 +39,11 @@ from user_permissions import (APP_USERS, VIEW_AND_CREATE_USERS, can_change_statu
                               can_edit_orders, status_only)
 from grid_interactions import response_frame
 import dropdown_fields
-from google_access import (RowChanged, UnconfirmedWrite, google_error_kind, google_error_text,
+from google_access import (RowChanged, UnconfirmedWrite, confirmed_request, google_error_kind, google_error_text,
                            is_google_sheets_rate_limit_error, limit_client, literal_text, run_gsheets_request,
                            write_row)
 from page_errors import show_load_error
+from save_guard import uninterrupted
 from text_cache import normalize_key
 from order_identifiers import identifier_resolver
 from copy import deepcopy
@@ -166,6 +167,12 @@ TIMES_HEADERS = [
     "ES_PAUSA",
     "FECHA_REGISTRO_LOG",
 ]
+
+# Sin estas columnas no se puede saber qué medición está abierta.
+REQUIRED_TIMES_HEADERS = (ID_COLUMN, STATUS_COLUMN, "FECHA_INICIO", "HORA_INICIO", "FECHA_FIN", "HORA_FIN")
+# Esperas de 1, 2, 4… 32 s: la cuota de Google se cuenta por minuto. Sólo para la
+# bitácora, que se escribe fuera del candado que comparten todas las personas.
+TIMES_QUOTA_RETRIES = 6
 
 # ==============================
 # Google Forms – Recepción de prescripciones
@@ -2086,14 +2093,44 @@ def ensure_times_headers() -> None:
 def _ensure_times_headers(sheet_name: str) -> None:
     worksheet = get_worksheet(sheet_name)
     headers = run_gsheets_request(lambda: worksheet.row_values(1))
-    if not headers:
-        run_gsheets_request(lambda: worksheet.update("A1", [TIMES_HEADERS]))
-        clear_sheet_data_cache()
+    if not missing_times_headers(headers):
         return
-    missing = [header for header in TIMES_HEADERS if get_header_position(headers, header) is None]
-    if missing:
-        run_gsheets_request(lambda: worksheet.update("A1", [headers + missing]))
-        clear_sheet_data_cache()
+    values = run_gsheets_request(lambda: worksheet.get_all_values()) if headers else []
+    try:
+        complete_times_headers(worksheet, values, sheet_name)
+    except ValueError:
+        return  # La tabla se puede consultar; ella y cada guardado dicen qué columna falta.
+    clear_sheet_data_cache()
+
+
+def missing_times_headers(headers: Iterable[Any]) -> list[str]:
+    headers = list(headers)
+    return [header for header in TIMES_HEADERS if get_header_position(headers, header) is None]
+
+
+def lost_times_headers(headers: Iterable[Any]) -> list[str]:
+    """Columnas obligatorias de la bitácora que alguien quitó o renombró."""
+    return [header for header in missing_times_headers(headers) if header in REQUIRED_TIMES_HEADERS]
+
+
+def complete_times_headers(worksheet, values: list[list[str]], sheet_name: str) -> None:
+    """Agrega los encabezados que falten en la hoja y en ``values``.
+
+    Si falta uno obligatorio y ya hay registros, su título cambió por error:
+    otra columna igual pero vacía dejaría abiertas todas las mediciones viejas.
+    """
+    headers = list(values[0]) if values else []
+    while headers and not clean_cell(headers[-1]).strip():
+        headers.pop()
+    missing = missing_times_headers(headers)
+    if not missing:
+        return
+    lost = lost_times_headers(headers)
+    if lost and headers and len(values) > 1:
+        raise ValueError(f"Falta la columna {', '.join(lost)} en la hoja {sheet_name}. Revisa si alguien cambió "
+                         "su título en la fila 1, corrígelo y vuelve a guardar.")
+    run_gsheets_request(lambda: worksheet.update("A1", [headers + missing]))
+    values[:1] = [headers + missing]
 
 
 def prepare_sheet_value(value: Any) -> str:
@@ -2136,41 +2173,58 @@ def get_next_log_id(values: list[list[str]]) -> int:
     return max(identifiers, default=0) + 1
 
 
-def close_active_times(identifier: str, next_status: str) -> str:
-    """Cierra cualquier medición activa y devuelve la etapa de reanudación guardada."""
+def read_times_log() -> list[list[str]]:
+    """Bitácora de la hoja activa, una sola lectura para todo el guardado.
 
-    worksheet = get_worksheet(current_times_sheet())
+    Se llama antes de cambiar la etapa: si no se puede leer o le falta una
+    columna obligatoria, el pedido no queda con una etapa sin reloj.
+    """
+    sheet_name = current_times_sheet()
+    worksheet = get_worksheet(sheet_name)
     values = run_gsheets_request(lambda: worksheet.get_all_values())
-    if len(values) <= 1:
-        return ""
+    complete_times_headers(worksheet, values, sheet_name)
+    return values
+
+
+def same_log_order(identifier: str) -> Callable[[Any], bool]:
+    """Compara folios de la bitácora; sólo lee los pedidos si un registro viejo perdió sus ceros."""
+    wanted = clean_cell(identifier).strip()
+    resolver: list[Callable[[Any], str]] = []
+
+    def matches(value: Any) -> bool:
+        text = clean_cell(value).strip()
+        if text == wanted:
+            return True
+        if (not all(re.fullmatch(r"[0-9]+", item) for item in (text, wanted))
+                or text.lstrip("0") != wanted.lstrip("0")):
+            return False
+        if not resolver:
+            resolver.append(identifier_resolver(read_orders_df().get(ID_COLUMN, [])))
+        return resolver[0](text) == wanted
+    return matches
+
+
+def close_active_times(identifier: str, next_status: str, values: list[list[str]]) -> tuple[str, str]:
+    """Cierra cualquier medición activa; devuelve la etapa de reanudación guardada y un aviso.
+
+    ``values`` es la bitácora ya leída y queda con lo que se escribió.
+    """
+    worksheet = get_worksheet(current_times_sheet())
     headers = values[0]
     positions = {header: get_header_position(headers, header) for header in TIMES_HEADERS}
-    required = [ID_COLUMN, "FECHA_INICIO", "HORA_INICIO", "FECHA_FIN", "HORA_FIN"]
-    if any(positions.get(header) is None for header in required):
-        return ""
+
+    def cell(row: list[str], column: str) -> str:
+        position = positions[column]
+        return clean_cell(row[position - 1]).strip() if position and position <= len(row) else ""
 
     now = app_now()
-    updates: list[Cell] = []
-    resume_status = ""
-    resolve_id = identifier_resolver(read_orders_df().get(ID_COLUMN, []))
+    resume_status = warning = ""
+    is_this_order = same_log_order(identifier)
     for row_number, row in enumerate(values[1:], start=2):
-        id_position = positions[ID_COLUMN]
-        end_position = positions["FECHA_FIN"]
-        row_identifier = row[id_position - 1] if id_position and id_position <= len(row) else ""
-        date_finished = row[end_position - 1] if end_position and end_position <= len(row) else ""
-        if resolve_id(row_identifier) != clean_cell(identifier).strip() or clean_cell(date_finished).strip():
+        if cell(row, "FECHA_FIN") or not is_this_order(cell(row, ID_COLUMN)):
             continue
-
-        start_date_position = positions["FECHA_INICIO"]
-        start_time_position = positions["HORA_INICIO"]
-        start = parse_start_datetime(
-            row[start_date_position - 1] if start_date_position and start_date_position <= len(row) else "",
-            row[start_time_position - 1] if start_time_position and start_time_position <= len(row) else "",
-        )
-        resume_position = positions.get("STATUS_REANUDAR")
-        if resume_position and resume_position <= len(row):
-            resume_status = clean_cell(row[resume_position - 1]).strip() or resume_status
-
+        start = parse_start_datetime(cell(row, "FECHA_INICIO"), cell(row, "HORA_INICIO"))
+        resume_status = cell(row, "STATUS_REANUDAR") or resume_status
         closing_values = {
             "STATUS_SIGUIENTE": next_status,
             "FECHA_FIN": now.strftime("%Y-%m-%d"),
@@ -2178,15 +2232,18 @@ def close_active_times(identifier: str, next_status: str) -> str:
             "DURACION_HORAS": format_duration(start, now),
             "ESTADO_ALERTA": "Cerrado",
         }
-        for column, value in closing_values.items():
-            position = positions.get(column)
-            if position:
-                updates.append(Cell(row_number, position, value))
-    if updates:
-        run_gsheets_request(
-            lambda: worksheet.update_cells(updates, value_input_option="USER_ENTERED")
-        )
-    return resume_status
+        cells = {positions[column]: value for column, value in closing_values.items() if positions[column]}
+        # Un registro antiguo sin ID_LOG se reconoce por su inicio.
+        proof = ("ID_LOG",) if cell(row, "ID_LOG") else ("FECHA_INICIO", "HORA_INICIO")
+        _, moved = write_row(
+            worksheet, row_number, cells, values=values, first_row=2, retries=TIMES_QUOTA_RETRIES,
+            key={positions[column]: cell(row, column) for column in (ID_COLUMN, *proof)},
+            was_saved=lambda saved: bool(cell(saved, "FECHA_FIN")))
+        warning = warning or moved
+        row.extend([""] * (len(headers) - len(row)))
+        for position, value in cells.items():
+            row[position - 1] = value
+    return resume_status, warning
 
 
 def process_phase_order(
@@ -2212,22 +2269,28 @@ def register_status_change(
     current_user: str,
     definitions: dict[str, ProcessDefinition],
     comment: str = "",
-) -> None:
-    """Cierra la etapa anterior y abre la medición de la hoja activa."""
+    log_values: list[list[str]] | None = None,
+) -> str:
+    """Cierra la etapa anterior y abre la medición de la hoja activa; devuelve un aviso o "".
+
+    ``log_values`` es la bitácora de ``read_times_log``: un lote la lee una vez y
+    aquí se actualiza con lo escrito.
+    """
 
     if (current_user in VIEW_AND_CREATE_USERS and clean_cell(previous_status).strip()
             and not can_change_status_here(current_user)):
         raise ValueError("Tu usuario no tiene permiso para modificar pedidos existentes.")
-    ensure_times_headers()
+    values = read_times_log() if log_values is None else log_values
     configured = configured_statuses(definitions)
     previous = canonical_status(previous_status, configured)
     new = canonical_status(new_status, configured)
-    previous_resume = close_active_times(identifier, new)
-    clear_sheet_data_cache()
+    try:
+        previous_resume, warning = close_active_times(identifier, new, values)
+    finally:
+        clear_sheet_data_cache()
 
     worksheet = get_worksheet(current_times_sheet())
-    values = run_gsheets_request(lambda: worksheet.get_all_values())
-    headers = values[0] if values else TIMES_HEADERS
+    headers = values[0]
     now = app_now()
     configured_time = get_time_limit(product, new, definitions)
     maximum = parse_time_limit_to_business_hours(configured_time)
@@ -2273,18 +2336,37 @@ def register_status_change(
         "ES_PAUSA": "Sí" if paused else "No",
         "FECHA_REGISTRO_LOG": now.strftime("%Y-%m-%d %H:%M:%S"),
     }
-    # Do not retry an ambiguous append: it could create two active timers.
-    worksheet.append_row(
-        [prepare_sheet_value(row.get(canonical_column_name(header), "")) for header in headers],
-        value_input_option="RAW", insert_data_option="INSERT_ROWS",
-    )
-    clear_sheet_data_cache()
+    record = [prepare_sheet_value(row.get(canonical_column_name(header), "")) for header in headers]
+    proof = {get_header_position(headers, column): prepare_sheet_value(row[column])
+             for column in ("ID_LOG", ID_COLUMN, "FECHA_REGISTRO_LOG")}
+
+    def is_recorded() -> bool:
+        return any(all(item[position - 1:position] == [text] for position, text in proof.items())
+                   for item in worksheet.get_all_values())
+
+    # Sólo se repite un rechazo por cuota. Tras una respuesta perdida se busca el
+    # registro: agregarlo otra vez dejaría dos mediciones abiertas.
+    try:
+        confirmed_request(
+            lambda: worksheet.append_row(record, value_input_option="RAW", insert_data_option="INSERT_ROWS"),
+            is_recorded, retries=TIMES_QUOTA_RETRIES)
+    finally:
+        clear_sheet_data_cache()
+    values.append(record)
+    return warning
 
 
-def apply_status_style(
-    worksheet: gspread.Worksheet, row_number: int, status_position: int, status: str
-) -> None:
-    background, foreground = status_palette_value(status)
+def repair_hint(current_user: str = "") -> str:
+    """Dónde está el botón que inicia o repara la medición, y quién lo tiene."""
+    steps = ("abre la ficha del pedido, despliega «Historial y opciones avanzadas» y pulsa "
+             "«Iniciar conteo de esta etapa desde ahora»")
+    if current_user and not can_edit_orders(current_user):
+        return f"Pide a quien puede editar pedidos que haga esto: {steps}."
+    return f"Para corregirlo, {steps}."
+
+
+def apply_status_style(worksheet: gspread.Worksheet, cells: list[tuple[int, int, str]]) -> None:
+    """Pinta la etapa de cada pedido [(renglón, columna, etapa)] en una sola petición."""
 
     def color(hex_value: str) -> dict[str, float]:
         cleaned = hex_value.lstrip("#")
@@ -2294,21 +2376,19 @@ def apply_status_style(
             "blue": int(cleaned[4:6], 16) / 255,
         }
 
+    formats = []
+    for row_number, status_position, status in cells:
+        background, foreground = status_palette_value(status)
+        formats.append({
+            "range": rowcol_to_a1(row_number, status_position),
+            "format": {
+                "backgroundColor": color(background),
+                "textFormat": {"foregroundColor": color(foreground), "bold": True},
+                "horizontalAlignment": "CENTER",
+            },
+        })
     try:
-        run_gsheets_request(
-            lambda: worksheet.batch_format(
-                [
-                    {
-                        "range": rowcol_to_a1(row_number, status_position),
-                        "format": {
-                            "backgroundColor": color(background),
-                            "textFormat": {"foregroundColor": color(foreground), "bold": True},
-                            "horizontalAlignment": "CENTER",
-                        },
-                    }
-                ]
-            )
-        )
+        run_gsheets_request(lambda: worksheet.batch_format(formats))
     except Exception:
         # El formato es complementario; nunca invalida un guardado de datos exitoso.
         pass
@@ -2332,12 +2412,14 @@ def update_order_row(
     changes: dict[str, Any],
     *,
     expected_values: dict[str, Any] | None = None,
+    styles: list[tuple[int, int, str]] | None = None,
 ) -> dict[str, Any]:
     """Actualiza celdas por número de orden con control de cambios concurrentes.
 
     ``service_error`` dice que falló Google y no el pedido, así que un lote debe
     detenerse; ``conflict``, que otra persona cambió el pedido. ``warning`` es un
-    aviso para la persona sobre un guardado que sí quedó.
+    aviso para la persona sobre un guardado que sí quedó. Un lote pasa ``styles``
+    para juntar los colores y pintarlos al final con ``apply_status_style``.
     """
 
     result = {"success": False, "updated_columns": [], "skipped_columns": [], "error": "",
@@ -2458,7 +2540,11 @@ def update_order_row(
     if STATUS_COLUMN in changes:
         status_position = get_header_position(headers, STATUS_COLUMN)
         if status_position:
-            apply_status_style(worksheet, row_number, status_position, str(changes[STATUS_COLUMN]))
+            painted = (row_number, status_position, str(changes[STATUS_COLUMN]))
+            if styles is None:
+                apply_status_style(worksheet, [painted])
+            else:
+                styles.append(painted)
     result["success"] = True
     return result
 
@@ -2690,6 +2776,9 @@ def build_tracking_table(
             cases[column] = pd.Series(dtype="object")
         return cases
     logs = canonical_times_df(times_df, orders_df.get(ID_COLUMN, []))
+    lost_titles = "" if logs.empty else ", ".join(lost_times_headers(logs.columns))
+    if lost_titles:
+        lost_titles = f"Falta la columna {lost_titles} en {current_times_sheet()}; revisa su título en la fila 1."
     cases = with_history_activity(cases, logs, ID_COLUMN, order_ids=orders_df.get(ID_COLUMN, []))
     active_logs: dict[str, pd.DataFrame] = {}
     if {ID_COLUMN, "FECHA_FIN"}.issubset(logs.columns):
@@ -2733,13 +2822,13 @@ def build_tracking_table(
             detail = f"Producto {product or 'vacío'} sin configuración en {SHEET_PROCESSES}."
         elif len(matches) > 1:
             signal = "⚪ Sin medición"
-            detail = "Hay varios registros de tiempo activos; usa Reparar medición."
+            detail = f"Hay varios registros de tiempo activos. {repair_hint()}"
         elif len(matches) == 0:
             signal = "⚪ Sin medición"
-            detail = "Sin registro de inicio para la etapa actual."
+            detail = lost_titles or "Sin registro de inicio para la etapa actual."
         elif status_key(matches.iloc[0].get(STATUS_COLUMN, "")) != status_key(status):
             signal = "⚪ Sin medición"
-            detail = "La bitácora activa no corresponde al status actual; usa Reparar medición."
+            detail = f"La bitácora activa no corresponde al status actual. {repair_hint()}"
         else:
             matching_log = matches.iloc[0].to_dict()
             start = parse_start_datetime(
@@ -2894,6 +2983,11 @@ def validate_delta(
     return errors
 
 
+def not_tried_text(identifiers: Iterable[str]) -> str:
+    return f"No se intentó guardar: {', '.join(identifiers)}. Vuelve a capturar esos cambios."
+
+
+@uninterrupted
 def save_workbench_changes(
     source: pd.DataFrame,
     baseline: pd.DataFrame,
@@ -2903,8 +2997,16 @@ def save_workbench_changes(
     *,
     reactivate: bool = False,
     select_catalog: dict | None = None,
+    outcome: dict[str, Any] | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Guarda por número de orden; ``reactivate`` devuelve pedidos archivados al flujo."""
+    """Guarda por número de orden; ``reactivate`` devuelve pedidos archivados al flujo.
+
+    El conflicto de un pedido no detiene a los demás; una falla de Google sí, y
+    se nombran los que no se intentaron. En ``outcome`` quedan ``stopped`` (falló
+    Google) y ``conflicts`` (folios que cambió otra persona).
+    """
+    outcome = {} if outcome is None else outcome
+    outcome.update(stopped=False, conflicts=[])
     try:
         changes = grid_changes(baseline, edited, definitions)
     except ValueError as exc:
@@ -2945,16 +3047,11 @@ def save_workbench_changes(
                     errors.append(f"{identifier}: valor no permitido para {column}.")
     if errors:
         return [], errors
-    for identifier, delta in changes:
-        if identifier not in source_by_id.index:
-            errors.append(f"{identifier}: el pedido ya no está en la vista actual.")
-            break
+    log_values: list[list[str]] | None = None
+    log_problem = ""
+    styles: list[tuple[int, int, str]] = []
+    for index, (identifier, delta) in enumerate(changes):
         row = source_by_id.loc[identifier]
-        validation_errors = validate_delta(row, delta, definitions, reactivate=reactivate,
-                                           manual_stage=identifier in manual_ids, current_user=current_user)
-        if validation_errors:
-            errors.extend(validation_errors)
-            break
         previous_status = canonical_status(
             row.get(STATUS_COLUMN, ""), configured_statuses(definitions)
         )
@@ -2962,14 +3059,35 @@ def save_workbench_changes(
             column: row.get(column, "")
             for column in {STATUS_COLUMN, PRODUCT_COLUMN, *delta}
         }
-        result = update_order_row(identifier, delta, expected_values=expected)
+        if STATUS_COLUMN in delta and log_values is None:
+            # Antes de cambiar la etapa: sin bitácora el pedido quedaría a medias.
+            if not log_problem:
+                try:
+                    log_values = read_times_log()
+                except Exception as exc:
+                    log_problem = save_error_text(exc)
+                    outcome["stopped"] = bool(google_error_kind(exc))
+            if log_problem:
+                errors.append(f"{identifier}: {log_problem}")
+                if outcome["stopped"]:
+                    break
+                continue
+        result = update_order_row(identifier, delta, expected_values=expected, styles=styles)
         if not result["success"]:
             errors.append(f"{identifier}: {result['error'] or 'no se pudo guardar'}")
-            break
+            if result.get("conflict"):
+                outcome["conflicts"].append(identifier)
+            if result.get("service_error"):
+                outcome["stopped"] = True
+                break
+            continue
         saved.append(identifier)
+        if result.get("warning"):
+            errors.append(f"{identifier}: {result['warning']}")
         if STATUS_COLUMN in delta:
             try:
-                register_status_change(
+                warning = register_status_change(
+                    log_values=log_values,
                     identifier=identifier,
                     product=clean_cell(delta.get(PRODUCT_COLUMN, row.get(PRODUCT_COLUMN, ""))).strip(),
                     previous_status=previous_status,
@@ -2986,12 +3104,20 @@ def save_workbench_changes(
                         ]))
                     ),
                 )
+                if warning:
+                    errors.append(f"{identifier}: {warning}")
+                    log_values = None  # Los renglones se movieron: hay que volver a leer.
             except Exception as exc:
-                errors.append(
-                    f"{identifier}: el status sí se guardó, pero la bitácora no pudo abrirse ({exc}). "
-                    "Usa Reparar medición en el pedido."
-                )
-                break
+                errors.append(f"{identifier}: la etapa sí se guardó, pero su medición no se pudo iniciar. "
+                              f"{save_error_text(exc)} {repair_hint(current_user)}")
+                log_values = None
+                if google_error_kind(exc):
+                    outcome["stopped"] = True
+                    break
+    if outcome["stopped"] and changes[index + 1:]:
+        errors.append(not_tried_text(item for item, _ in changes[index + 1:]))
+    if styles:
+        apply_status_style(get_worksheet(current_order_sheet()), styles)
     clear_sheet_data_cache()
     reset_workbench()
     return saved, errors
@@ -3353,7 +3479,7 @@ def _create_order(values: dict[str, Any], current_user: str,
                                comment="Registro inicial desde la app.")
     except Exception as exc:
         warning = (f"La orden {identifier} sí se guardó, pero falta iniciar su medición. "
-                   f"Usa Reparar medición en el pedido. Detalle: {exc}")
+                   f"{save_error_text(exc)} {repair_hint(current_user)}")
     clear_sheet_data_cache()
     reset_workbench()
     return identifier, warning
@@ -4958,6 +5084,26 @@ def split_general_changes(
     return batches, errors
 
 
+@uninterrupted
+def save_general_changes(batches: list[dict[str, Any]], current_user: str) -> None:
+    """Guarda cada origen en su hoja; si falla Google, nombra lo que faltó de las demás."""
+    stopped = False
+    for batch in batches:
+        source = batch["source"]
+        with order_sheet_scope(source["sheet"]):
+            if stopped:
+                saved, errors = [], [not_tried_text(identifier for identifier, _ in batch["changes"])]
+            else:
+                outcome: dict[str, Any] = {}
+                saved, errors = save_workbench_changes(
+                    batch["rows"], batch["baseline"], batch["edited"], current_user,
+                    source["snapshot"]["definitions"], select_catalog=tracking_form_catalog(), outcome=outcome,
+                )
+                stopped = outcome.get("stopped", False)
+            st.session_state[tracking_key("aligners_feedback")] = (saved, errors, "")
+    reset_general_grid()
+
+
 def reset_general_grid() -> None:
     """Tabla nueva y limpia: lo editado en la anterior ya se guardó o se descartó."""
     st.session_state.pop(GENERAL_EDITOR_KEY_STATE, None)
@@ -5132,15 +5278,7 @@ def render_general_orders(current_user: str, sources: list[dict[str, Any]], stor
         key=f"{GENERAL_KEY_PREFIX}aligners_save",
         help="Primero guarda o descarta los cambios de Caso en pausa o Enviados." if archive_pending else None,
     ):
-        for batch in batches:
-            source = batch["source"]
-            with order_sheet_scope(source["sheet"]):
-                saved, errors = save_workbench_changes(
-                    batch["rows"], batch["baseline"], batch["edited"], current_user,
-                    source["snapshot"]["definitions"], select_catalog=tracking_form_catalog(),
-                )
-                st.session_state[tracking_key("aligners_feedback")] = (saved, errors, "")
-        reset_general_grid()
+        save_general_changes(batches, current_user)
         rerun_active_tab()
     if discard_column.button(
         "Descartar cambios",

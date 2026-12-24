@@ -16,6 +16,7 @@ HEADERS = [app.ID_COLUMN, app.STATUS_COLUMN, app.PRODUCT_COLUMN, "NOMBRE DOCTOR"
            app.LAST_EDIT_COLUMN]
 FIRST, SECOND, THIRD = "EN PLANEACIÓN", "EN IMPRESIÓN", "LISTO P/ENVÍO"
 MAIN, LOG = app.SHEET_ORDERS, app.SHEET_TIMES
+PAGE_STATE = app.st.session_state  # La sesión de verdad, para las pruebas que corren una página.
 
 
 def definitions():
@@ -148,3 +149,173 @@ def test_total_is_not_overwritten_when_its_formula_cannot_be_read(book):
     assert not result["success"] and result["service_error"] and not book.count("write")
     assert app.update_order_row("002", {"NO. ALIN SUP": "7", "Total": "7"})["success"]
     assert book.column(MAIN, "Total", "002") == ""
+
+
+# ==============================
+# Etapa y reloj: save_workbench_changes
+# ==============================
+def table(sheet=MAIN):
+    app.st.session_state["aligners_order_sheet"] = sheet
+    app.clear_sheet_data_cache()
+    return app.build_tracking_table(app.read_orders_df(), app.read_times_df(), definitions())
+
+
+def save(book, changes, sheet=MAIN, **options):
+    """Guarda {folio: {columna: valor}} desde la tabla recién leída; las peticiones se cuentan desde aquí."""
+    source = table(sheet)
+    edited = source.copy()
+    for identifier, delta in changes.items():
+        for column, value in delta.items():
+            edited.loc[edited[app.ID_COLUMN] == identifier, column] = value
+    book.calls.clear()
+    return app.save_workbench_changes(source, source, edited, "Jime", definitions(), **options)
+
+
+def stage(*identifiers, to=SECOND):
+    return {identifier: {app.STATUS_COLUMN: to} for identifier in identifiers}
+
+
+def test_stage_change_reads_each_sheet_once(book):
+    assert save(book, stage("002")) == (["002"], [])
+    assert open_stages(book, "002") == [SECOND]
+    assert book.calls == [("read", LOG), ("read", MAIN), ("write", MAIN), ("write", LOG), ("append", LOG),
+                          ("color", MAIN)]
+
+
+def test_batch_shares_the_log_and_paints_the_stages_together(book):
+    assert save(book, stage(*ORDERS)) == (ORDERS, [])
+    assert [open_stages(book, identifier) for identifier in ORDERS] == [[SECOND]] * 4
+    assert (book.count("read"), book.count("write", "append", "color")) == (5, 13)
+    numbers = [row[0] for row in book.tabs[LOG][1:]]
+    assert numbers == [str(number) for number in range(1, 9)]
+
+
+def test_quota_or_lost_answer_does_not_leave_the_stage_without_timer(book):
+    book.on("append", LOG, error=api_error(429), times=5)
+    assert save(book, stage("002")) == (["002"], [])
+    book.on("append", LOG, error=LOST, after=True)
+    assert save(book, stage("003")) == (["003"], [])
+    assert [open_stages(book, identifier) for identifier in ("002", "003")] == [[SECOND], [SECOND]]
+
+
+def test_unconfirmed_timer_says_so_and_where_to_fix_it(book):
+    book.on("append", LOG, error=LOST)
+    saved, errors = save(book, stage("002", "003"))
+    assert saved == ["002"] and book.count("append") == 1
+    assert "no se pudo confirmar" in errors[0] and "Iniciar conteo de esta etapa desde ahora" in errors[0]
+    assert errors[1].startswith("No se intentó guardar: 003.")
+    assert book.column(MAIN, app.STATUS_COLUMN, "003") == FIRST
+
+
+def test_only_the_timer_of_the_order_is_closed_when_log_rows_move(book):
+    book.on("write", LOG, do=lambda rows: rows.pop(1))
+    saved, errors = save(book, stage("002"))
+    assert saved == ["002"] and "movió renglones" in errors[0]
+    assert open_stages(book, "002") == [SECOND] and open_stages(book, "003") == [FIRST]
+
+
+def test_renamed_log_title_is_reported_before_changing_the_stage(book):
+    book.tabs[LOG][0] = ["FIN" if title == "FECHA_FIN" else title for title in app.TIMES_HEADERS]
+    source = table()
+    assert set(source["DETALLE SEMÁFORO"]) == {f"Falta la columna FECHA_FIN en {LOG}; revisa su título en la fila 1."}
+    app.ensure_times_headers()
+    saved, errors = save(book, stage("002", "003"))
+    assert saved == [] and "FECHA_FIN" in errors[0] and LOG in errors[0]
+    assert "FECHA_FIN" not in book.tabs[LOG][0]
+    assert book.column(MAIN, app.STATUS_COLUMN, "002") == FIRST
+    # Lo demás del pedido no depende de la bitácora.
+    assert save(book, {"002": {"NOMBRE PACIENTE": "Ana"}}) == (["002"], [])
+
+
+def test_missing_optional_log_title_is_added_once(book):
+    book.tabs[LOG] = [app.TIMES_HEADERS[:-1], *(row[:-1] for row in book.tabs[LOG][1:])]
+    app.ensure_times_headers()
+    assert book.tabs[LOG][0] == app.TIMES_HEADERS
+    assert save(book, stage("002")) == (["002"], [])
+
+
+def test_batch_continues_after_a_conflict_and_names_every_order(book):
+    source = table()
+    edited = source.copy()
+    edited[app.STATUS_COLUMN] = SECOND
+    book.tabs[MAIN][3][1] = THIRD
+    saved, errors = app.save_workbench_changes(source, source, edited, "Jime", definitions())
+    assert saved == ["001", "003", "004"]
+    assert len(errors) == 1 and errors[0].startswith("002: Otro usuario cambió STATUS")
+    assert open_stages(book, "002") == [FIRST]
+
+
+@pytest.mark.parametrize("sheet, skip", [(MAIN, 1), (LOG, 0)])
+def test_batch_stops_when_google_fails_and_names_what_is_missing(book, sheet, skip):
+    source = table()
+    edited = source.copy()
+    edited[app.STATUS_COLUMN] = SECOND
+    book.on("read", sheet, error=api_error(503), times=9, skip=skip)
+    saved, errors = app.save_workbench_changes(source, source, edited, "Jime", definitions())
+    assert saved == ORDERS[:skip]
+    assert errors[0].startswith(f"{ORDERS[skip]}: Google Sheets no contestó")
+    assert errors[1].startswith("No se intentó guardar: " + ", ".join(ORDERS[skip + 1:]) + ".")
+    assert "aligners_snapshot" not in app.st.session_state
+
+
+INTERRUPTED = '''
+import sys
+sys.path[:0] = [{tests!r}, {root!r}]
+import streamlit as st
+import alineadores_pg as app
+import test_alineadores_guardar as prueba
+from streamlit.runtime.scriptrunner import get_script_run_ctx
+from streamlit.runtime.scriptrunner_utils.script_requests import RerunData
+
+if "terminado" not in st.session_state:
+    st.session_state["terminado"] = False
+    book = app.get_spreadsheet()
+    # La persona recarga o cambia de vista justo cuando se escribe el pedido.
+    requests = get_script_run_ctx().script_requests
+    book.on("{operation}", app.SHEET_ORDERS, do=lambda rows: requests.request_rerun(RerunData()))
+    {action}
+    st.session_state["terminado"] = True
+'''
+
+
+@pytest.mark.parametrize("operation, action, folios", [
+    ("write", "prueba.save(book, prueba.stage('001', '002'))", ["001", "002"]),
+    ("write", "prueba.save_general(book)", ["001", "002"]),
+])
+def test_reloading_in_the_middle_never_leaves_a_save_half_way(book, monkeypatch, operation, action, folios):
+    from streamlit.testing.v1 import AppTest
+    monkeypatch.setattr(app.st, "session_state", PAGE_STATE)
+    script = INTERRUPTED.format(tests=str(Path(__file__).parent), root=str(Path(app.__file__).parent),
+                                operation=operation, action=action)
+    at = AppTest.from_string(script, default_timeout=20).run()
+    assert not at.exception and at.session_state["terminado"] is False
+    for identifier in folios:
+        assert book.column(MAIN, app.STATUS_COLUMN, identifier) == SECOND
+        assert open_stages(book, identifier) == [SECOND]
+
+
+def save_general(book):
+    source = table()
+    batches = []
+    for identifier in ("001", "002"):
+        edited = source.copy()
+        edited.loc[edited[app.ID_COLUMN] == identifier, app.STATUS_COLUMN] = SECOND
+        batches.append({"source": {"sheet": MAIN, "snapshot": {"definitions": definitions()}}, "rows": source,
+                        "baseline": source, "edited": edited, "changes": app.grid_changes(source, edited, definitions())})
+    app.st.session_state["aligners_form_catalogs"] = {}
+    app.save_general_changes(batches, "Jime")
+
+
+def test_messages_name_the_real_button(book):
+    import inspect
+
+    button = "⏱️ Iniciar conteo de esta etapa desde ahora"
+    assert button in inspect.getsource(app.render_case_actions)
+    book.tabs[LOG].append(open_log(9, "001"))
+    book.tabs[LOG][2][app.TIMES_HEADERS.index(app.STATUS_COLUMN)] = THIRD
+    details = table()["DETALLE SEMÁFORO"].tolist()
+    assert "varios registros" in details[0] and "no corresponde" in details[1]
+    assert all("Iniciar conteo de esta etapa desde ahora" in detail for detail in details[:2])
+    # Juan no tiene ese botón: el aviso le dice a quién pedirlo.
+    assert "pide" in app.repair_hint("Juan").lower() and "Iniciar conteo" in app.repair_hint("Juan")
+    assert "pide" not in app.repair_hint("Jime").lower()

@@ -214,6 +214,7 @@ def write_row(
     header_cells: list[Cell] = (),
     was_saved: Callable[[list[Any]], bool] = lambda row: False,
     option: str = "USER_ENTERED",
+    retries: int = 3,
 ) -> tuple[int, str]:
     """Escribe ``cells`` ({columna: valor}) en el renglón de ``key`` y comprueba que cayó ahí.
 
@@ -252,7 +253,7 @@ def write_row(
             state["first"] = False
             return _send_row(worksheet, state["row"], cells, key, list(header_cells), option)
 
-        landed = confirmed_request(send, saved_after_all)
+        landed = confirmed_request(send, saved_after_all, retries=retries)
         row_number = state["row"]
         if landed is None or all(landed[position] == text.strip() for position, text in key.items()):
             return row_number, warning
