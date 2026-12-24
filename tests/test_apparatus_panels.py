@@ -2,11 +2,13 @@
 from types import SimpleNamespace
 from urllib.parse import quote
 
+import pandas as pd
 import pytest
 from botocore.exceptions import EndpointConnectionError
 from streamlit.runtime.memory_uploaded_file_manager import MemoryUploadedFileManager
 from streamlit.testing.v1 import AppTest
 
+import alineadores_pg
 import case_invoices
 import google_access
 import lab_pg as app
@@ -363,6 +365,24 @@ def test_the_order_can_be_changed_while_a_row_is_marked(vero):
     vero.selectbox[0].select("004").run()
     assert vero.run().selectbox[0].value == "004"
     assert vero.mark(2).selectbox[0].value == "003"
+
+
+@pytest.mark.parametrize("view", [app, alineadores_pg])
+def test_a_marked_row_only_counts_when_it_changes(monkeypatch, view):
+    """Las dos vistas tienen la misma función para sus tablas con lista desplegable."""
+    state = {}
+    monkeypatch.setattr(view.st, "session_state", state)
+    rows = pd.DataFrame({"Folio": ["001", "002", "003"]})
+
+    def draw(*marked):
+        event = SimpleNamespace(selection=SimpleNamespace(rows=list(marked)))
+        view.apply_single_row_selection_to_selectbox(event, rows, "Folio", "elegido")
+        return state["elegido"]
+
+    assert draw(1) == "002"
+    state["elegido"] = "003"  # Lo eligió en la lista; el navegador reenvía la misma marca.
+    assert draw(1) == "003" and draw() == "003"
+    assert draw(1) == "002"
 
 
 def test_vero_comment_stays_with_its_order(book, vero):
