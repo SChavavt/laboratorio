@@ -85,7 +85,12 @@ def _activity_timestamp(text):
         return pd.NaT
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=APP_TIMEZONE)
-    return pd.Timestamp(parsed.astimezone(timezone.utc))
+    try:
+        # Un año mal escrito (0226, 2926) no cabe en las fechas de pandas: cuenta
+        # como "sin fecha" para ese pedido y no detiene toda la tabla.
+        return pd.Timestamp(parsed.astimezone(timezone.utc)).as_unit("ns")
+    except (OverflowError, pd.errors.OutOfBoundsDatetime):
+        return pd.NaT
 
 
 def with_history_activity(
