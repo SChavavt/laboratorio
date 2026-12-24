@@ -343,6 +343,7 @@ def test_a_hurried_second_press_moves_nothing_else(book, vero):  # noqa: F811
     [again] = [button for button in vero.button if "Cambiar a" in button.label]
     assert again.disabled and any("Entendido" in caption.value for caption in vero.caption)
     press(vero, "Entendido")
+    assert vero.selectbox[0].value == "002" and not vero.success
     assert not next(button for button in vero.button if "Cambiar a" in button.label).disabled
 
 

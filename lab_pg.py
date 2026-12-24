@@ -5049,9 +5049,9 @@ def render_status_change_feedback() -> None:
     if not message:
         return
     st.success(message)
-    if st.button("Entendido, ocultar confirmación", key="clear_status_change_success_message"):
-        st.session_state.pop("status_change_success_message", None)
-        rerun_active_tab()
+    # Con on_click no se corta la corrida antes del selector: el pedido elegido se conserva.
+    st.button("Entendido, ocultar confirmación", key="clear_status_change_success_message",
+              on_click=lambda: st.session_state.pop("status_change_success_message", None))
 
 
 def render_case_selector(cases_df: pd.DataFrame, key: str) -> tuple[str, pd.Series | None]:
