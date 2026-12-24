@@ -2383,6 +2383,9 @@ def mark_case_for_printing(identifier: str, row: pd.Series, current_user: str) -
         {
             ESTATUS_PRINT_DATE_COLUMN: printed_at,
         },
+        # Con una ficha vieja no se borra la impresión ni la etapa que puso otra persona.
+        expected_values={column: get_row_value_by_column(row, column, "")
+                         for column in (STATUS_COLUMN, ESTATUS_PRINT_DATE_COLUMN)},
     )
     if not estatus_result["success"]:
         return {
@@ -2391,23 +2394,31 @@ def mark_case_for_printing(identifier: str, row: pd.Series, current_user: str) -
             or f"No se pudo guardar {ESTATUS_PRINT_DATE_COLUMN} en ESTATUS APARATOS.",
         }
 
-    _, active_row = get_active_tiempo_row(identifier)
-    existing_comment = clean_cell(active_row.get("COMENTARIOS_CAMBIO", "")).strip() if active_row else ""
-    print_comment = "Mandar a imprimir marcado por Lesly"
-    combined_comment = f"{existing_comment}\n{print_comment}" if existing_comment else print_comment
-    update_active_tiempo_row(
-        identifier,
-        {
-            "FECHA_IMPRESION": now.strftime("%Y-%m-%d"),
-            "HORA_IMPRESION": now.strftime("%H:%M:%S"),
-            "USUARIO_IMPRESION": current_user,
-            "COMENTARIOS_CAMBIO": combined_comment,
-        },
-    )
-    return {
-        "success": True,
-        "message": f"{identifier} marcado como impresión el {printed_at}.",
-    }
+    message = f"{identifier} marcado como impresión el {printed_at}."
+    notes = [estatus_result.get("warning", "")]
+    try:
+        _, active_row = get_active_tiempo_row(identifier)
+        existing_comment = clean_cell(active_row.get("COMENTARIOS_CAMBIO", "")).strip() if active_row else ""
+        print_comment = f"Mandar a imprimir marcado por {current_user}"
+        combined_comment = f"{existing_comment}\n{print_comment}" if existing_comment else print_comment
+        logged = update_active_tiempo_row(
+            identifier,
+            {
+                "FECHA_IMPRESION": now.strftime("%Y-%m-%d"),
+                "HORA_IMPRESION": now.strftime("%H:%M:%S"),
+                "USUARIO_IMPRESION": current_user,
+                "COMENTARIOS_CAMBIO": combined_comment,
+            },
+        )
+        reason = "" if logged else "Este pedido no tiene un registro de tiempo abierto."
+    except Exception as exc:
+        reason = save_error_text(exc)
+    if reason:
+        notes.append(f"La impresión de {identifier} quedó en el pedido, pero no en su historial. {reason}")
+    for note in filter(None, notes):
+        add_status_change_note(note)
+        message += f" {note}"
+    return {"success": True, "message": message}
 
 
 def get_case_commercial_payment_status(identifier: str) -> str:
@@ -4827,6 +4838,12 @@ def append_recent_selected_case(cases_df: pd.DataFrame, key: str) -> tuple[pd.Da
     return pd.concat([pd.DataFrame([selected_row]), cases_df], ignore_index=True), True
 
 
+def add_status_change_note(note: str) -> None:
+    """Aviso flotante que Seguimiento muestra al volver a dibujarse después de guardar."""
+
+    st.session_state["status_change_notes"] = [*st.session_state.get("status_change_notes", []), note]
+
+
 def set_status_change_feedback(
     identifier: str, previous_status: str, new_status: str, note: str = ""
 ) -> None:
@@ -4841,8 +4858,7 @@ def set_status_change_feedback(
         + (f" {note}." if note else "")
     )
     if note:
-        st.session_state["status_change_notes"] = [
-            *st.session_state.get("status_change_notes", []), f"{identifier}: {note}"]
+        add_status_change_note(f"{identifier}: {note}")
 
 
 def stefano_stage_change_note(
@@ -5061,6 +5077,9 @@ def advance_case_status(
             format_sheet_datetime(datetime.combine(selected.date(), app_now().time()))
             if selected else extra_changes[STEFANO_SENT_COLUMN]
         )
+    if expected_values is None:
+        # La pantalla puede tener horas abierta: sólo avanza desde la etapa que se ve.
+        expected_values = {STATUS_COLUMN: get_row_value_by_column(row, STATUS_COLUMN, "")}
     result = update_row_by_columna_1(identifier, estatus_changes, expected_values=expected_values)
     if not result["success"]:
         st.error(result["error"] or "No se pudo actualizar STATUS.")

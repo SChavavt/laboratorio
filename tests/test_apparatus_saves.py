@@ -242,3 +242,45 @@ def test_repeated_folio_is_never_guessed(book):
     result = app.update_row_by_columna_1("002", {"NOMBRE PACIENTE": "Nuevo"})
     assert not result["success"] and "duplicado" in result["error"] and not result["service_error"]
     assert not book.count("write")
+
+
+# ==============================
+# Etapa, impresión y su registro de tiempo
+# ==============================
+def seen(book, folio):
+    """El pedido como lo tiene en pantalla la persona."""
+    return pd.Series(book.find(folio))
+
+
+def advance(book, folio, status, row=None, **options):
+    return app.advance_case_status(identifier=folio, row=seen(book, folio) if row is None else row,
+                                   new_status=status, current_user="Jime", **options)
+
+
+@pytest.mark.parametrize("meanwhile", ["CANCELO", "PAGO PLANEACIÓN"])
+def test_an_old_screen_never_overwrites_the_stage_of_another_person(book, meanwhile):
+    row = seen(book, "002")
+    book.rows[ESTATUS][3][2] = meanwhile
+    assert not advance(book, "002", "EN PLANEACIÓN", row)
+    assert book.find("002")["STATUS"] == meanwhile
+    assert not book.count("write", "append")
+
+
+def test_printing_twice_keeps_the_first_person_and_time(book):
+    book.rows[ESTATUS][3][2] = "LISTO P/SINTERIZADO"
+    row = seen(book, "002")
+    assert app.mark_case_for_printing("002", row, "Jime")["success"]
+    first = book.find("002")
+    assert "marcado por Jime" in book.find("002", TIEMPOS)["COMENTARIOS_CAMBIO"]
+    second = app.mark_case_for_printing("002", row, "Lesly")
+    assert not second["success"] and "FECHA IMPRESIÓN" in second["message"]
+    assert book.find("002") == first and book.find("002", TIEMPOS)["USUARIO_IMPRESION"] == "Jime"
+
+
+def test_printing_says_when_its_time_could_not_be_logged(book):
+    book.rows[ESTATUS][3][2] = "LISTO P/SINTERIZADO"
+    book.plan["write", TIEMPOS] = [api_error(400)]
+    result = app.mark_case_for_printing("002", seen(book, "002"), "Jime")
+    assert result["success"] and book.find("002")["FECHA IMPRESIÓN"]
+    assert "historial" in result["message"]
+    assert any("historial" in note for note in app.st.session_state["status_change_notes"])
