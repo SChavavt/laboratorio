@@ -430,12 +430,21 @@ def test_batch_tells_why_an_order_was_rejected_and_saves_the_rest(book, batch, b
 @pytest.mark.parametrize("button, kept, shown", BATCHES)
 def test_batch_stops_when_google_fails_and_names_what_was_not_tried(book, batch, button, kept, shown):
     at = batch(button)
-    book.plan["write", ESTATUS] = [None, *[api_error(429)] * 9]
+    book.plan["write", ESTATUS] = [None, *[api_error(429)] * 99]
     press(at, button)
     saved, problems = at.session_state["workbench_feedback"]
     assert [text.split(" ")[0] for text in saved] == ["001"]
     assert problems[0].startswith("002: ") and google_access.QUOTA_TEXT in problems[0]
     assert "No se intentó guardar: 003" in problems[1] and len(problems) == 2
+
+
+@pytest.mark.parametrize("button, kept, shown", BATCHES)
+def test_batch_waits_for_the_quota_and_finishes_alone(book, batch, button, kept, shown):
+    at = batch(button)
+    book.plan["write", ESTATUS] = [None, *[api_error(429)] * 9]
+    press(at, button)
+    saved, problems = at.session_state["workbench_feedback"]
+    assert [text.split(" ")[0] for text in saved] == ["001", "002", "003"] and not problems
 
 
 @pytest.mark.parametrize("archive", ["sent", "paused", ""])
