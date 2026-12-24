@@ -1,6 +1,7 @@
 """Pruebas de Solicitudes de guía; no acceden a Sheets ni S3."""
 from datetime import date, datetime
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -647,6 +648,27 @@ def test_leaving_the_view_while_registering_still_tells_that_it_was_saved(book):
     assert not at.exception and len(book.current.rows()) == 1
     assert any("Solicitud de guía registrada para JUAN MEJIA" in item.value for item in at.success)
     assert at.text_input(key="guides_nombre_1").value == ""  # no queda lista para registrarse otra vez
+
+
+def test_sending_the_same_form_again_while_it_is_being_saved_adds_one_row(book, monkeypatch):
+    monkeypatch.setattr(guides.st, "session_state", {})
+    append, arrived, google = book.current.append_row, threading.Event(), threading.Event()
+
+    def slow_append(values, **kwargs):
+        arrived.set()
+        google.wait(5)
+        return append(values, **kwargs)
+
+    book.current.append_row = slow_append
+    request = {"folio_factura": "", "comentario": "", "direccion": ADDRESS, "fecha_entrega": NOW.date()}
+    first, second = (threading.Thread(target=guides.save_guide_request, args=(request, 0)) for _ in range(2))
+    first.start()
+    assert arrived.wait(5)
+    second.start()
+    second.join(0.3)  # alcanza a comprobar que el ID todavía no está en la hoja
+    google.set()
+    first.join(5), second.join(5)
+    assert len(book.current.rows()) == 1 and guides.st.session_state["guides_form_version"] == 1
 
 
 def test_failed_registration_is_explained_and_pressing_again_does_not_duplicate(book, monkeypatch):

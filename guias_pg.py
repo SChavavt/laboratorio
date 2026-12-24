@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import re
+import threading
 import time
 import uuid
 from datetime import date, datetime, timedelta
@@ -443,15 +444,20 @@ def save_guide_request(request: Mapping[str, Any], version: int) -> None:
     mientras se registra, al volver ve que sí quedó y no la captura otra vez.
     """
 
-    destinatario, pedido_id = register_guide_request(request)
-    st.session_state["guides_request_success"] = (
-        f"✅ Solicitud de guía registrada para {destinatario} (ID {pedido_id})."
-    )
-    st.session_state["guides_request_celebrate"] = True
-    st.session_state.pop(autofill_note_key(version), None)
-    st.session_state["guides_form_version"] = version + 1
-    # Relee data_pedidos para que la nueva solicitud ya aparezca en En espera.
-    st.session_state[GUIDES_REFRESH_TOKEN_KEY] = time.time()
+    # Si la página se vuelve a cargar a medio registro (regresó la señal), el mismo
+    # formulario se puede enviar otra vez: espera al primero y no agrega otro renglón.
+    with st.session_state.setdefault("guides_save_lock", threading.Lock()):
+        if st.session_state.get("guides_form_version", 0) != version:
+            return
+        destinatario, pedido_id = register_guide_request(request)
+        st.session_state["guides_request_success"] = (
+            f"✅ Solicitud de guía registrada para {destinatario} (ID {pedido_id})."
+        )
+        st.session_state["guides_request_celebrate"] = True
+        st.session_state.pop(autofill_note_key(version), None)
+        st.session_state["guides_form_version"] = version + 1
+        # Relee data_pedidos para que la nueva solicitud ya aparezca en En espera.
+        st.session_state[GUIDES_REFRESH_TOKEN_KEY] = time.time()
 
 
 # ==============================
