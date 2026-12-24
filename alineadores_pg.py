@@ -1658,13 +1658,19 @@ def get_forms_field_icon(column: str) -> str:
 def apply_single_row_selection_to_selectbox(
     event: Any, df: pd.DataFrame, id_column: str, selectbox_key: str
 ) -> None:
-    """Sincroniza una fila seleccionada en una tabla con su selectbox asociado."""
+    """Lleva a su selectbox la fila que se acaba de marcar en una tabla.
+
+    La marca es un número de renglón que el navegador reenvía en cada corrida:
+    sólo cuenta cuando cambia, para no deshacer lo elegido en el selectbox.
+    """
 
     selected_rows = getattr(getattr(event, "selection", None), "rows", [])
-    if not selected_rows:
+    selected_position = selected_rows[0] if selected_rows else None
+    marked_key = f"{selectbox_key}_marked_row"
+    if selected_position == st.session_state.get(marked_key):
         return
-    selected_position = selected_rows[0]
-    if selected_position >= len(df.index):
+    st.session_state[marked_key] = selected_position
+    if selected_position is None or selected_position >= len(df.index):
         return
     raw_selected_id = df.iloc[selected_position].get(id_column, "")
     selected_id = clean_cell(raw_selected_id).strip()
@@ -2060,7 +2066,7 @@ def render_aligners_forms_inbox(forms: list[dict[str, str]]) -> None:
         },
         on_select="rerun",
         selection_mode="single-row",
-        key=forms_notices.table_widget_key(FORMS_INBOX_TABLE_KEY),
+        key=forms_notices.table_widget_key(FORMS_INBOX_TABLE_KEY, display_df[FORMS_INBOX_ID_COLUMN]),
     )
     apply_single_row_selection_to_selectbox(
         table_event, display_df, FORMS_INBOX_ID_COLUMN, FORMS_INBOX_SELECTOR_KEY

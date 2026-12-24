@@ -4936,13 +4936,19 @@ def describe_payment_to_validate(row: pd.Series) -> str:
 def apply_single_row_selection_to_selectbox(
     event: Any, df: pd.DataFrame, id_column: str, selectbox_key: str
 ) -> None:
-    """Sincroniza una fila seleccionada en una tabla con su selectbox asociado."""
+    """Lleva a su selectbox la fila que se acaba de marcar en una tabla.
+
+    La marca es un número de renglón que el navegador reenvía en cada corrida:
+    sólo cuenta cuando cambia, para no deshacer lo elegido en el selectbox.
+    """
 
     selected_rows = getattr(getattr(event, "selection", None), "rows", [])
-    if not selected_rows:
+    selected_position = selected_rows[0] if selected_rows else None
+    marked_key = f"{selectbox_key}_marked_row"
+    if selected_position == st.session_state.get(marked_key):
         return
-    selected_position = selected_rows[0]
-    if selected_position >= len(df.index):
+    st.session_state[marked_key] = selected_position
+    if selected_position is None or selected_position >= len(df.index):
         return
     raw_selected_id = df.iloc[selected_position].get(id_column, "")
     selected_id = clean_cell(raw_selected_id).strip()
@@ -5054,6 +5060,7 @@ def render_case_selector(cases_df: pd.DataFrame, key: str) -> tuple[str, pd.Seri
     if pending_selection:
         st.session_state[key] = pending_selection
 
+    previous_id = clean_cell(st.session_state.get(key, "")).strip()
     cases_df, kept_recent_case = append_recent_selected_case(cases_df, key)
     if cases_df.empty:
         st.info("No hay casos para esta pestaña.")
@@ -5071,7 +5078,7 @@ def render_case_selector(cases_df: pd.DataFrame, key: str) -> tuple[str, pd.Seri
         column_config=build_dataframe_column_config(cases_df),
         on_select="rerun",
         selection_mode="single-row",
-        key=f"{key}_table",
+        key=forms_notices.table_widget_key(f"{key}_table", cases_df[ID_COLUMN]),
     )
     apply_single_row_selection_to_selectbox(table_event, cases_df, ID_COLUMN, key)
     ids = [clean_cell(value).strip() for value in cases_df[ID_COLUMN].tolist() if clean_cell(value).strip()]
@@ -5081,6 +5088,9 @@ def render_case_selector(cases_df: pd.DataFrame, key: str) -> tuple[str, pd.Seri
         return "", None
     if st.session_state.get(key) not in ids:
         st.session_state[key] = ids[0]
+        if previous_id:
+            st.warning(f"El pedido {previous_id} ya no está en esta lista: alguien lo movió. "
+                       "Ahora está seleccionado otro; revisa cuál es antes de cambiarlo.")
     labels = {}
     for _, row in cases_df.iterrows():
         identifier = clean_cell(row.get(ID_COLUMN, "")).strip()
@@ -5553,7 +5563,7 @@ def render_estefano_forms_review(can_edit: bool) -> None:
         ),
         on_select="rerun",
         selection_mode="single-row",
-        key=forms_notices.table_widget_key("forms_response_table_estefano"),
+        key=forms_notices.table_widget_key("forms_response_table_estefano", display_df["Respuesta #"]),
     )
     apply_single_row_selection_to_selectbox(
         table_event, display_df, "Respuesta #", "forms_response_selector_estefano"
@@ -6185,8 +6195,20 @@ def render_vero_tab(current_user: str) -> None:
         if status != current_status and is_transition_allowed_for_user("Vero", current_status, status, apparatus)
     ]
     next_status = allowed_targets[0] if allowed_targets else ""
-    comment = st.text_area("Comentario de confección / calidad", disabled=not can_edit)
-    if next_status and st.button(f"➡️ Cambiar a {next_status}", disabled=not can_edit):
+    # Con pedido y etapa en las claves, ni el comentario ni un clic que llega
+    # tarde pasan al pedido que quedó en pantalla.
+    widget_id = f"{selected_id}_{current_status}"
+    if st.session_state.get("vero_just_advanced") != selected_id:
+        st.session_state.pop("vero_just_advanced", None)
+    just_advanced = ("vero_just_advanced" in st.session_state
+                     and bool(st.session_state.get("status_change_success_message")))
+    comment = st.text_area("Comentario de confección / calidad", disabled=not can_edit,
+                           key=f"vero_comment_{widget_id}")
+    if next_status and just_advanced:
+        st.caption("Este pedido acaba de cambiar de etapa. Para cambiarlo otra vez, pulsa primero "
+                   "«Entendido, ocultar confirmación».")
+    if next_status and st.button(f"➡️ Cambiar a {next_status}", disabled=not can_edit or just_advanced,
+                                 key=f"vero_advance_{widget_id}"):
         if advance_case_status(
             identifier=selected_id,
             row=row,
@@ -6195,6 +6217,7 @@ def render_vero_tab(current_user: str) -> None:
             comment=comment,
         ):
             st.session_state["vero_case_selector_pending_selection"] = selected_id
+            st.session_state["vero_just_advanced"] = selected_id
             rerun_active_tab()
     elif not next_status:
         st.info("No hay un siguiente STATUS permitido para Vero en este caso.")

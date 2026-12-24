@@ -1,4 +1,5 @@
 """Paneles de la ficha y la pestaña de Vero: pago, planeación, lote de impresión y archivos."""
+from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
@@ -274,3 +275,85 @@ def test_saved_receipt_can_be_opened(book, payment):  # noqa: F811
     book.rows[TIEMPOS][2] = log(2, "002", "PAGO CONFECCIÓN", PAGO_REQUERIDO="Sí", PAGO_COMPROBANTE="pagos/002/a b.pdf")
     at.run()
     assert any("[Abrir comprobante](https://firmado.invalid/pagos/002/a%20b.pdf" in text.value for text in at.markdown)
+
+
+# ==============================
+# Pestaña de Vero
+# ==============================
+ARENADO, NEXT = "ARENADO (EN CONFECCIÓN)", "CONTROL DE CALIDAD Y FOTOEVIDENCIA"
+
+
+@pytest.fixture
+def vero(book, monkeypatch):  # noqa: F811
+    """La pestaña de Vero con cuatro pedidos en la misma etapa.
+
+    ``mark`` marca un renglón: como en el navegador, la marca es un número de
+    renglón que dura mientras la tabla conserve su clave.
+    """
+    for number, row in enumerate(book.rows[ESTATUS][2:], start=1):
+        row[2] = ARENADO
+        book.rows[TIEMPOS][number] = log(number, row[0], ARENADO)
+    monkeypatch.setattr(app.st, "session_state", PAGE_STATE)
+    monkeypatch.setattr(app, "get_current_user", lambda: "Vero")
+    marks, drawn = {}, []
+
+    def table(_, *, key, **__):
+        drawn.append(key)
+        return SimpleNamespace(selection=SimpleNamespace(rows=marks.get(key, [])))
+
+    monkeypatch.setattr(app.st, "dataframe", table)
+    at = AppTest.from_string(f"import sys\nsys.path.insert(0, {ROOT!r})\nimport lab_pg as app\n"
+                             "app.render_vero_tab('Vero')", default_timeout=20).run()
+
+    def mark(position):
+        marks.clear()
+        marks[drawn[-1]] = [position]
+        return at.run()
+
+    at.mark = mark
+    return at
+
+
+def changed_orders(book):  # noqa: F811
+    return {row[0]: row[2] for row in book.rows[ESTATUS][2:] if row[2] != ARENADO}
+
+
+def someone_changes(book, folio, status):  # noqa: F811
+    next(row for row in book.rows[ESTATUS][2:] if row[0] == folio)[2] = status
+    app.st.cache_data.clear()
+
+
+@pytest.mark.parametrize("cancelled, expected", [("001", {"001": "CANCELO", "002": NEXT}), ("002", {"002": "CANCELO"})])
+def test_vero_never_moves_an_order_she_did_not_mark(book, vero, cancelled, expected):  # noqa: F811
+    vero.mark(1)
+    assert vero.selectbox[0].value == "002"
+    someone_changes(book, cancelled, "CANCELO")
+    press(vero, "Cambiar a")
+    assert changed_orders(book) == expected
+    # Si su pedido salió de la lista, el clic no hace nada y se dice por qué hay otro en pantalla.
+    assert any("002 ya no está en esta lista" in warning.value for warning in vero.warning) == (cancelled == "002")
+
+
+def test_a_hurried_second_press_moves_nothing_else(book, vero):  # noqa: F811
+    vero.mark(1)
+    press(vero, "Cambiar a")
+    assert changed_orders(book) == {"002": NEXT} and vero.selectbox[0].value == "002"
+    [again] = [button for button in vero.button if "Cambiar a" in button.label]
+    assert again.disabled and any("Entendido" in caption.value for caption in vero.caption)
+    press(vero, "Entendido")
+    assert not next(button for button in vero.button if "Cambiar a" in button.label).disabled
+
+
+def test_the_order_can_be_changed_while_a_row_is_marked(vero):
+    vero.mark(1)
+    vero.selectbox[0].select("004").run()
+    assert vero.run().selectbox[0].value == "004"
+    assert vero.mark(2).selectbox[0].value == "003"
+
+
+def test_vero_comment_stays_with_its_order(book, vero):  # noqa: F811
+    vero.mark(0)
+    vero.text_area[0].set_value("Se rompió la platina").run()
+    vero.mark(1)
+    press(vero, "Cambiar a")
+    assert all("platina" not in entry["COMENTARIOS_CAMBIO"] for entry in book.all("002", TIEMPOS))
