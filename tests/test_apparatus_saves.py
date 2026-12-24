@@ -16,6 +16,7 @@ import google_access
 import lab_pg as app
 import order_activity
 import save_guard
+from libro_falso import WatchedLock
 from order_activity import LAST_EDIT_COLUMN
 
 # Otras pruebas (AppTest) reemplazan funciones del módulo; se guardan al importar.
@@ -685,6 +686,32 @@ def test_moved_row_is_told_after_a_batch(book):
     book.plan["write", ESTATUS] = [delete_first_order]
     saved, errors = save_batch(book, _002=DOCTOR)
     assert saved == ["002"] and "Alguien movió renglones" in errors[0]
+
+
+@pytest.mark.parametrize("where", [("read", ESTATUS), ("write", ESTATUS), ("colour", ESTATUS),
+                                   ("read", TIEMPOS), ("write", TIEMPOS), ("append", TIEMPOS)])
+@pytest.mark.parametrize("action", ["stage", "batch", "apparatus", "pause", "print", "new"])
+def test_no_save_makes_everyone_wait_for_the_quota(book, monkeypatch, action, where):
+    """Con la cuota agotada en cualquier paso, el candado de todos se suelta en segundos."""
+    app.ensure_tiempos_headers()
+    monkeypatch.setattr(app.st, "error", lambda *_: None)
+    if action == "print":
+        book.rows[ESTATUS][3][2] = "LISTO P/SINTERIZADO"
+    row, lock = seen(book, "002"), WatchedLock()
+    save = {"stage": lambda: advance(book, "002", "EN PLANEACIÓN", row),
+            "batch": lambda: save_batch(book, _001=STAGE, _002=STAGE),
+            "apparatus": lambda: save_batch(book, _002={"APARATO": "HYRAX"}),
+            "pause": lambda: pause_batch(book, _002=STAGE),
+            "print": lambda: app.mark_case_for_printing("002", row, "Jime"),
+            "new": lambda: app.save_new_order({"APARATO": "MSE", "STATUS": "ORDEN RECIBIDA", "NOMBRE DOCTOR": "",
+                                               "NOMBRE PACIENTE": "Nuevo"}, 0)}[action]
+    monkeypatch.setattr(order_activity, "_write_lock", lock)
+    monkeypatch.setattr(google_access, "time", lock)
+    monkeypatch.setattr(save_guard, "time", lock)
+    book.plan[where] = [api_error(429)] * 99
+    save()
+    assert max(lock.held, default=0) <= 7
+    assert lock.total <= 150  # Tampoco deja a la persona esperando sin fin.
 
 
 @pytest.mark.parametrize("action", ["stage", "batch", "pause", "print"])

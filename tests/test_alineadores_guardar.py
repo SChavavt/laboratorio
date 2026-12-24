@@ -9,7 +9,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import alineadores_pg as app
 import google_access
 import order_activity
-from libro_falso import LOST, Book, api_error
+import save_guard
+from libro_falso import LOST, Book, WatchedLock, api_error
 
 
 HEADERS = [app.ID_COLUMN, app.STATUS_COLUMN, app.PRODUCT_COLUMN, "NOMBRE DOCTOR", "NOMBRE PACIENTE",
@@ -586,6 +587,31 @@ def test_timer_waits_without_holding_the_lock_everyone_shares(book, monkeypatch)
     identifier, warning = create(user="Juan")
     assert free == [True, True]
     assert "sí se guardó" in warning and "Pide a quien puede editar" in warning and "Google pidió esperar" in warning
+
+
+@pytest.mark.parametrize("op, sheet", [("read", MAIN), ("write", MAIN), ("append", MAIN), ("color", MAIN),
+                                       ("read", LOG), ("write", LOG), ("append", LOG)])
+@pytest.mark.parametrize("action", ["batch", "general", "new", "timer"])
+def test_no_save_makes_everyone_wait_for_the_quota(book, monkeypatch, action, op, sheet):
+    """Con la cuota agotada en cualquier paso, el candado de todos se suelta en segundos."""
+    source, lock = table(), WatchedLock()
+    edited = source.assign(**{app.STATUS_COLUMN: SECOND})
+    batch = {"source": {"sheet": MAIN, "snapshot": {"definitions": definitions()}}, "rows": source,
+             "baseline": source, "edited": edited, "changes": app.grid_changes(source, edited, definitions())}
+    save = {"batch": lambda: app.save_workbench_changes(source, source, edited, "Jime", definitions()),
+            "general": lambda: app.save_general_changes([batch], "Jime"), "new": create,
+            "timer": lambda: app.initialize_order_timer(source.iloc[1], "Jime", definitions())}[action]
+    app.st.session_state["aligners_form_catalogs"] = {}
+    monkeypatch.setattr(order_activity, "_write_lock", lock)
+    monkeypatch.setattr(google_access, "time", lock)
+    monkeypatch.setattr(save_guard, "time", lock)
+    book.on(op, sheet, error=api_error(429), times=99)
+    try:
+        save()
+    except ValueError as exc:  # Así avisan la orden nueva y el conteo.
+        assert google_access.QUOTA_TEXT in str(exc)
+    assert max(lock.held, default=0) <= 7
+    assert lock.total <= 150  # Tampoco deja a la persona esperando sin fin.
 
 
 # ==============================

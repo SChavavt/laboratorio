@@ -1,5 +1,6 @@
 """Libro de Sheets en memoria para pruebas: el gspread real encima, sin red ni datos reales."""
 import re
+import threading
 from datetime import date
 
 import gspread
@@ -43,6 +44,28 @@ def shown(value):
     if isinstance(value, date):
         return f"{value:%d/%m/%Y}"
     return f"{value:g}" if isinstance(value, float) else str(value)
+
+
+class WatchedLock:
+    """El candado de todos, que también hace de reloj: anota cuánto se esperó cada vez que alguien lo tuvo."""
+
+    def __init__(self):
+        self.lock, self.held, self.total = threading.RLock(), [], 0
+
+    def __enter__(self):
+        self.lock.acquire()
+        self.held.append(0)
+
+    def __exit__(self, *_):
+        self.lock.release()
+
+    def sleep(self, seconds):
+        self.total += seconds
+        if self.lock._is_owned():
+            self.held[-1] += seconds
+
+    def monotonic(self):
+        return self.total
 
 
 class Book:
