@@ -21,6 +21,7 @@ de registrar.
 """
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import unicodedata
@@ -812,6 +813,8 @@ def _ocr(imagen) -> str:
     resultado = subprocess.run(
         ["tesseract", "stdin", "stdout", "-l", _idioma_ocr(), "--psm", "6"],
         input=preparado.getvalue(), capture_output=True, timeout=30, check=True,
+        # Con varios hilos, tesseract se atora cuando el servidor está ocupado.
+        env={**os.environ, "OMP_THREAD_LIMIT": "1"},
     )
     return resultado.stdout.decode("utf-8", errors="replace")
 

@@ -39,6 +39,7 @@ from user_permissions import (APP_USERS, VIEW_AND_CREATE_USERS, can_change_statu
 from grid_interactions import response_frame
 import dropdown_fields
 from google_access import is_google_sheets_rate_limit_error, limit_client, run_gsheets_request
+from page_errors import show_load_error
 from text_cache import normalize_key
 from order_identifiers import identifier_resolver
 from copy import deepcopy
@@ -5943,16 +5944,7 @@ def main() -> None:
             return
         render_embedded_workspace(current_user)
     except Exception as exc:
-        if is_google_sheets_rate_limit_error(exc):
-            st.error("Google Sheets alcanzó el límite temporal de lecturas. Espera un minuto y actualiza.")
-        elif isinstance(exc, gspread.exceptions.SpreadsheetNotFound):
-            st.error(
-                "La cuenta de servicio todavía no tiene acceso a Control ALINEADORES. "
-                "Comparte el archivo con el client_email de google_credentials."
-            )
-        else:
-            st.error("Ocurrió un problema al cargar la app de alineadores.")
-            st.exception(exc)
+        show_load_error(exc, "la vista de alineadores", source="Control ALINEADORES")
 
 
 if __name__ == "__main__":

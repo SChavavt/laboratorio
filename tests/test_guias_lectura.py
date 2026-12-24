@@ -325,3 +325,18 @@ def test_archivo_de_otro_destinatario_no_se_mezcla():
     assert combinada.direccion == {"nombre": "Ana", "calle_numero": "Calle 1"}
     assert avisos == ["La captura b.png es de otro destinatario (Pedro); se usó el PDF a.pdf."]
     assert combinar_lecturas([Lectura(fuente="x", motivo="no")]) == (None, ["No se leyó x: no."])
+
+
+def test_ocr_usa_un_solo_hilo_para_no_atorarse_con_el_servidor_ocupado(monkeypatch):
+    import guias_lectura
+
+    llamada = {}
+
+    def ejecutar(orden, **opciones):
+        llamada.update(opciones)
+        return type("Resultado", (), {"stdout": b"Dra. Ana Demo"})()
+
+    monkeypatch.setattr(guias_lectura, "_idioma_ocr", lambda: "spa+eng")
+    monkeypatch.setattr(guias_lectura.subprocess, "run", ejecutar)
+    assert guias_lectura._ocr(Image.new("RGB", (40, 40))) == "Dra. Ana Demo"
+    assert llamada["env"]["OMP_THREAD_LIMIT"] == "1" and "PATH" in llamada["env"]

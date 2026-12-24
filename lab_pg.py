@@ -14,8 +14,9 @@ from typing import Any
 import boto3
 import gspread
 import pandas as pd
-from google_access import is_google_sheets_rate_limit_error, limit_client, run_gsheets_request
+from google_access import limit_client, run_gsheets_request
 from order_identifiers import identifier_resolver
+from page_errors import show_load_error
 from text_cache import normalize_key
 import streamlit as st
 import streamlit.components.v1 as components
@@ -7925,27 +7926,11 @@ def main() -> None:
         render_selected_workspace(selected_view, current_user)
         render_forms_notices(notices_slot, current_user)
     except Exception as exc:
-        if is_google_sheets_rate_limit_error(exc):
-            st.error(
-                "Google Sheets alcanzó el límite temporal de lecturas. "
-                "Espera 1 minuto y actualiza los datos."
-            )
-        elif isinstance(exc, gspread.exceptions.SpreadsheetNotFound):
-            source_name = {
-                LAB_VIEW_ALIGNERS: "Control ALINEADORES",
-                LAB_VIEW_GUIDES: "el Excel de ventas (data_pedidos)",
-            }.get(selected_view, "CONTROL APARATOS")
-            st.error(
-                f"La cuenta de servicio no tiene acceso a {source_name}. "
-                "Comparte ese archivo con el client_email de google_credentials."
-            )
-        else:
-            area_name = {
-                LAB_VIEW_ALIGNERS: "alineadores",
-                LAB_VIEW_GUIDES: "solicitudes de guía",
-            }.get(selected_view, "aparatos")
-            st.error(f"Ocurrió un problema al cargar la vista de {area_name}.")
-            st.exception(exc)
+        view, source = {
+            LAB_VIEW_ALIGNERS: ("la vista de alineadores", "Control ALINEADORES"),
+            LAB_VIEW_GUIDES: ("la vista de solicitudes de guía", "el Excel de ventas (data_pedidos)"),
+        }.get(selected_view, ("la vista de aparatos", "CONTROL APARATOS"))
+        show_load_error(exc, view, source=source)
 
 
 if __name__ == "__main__":
