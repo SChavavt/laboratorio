@@ -174,6 +174,7 @@ def test_stefano_selected_day_survives_stage_autofill(monkeypatch):
                         lambda identifier, changes, **kwargs: writes.append(changes) or
                         {'success': True, 'skipped_columns': []})
     monkeypatch.setattr(app, 'register_status_change', lambda **kwargs: None)
+    monkeypatch.setattr(app, 'read_tiempos_values', lambda: [])
     monkeypatch.setattr(app, 'clear_sheet_data_cache', lambda: None)
     monkeypatch.setattr(app, 'reset_workbench', lambda: None)
     assert app.advance_case_status(
@@ -317,6 +318,7 @@ def test_manual_stage_save_records_its_own_comment(monkeypatch):
     monkeypatch.setattr(app, 'update_row_by_columna_1', lambda identifier, changes, **kwargs:
                         writes.append((identifier, changes, kwargs)) or {'success': True, 'skipped_columns': []})
     monkeypatch.setattr(app, 'register_status_change', lambda **kwargs: logs.append(kwargs))
+    monkeypatch.setattr(app, 'read_tiempos_values', lambda: [])
     assert app.save_workbench_changes(source, edited, 'Admin', manual_stage=True) == (['001'], [])
     assert writes[0][0] == '001'
     assert writes[0][1] == {'STATUS': 'ORDEN RECIBIDA'}
@@ -354,6 +356,7 @@ def test_case_without_stage_records_the_start_of_its_initial_stage(monkeypatch):
     monkeypatch.setattr(app, 'update_row_by_columna_1', lambda identifier, changes, **kwargs:
                         writes.append(changes) or {'success': True, 'skipped_columns': []})
     monkeypatch.setattr(app, 'register_status_change', lambda **kwargs: logs.append(kwargs))
+    monkeypatch.setattr(app, 'read_tiempos_values', lambda: [])
     assert app.save_workbench_changes(source, edited, 'Jime') == (['001'], [])
     assert writes[0]['APARATO'] == 'MSE' and writes[0]['STATUS'] == 'ORDEN RECIBIDA'
     assert (logs[0]['apparatus'], logs[0]['previous_status'], logs[0]['new_status']) == ('MSE', '', 'ORDEN RECIBIDA')
@@ -374,8 +377,8 @@ with patch.multiple(
     app,
     get_current_user=lambda: {user!r},
     get_workbench_form_catalog=lambda: {{"VENDEDOR": [*app.VENDEDOR_OPTIONS, "JUAN", "KAREN ORTEGA", "KAREN JACKIE", "IGNACIO"]}},
-    generate_unique_columna_1_id=lambda: "12102026-001",
-    append_estatus_row=lambda row: calls.append(("row", row)) or 5,
+    read_tiempos_values=lambda: [app.TIEMPOS_HEADERS],
+    append_estatus_row=lambda row, **_: calls.append(("row", row)) or (5, "12102026-001", ""),
     register_status_change=lambda **kwargs: calls.append(("log", kwargs)),
     clear_sheet_data_cache=lambda: None,
     reset_workbench=lambda: None,
@@ -415,6 +418,7 @@ def test_status_submenu_saves_manual_and_regular_rows_together_with_normal_field
     monkeypatch.setattr(app, 'update_row_by_columna_1', lambda identifier, changes, **kwargs:
                         writes.append((identifier, changes, kwargs)) or {'success': True, 'skipped_columns': []})
     monkeypatch.setattr(app, 'register_status_change', lambda **kwargs: logs.append(kwargs))
+    monkeypatch.setattr(app, 'read_tiempos_values', lambda: [])
     assert app.save_workbench_changes(source, edited, 'Admin') == (['001', '002'], [])
     assert writes[0][1] == {'STATUS': 'ORDEN RECIBIDA', 'NOMBRE DOCTOR': 'Cliente corregido'}
     assert writes[1][1]['STATUS'] == 'EN PLANEACIÓN'
@@ -641,7 +645,7 @@ def test_repeated_sent_folios_do_not_block_other_reactivations(monkeypatch):
     })
     assert app.workbench_sent_pending_count() == 1
     assert app.workbench_pending_count() == 1
-    app.discard_sent_workbench_changes()
+    app.forget_workbench_edits("workbench_sent")
     assert app.workbench_pending_count() == 0
 
 
@@ -714,6 +718,7 @@ with patch.multiple(
     clear_sheet_data_cache=lambda: None,
     read_sheet_df=lambda name: pd.DataFrame(st.session_state.demo_rows) if name == app.SHEET_ESTATUS else pd.DataFrame(),
     register_status_change=lambda **kwargs: st.session_state.demo_logs.append(kwargs),
+    read_tiempos_values=lambda: [],
     update_row_by_columna_1=update,
 ):
     app.main()
@@ -865,10 +870,12 @@ def test_column_order_is_normalized_and_persisted_per_user(monkeypatch):
         def append_row(self, row, **kwargs):
             pytest.fail("Jime ya debe actualizar su fila")
     monkeypatch.setattr(app, "get_user_preferences_worksheet", lambda: Worksheet())
+    monkeypatch.setattr(app, "get_worksheet", lambda _: Worksheet())
+    app.read_user_preferences_values.clear()
     assert app.read_user_column_order("Jime", columns) == ["STATUS", "APARATO", "NOMBRE DOCTOR"]
     ok, _ = app.save_user_column_order("Jime", ["NOMBRE DOCTOR", "STATUS"], columns)
     assert ok
-    assert [cell.value for cell in updated][:2] == ["Jime", '["NOMBRE DOCTOR", "STATUS", "APARATO"]']
+    assert (updated[0].row, updated[0].col, updated[0].value) == (2, 2, '["NOMBRE DOCTOR", "STATUS", "APARATO"]')
 
 
 def test_passwords_are_loaded_only_from_secrets_for_allowed_users():
@@ -1037,18 +1044,17 @@ def test_final_write_checks_fresh_values_and_accepts_aliases(monkeypatch,live_st
 
 def test_new_log_respects_actual_header_order(monkeypatch):
     headers = ["ID_LOG",app.ID_COLUMN,"STATUS","FECHA_FIN","FECHA_INICIO","TIEMPO_MAXIMO_HORAS",
-               "USUARIO","PUEDE_AVANZAR","PUEDE_AVANZAR"]
+               "USUARIO","PUEDE_AVANZAR","PUEDE_AVANZAR","HORA_INICIO","HORA_FIN"]
     saved=[]
     options=[]
     class Sheet:
-        def row_values(self, _): return headers
+        def get_all_values(self): return [headers]
         def append_row(self, row, **kwargs):
             saved.append(row)
             options.append(kwargs)
     monkeypatch.setattr(app,"ensure_tiempos_headers",lambda: None)
-    monkeypatch.setattr(app,"close_previous_active_time",lambda _: True)
+    monkeypatch.setattr(app,"close_previous_active_time",lambda *_, **__: True)
     monkeypatch.setattr(app,"clear_sheet_data_cache",lambda: None)
-    monkeypatch.setattr(app,"read_sheet_df",lambda _: pd.DataFrame())
     monkeypatch.setattr(app,"get_worksheet",lambda _: Sheet())
     monkeypatch.setattr(app,"get_current_user",lambda: "Jime")
     app.register_status_change(identifier="001",apparatus="MSE",previous_status="ORDEN RECIBIDA",new_status="REVISIÓN DE ARCHIVOS")
@@ -1601,6 +1607,23 @@ def test_refresh_dynamic_process_catalog_adds_apparatus_and_clears_flow_caches(m
         app.apparatus_flow_catalog.cache_clear()
 
 
+def test_changing_only_a_stage_time_does_not_multiply_flow_variants(monkeypatch):
+    """Cada flujo de más duplica lo que la tabla manda al navegador en cada filtro."""
+    _clear_flow_caches()
+    before = app.apparatus_flow_catalog()
+    status, _ = app.get_single_process_flow("REVERSE")[1]
+    flow = [(name, "<99 hrs" if name == status else limit)
+            for name, limit in app.get_single_process_flow("REVERSE")]
+    monkeypatch.setattr(app, "PROCESS_CONFIG", {**app.PROCESS_CONFIG, "REVERSE": flow})
+    _clear_flow_caches()
+    try:
+        assert app.apparatus_flow_catalog() == before
+        assert app.get_time_limit("REVERSE", status) == "<99 hrs"
+    finally:
+        monkeypatch.undo()
+        _clear_flow_caches()
+
+
 def test_refresh_dynamic_process_catalog_keeps_static_config_when_sheet_fails(monkeypatch):
     original_config = dict(app.PROCESS_CONFIG)
     monkeypatch.setattr(app, "read_process_matrix_values", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
@@ -1829,9 +1852,9 @@ def stage_writes(live_mse, monkeypatch):
         logs.append(stage_log(new_status, STEFANO_CLOCK, f"{hours:g}" if hours else "", configured, identifier))
 
     monkeypatch.setattr(app, "register_status_change", register)
+    monkeypatch.setattr(app, "read_tiempos_values", lambda: [])
     monkeypatch.setattr(app, "read_sheet_df", lambda name: pd.DataFrame(logs) if name == app.SHEET_TIEMPOS
-                        else pd.DataFrame())
-    monkeypatch.setattr(app, "read_sheet_values", lambda name: [["titulo"], [app.ID_COLUMN], ["001"]])
+                        else pd.DataFrame({app.ID_COLUMN: ["001"]}))
     monkeypatch.setattr(app, "clear_sheet_data_cache", lambda: None)
     monkeypatch.setattr(app, "reset_workbench", lambda: None)
     for key in ("status_change_success_message", "status_change_notes"):
@@ -2117,10 +2140,41 @@ def test_doctor_wait_label_says_today_on_same_day(live_mse):
     assert row["PRÓXIMA FECHA"] == "Esperando doctor desde mié 07/10 (hoy)"
 
 
-def test_date_only_stefano_send_shows_day_only(live_mse):
-    # Sin registro de tiempos, el envío capturado sólo con el día marca el inicio.
+def test_date_only_stefano_send_shows_the_hour_the_light_turns_red(live_mse, monkeypatch):
+    # Sin registro de tiempos, el envío capturado sólo con el día marca el inicio (00:00).
     row = schedule_row("EN PLANEACIÓN", None, **{"FECHA/HORA ENVÍO STEFANO": "2026/10/06"})
-    assert row["PRÓXIMA FECHA"] == "Regresa Stefano: vie 09/10"
+    assert row["PRÓXIMA FECHA"] == "Regresa Stefano: vie 09/10 00:00"
+
+
+@pytest.mark.parametrize("start,configured,hours,expected", [
+    # (inicio, plazo) -> vencimiento. El sábado y domingo cuentan desde el lunes 00:00.
+    (datetime(2026, 12, 26, 15), "<5 hrs", "5", "2026-12-28 05:00:00"),
+    (datetime(2026, 12, 27, 9), "<3 dias", "72", "2026-12-31 00:00:00"),
+    (datetime(2026, 12, 21, 9), "<1.5 dias", "36", "2026-12-22 21:00:00"),
+    (datetime(2026, 12, 21, 9), "<0.5 hrs", "0.5", "2026-12-21 09:30:00"),
+    (datetime(2026, 12, 25, 20), "<1 dia", "24", "2026-12-28 20:00:00"),
+])
+def test_shown_limit_is_the_moment_the_light_turns_red(live_mse, monkeypatch, start, configured, hours, expected):
+    stage = "LISTO P/CONFECCIÓN"
+    moment = datetime.strptime(expected, "%Y-%m-%d %H:%M:%S")
+    assert app.add_business_time(start, configured) == (expected[:10], expected[11:])
+    # Un límite guardado antes del arreglo (lunes a la hora del sábado) tampoco engaña.
+    log = {**stage_log(stage, start, hours, configured), "FECHA_LIMITE": expected[:10],
+           "HORA_LIMITE": "23:59:59" if start.weekday() > 4 else expected[11:]}
+    for now, red in ((moment - timedelta(minutes=1), False), (moment, True)):
+        monkeypatch.setattr(app, "app_now", lambda now=now: now)
+        row = schedule_row(stage, log)
+        assert (row["SEMÁFORO"] == "🔴 Atrasado") is red
+        assert row["LÍMITE ETAPA"] == expected
+        assert row["PRÓXIMA FECHA"] == f"Vence: {app.format_short_datetime(moment)}"
+        assert row["PRÓXIMA FECHA"].endswith(expected[11:16])
+
+
+def test_estimated_delivery_never_falls_on_a_weekend_midnight(live_mse, monkeypatch):
+    # Lunes 00:00 + 5 días hábiles se cumple el viernes a las 24:00.
+    timing = {"role": "lab", "start": None, "time_text": "<5 dias", "deadline": None}
+    monkeypatch.setattr(app, "get_process_flow", lambda _: [("A", "<5 dias"), (app.DELIVERY_TARGET_STATUS, None)])
+    assert app.estimated_delivery_label("MSE", "A", timing, datetime(2026, 12, 19, 11)) == "lun 28/12"
 
 
 def test_special_payment_alert_does_not_paint_doctor_wait(live_mse, monkeypatch):

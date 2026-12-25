@@ -4,8 +4,11 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import forms_notices as notices
+import google_access
 
 
 def keys(*timestamps):
@@ -83,7 +86,7 @@ TD_ROWS = [
 ]
 NEW_TD_ROW = {
     "Marca temporal": "2/10/2026 12:52:50",
-    "Nombre completo del paciente:": "Regina Gonzalez",
+    "Nombre completo del paciente:": "Regina *Gonzalez* [2]",
     "Nombre completo del médico tratante:": "Emilio Ruiz",
 }
 LATE_TD_ROW = {
@@ -125,7 +128,7 @@ def test_build_notices_sets_baselines_and_keeps_unreadable_forms():
     frames = {"td": pd.DataFrame([*TD_ROWS, NEW_TD_ROW])}
     found, again = notices.build_notices(sources, frames, states)
     assert again == states
-    assert [(item["form"], item["paciente"]) for item in found] == [("td", "Regina Gonzalez")]
+    assert [(item["form"], item["paciente"]) for item in found] == [("td", "Regina *Gonzalez* [2]")]
 
 
 def test_merge_never_turns_a_seen_response_back_into_new():
@@ -169,7 +172,8 @@ def save(user, states):
 st.session_state["authenticated_user"] = {user!r}
 with (
     patch.object(app, "require_authenticated_user", lambda: {user!r}),
-    patch.object(app, "render_selected_workspace", lambda view, user: st.write(f"vista: {{view}}")),
+    patch.object(app, "render_selected_workspace", lambda view, user: st.write(f"vista: {{view}}")
+                 or st.session_state.update(test_draws=st.session_state.get("test_draws", 0) + 1)),
     patch.object(app, "forms_notice_sources", lambda user: sources),
     patch.object(app, "load_forms_notice_states", lambda user: {{k: dict(v) for k, v in store.items()}}),
     patch.object(app, "save_forms_notice_states", save),
@@ -203,11 +207,12 @@ def test_bell_announces_new_response_and_opens_it_in_forms_tab():
     assert not at.exception
     assert bell_label(at) == ["🔔 1 respuesta nueva de Forms"]
     (flash,) = flashes(at)
-    assert "Regina Gonzalez" in flash
+    assert "Regina *Gonzalez* [2]" in flash
     assert not at.get("toast")
+    # Como texto: en Markdown los asteriscos y corchetes del nombre se volverían formato.
     assert any(
-        "🔵 Prescripción Alineadores TD · Regina Gonzalez · Dr(a). Emilio Ruiz" in item.value
-        for item in at.markdown
+        "🔵 Prescripción Alineadores TD · Regina *Gonzalez* [2] · Dr(a). Emilio Ruiz" in item.value
+        for item in at.text
     )
 
     at.button(key="forms_notices_open_td_2026-10-02T12:52:50").click().run()
@@ -249,6 +254,11 @@ def test_bell_does_not_jump_with_unsaved_changes_and_marks_all_seen():
     # Sólo se marcó lo que la lista mostraba; la tardía sigue avisando.
     assert bell_label(at) == ["🔔 1 respuesta nueva de Forms"]
     assert "Llegó después" in flashes(at)[0]
+
+    # Recibidos de Forms está fuera de la campana: se vuelve a dibujar para no contarlas como nuevas.
+    at.session_state["test_pending"], at.session_state["test_draws"] = False, 0
+    at.button(key="forms_notices_mark_all").click().run()
+    assert "🔔 1 respuesta nueva de Forms" not in bell_label(at) and at.session_state["test_draws"] == 2
 
 
 def test_bell_stays_quiet_in_board_screen_mode_and_resumes_after():
@@ -348,8 +358,8 @@ def test_notice_state_sheet_upserts_one_row_per_user_and_merges(monkeypatch):
 
     app.save_forms_notice_states("Jime", {"td": {"base": "2026-10-01T00:00:00", "vistas": ["2026-10-03T09:00:00"]}})
     (row,) = sheet.updated
-    assert row[0][:2] == (4, 1) and row[0][2] == "Jime"
-    assert json.loads(row[1][2]) == {"td": {"base": "2026-10-02T12:52:50", "vistas": ["2026-10-03T09:00:00"]}}
+    assert row[0][:2] == (4, 2)
+    assert json.loads(row[0][2]) == {"td": {"base": "2026-10-02T12:52:50", "vistas": ["2026-10-03T09:00:00"]}}
 
     app.save_forms_notice_states("Lesly", {"aparatos": {"base": "", "vistas": []}})
     assert sheet.appended[0][:2] == ["Lesly", '{"aparatos": {"base": "", "vistas": []}}']
@@ -457,7 +467,7 @@ def test_bell_reader_has_its_own_cache_and_never_waits_on_quota(monkeypatch):
         "__call__": lambda self, *_: FakeResponseSheet(error=gspread.exceptions.APIError(Response())),
         "clear": lambda self, *args: cleared.append(args),
     })())
-    monkeypatch.setattr(app.time, "sleep", lambda seconds: (_ for _ in ()).throw(AssertionError("esperó")))
+    monkeypatch.setattr(google_access.time, "sleep", lambda seconds: (_ for _ in ()).throw(AssertionError("esperó")))
     app.read_forms_notice_responses.clear()
     try:
         app.read_forms_notice_responses("sheet-1", "Respuestas")
@@ -576,3 +586,35 @@ with patch.object(app, "read_forms_responses_df", lambda sheet_id, _: frames[she
     assert not at.exception
     assert any("TD</span>" in item.value and "Sin link detectado" in item.value for item in at.markdown)
     assert any("Ana TD" in item.value for item in at.markdown)
+
+
+@pytest.mark.parametrize("module", ["lab_pg", "alineadores_pg"])
+def test_forms_card_shows_every_answer(module):
+    from streamlit.testing.v1 import AppTest
+
+    root = str(Path(__file__).resolve().parents[1])
+    answers = {f"Pregunta {number}": f"respuesta-{number}" for number in range(1, 21)}
+    show = ('app.render_estefano_forms_review(True)' if module == "lab_pg" else
+            'app.render_forms_response_detail({"form": {"key": "td", "label": "TD"}, "file_columns": [], '
+            '"review_df": frame}, frame.iloc[0])')
+    at = AppTest.from_string(f'''
+import sys
+sys.path.insert(0, {root!r})
+import {module} as app
+import pandas as pd
+from unittest.mock import patch
+frame = pd.DataFrame([{{"Respuesta #": 1, "Marca temporal": "2/10/2026 12:52:50", **{answers!r}}}])
+with patch.multiple(app, create=True, get_forms_config=lambda: {{"sheet_id": "demo", "worksheet": "demo"}},
+                    read_forms_responses_df=lambda *args: frame, build_forms_review_df=lambda value: value,
+                    read_form_sections=lambda form_id: ([], "")):
+    {show}
+''', default_timeout=15).run()
+    assert not at.exception
+    page = " ".join(item.value for item in at.markdown)
+    assert [value for value in answers.values() if f">{value}<" not in page] == []
+
+
+def test_table_forgets_the_marked_row_when_its_list_changes():
+    key = notices.table_widget_key("tabla", ["001", "002"])
+    assert notices.table_widget_key("tabla", ["001", "002"]) == key
+    assert notices.table_widget_key("tabla", ["002"]) != key

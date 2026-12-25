@@ -67,7 +67,7 @@ class FakeS3:
 def store(monkeypatch):
     store = invoices.InvoiceStore(FakeS3(), 'test-invoices')
     invoices.list_invoices.clear()
-    monkeypatch.setattr(invoices, 'get_store', lambda: store)
+    monkeypatch.setattr(invoices, 'get_store', lambda **_: store)
     yield store
     invoices.list_invoices.clear()
 
@@ -196,6 +196,27 @@ def test_storage_reads_existing_secrets_and_signs_v4_with_optional_session_token
         assert args['config'].signature_version == 's3v4'
     finally:
         invoices.get_store.clear()
+
+
+def test_storage_that_does_not_answer_is_abandoned_soon(monkeypatch):
+    """Sin límite, boto3 espera 60 s por intento, cinco veces, con la página detenida."""
+    monkeypatch.setattr(invoices.st, 'secrets', dict.fromkeys(invoices.AWS_KEYS, 'demo'))
+    waits = []
+
+    def client(*_, config, **__):
+        waits.append((config.connect_timeout, config.read_timeout, config.retries['total_max_attempts']))
+        return FakeS3()
+
+    monkeypatch.setattr(invoices.boto3, 'client', client)
+    invoices.get_store.clear()
+    invoices.list_invoices.clear()
+    try:
+        invoices.get_store()  # Subir facturas, comprobantes y archivos de planeación.
+        invoices.list_invoices('aparatos', '001')  # Se consulta sola al abrir la ficha.
+        assert waits == [(5, 20, 3), (5, 20, 2)]
+    finally:
+        invoices.get_store.clear()
+        invoices.list_invoices.clear()
 
 
 def test_storage_config_reports_only_missing_key_names_and_never_creates_a_client(monkeypatch):

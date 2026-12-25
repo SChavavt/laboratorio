@@ -9,7 +9,7 @@ from streamlit.testing.v1 import AppTest
 
 import alineadores_pg as align
 import lab_pg as lab
-from order_activity import LAST_EDIT_COLUMN, RECENT_FIRST, SHEET_ORDER, URGENT_FIRST, recent_first
+from order_activity import LAST_EDIT_COLUMN, RECENT_FIRST, SHEET_ORDER, URGENT_FIRST, recent_first, with_history_activity
 from test_aeris import definitions
 from test_general import general_app
 from test_polanco import Sheet
@@ -111,6 +111,21 @@ def test_new_cases_also_receive_a_persistent_timestamp(monkeypatch, sheet_name):
     position = sheet.values[1].index(LAST_EDIT_COLUMN)
     assert sheet.values[-1][position] == "2026-10-23T18:00:00.000000+00:00"
     assert sheet.values[-1][4] == "Nuevo"
+
+
+@pytest.mark.parametrize("wrong", ["15/12/2926", "15/12/0226", "2926-12-15 10:00", "31/12/9999 20:00", "0001-01-01T00:00+14:00"])
+def test_an_impossible_year_only_affects_its_own_order(wrong):
+    frame = pd.DataFrame({"id": ["old", "wrong", "new"],
+                          "FECHA DE RECEPCIÓN": ["20/10/2026", wrong, "22/10/2026"]})
+    assert recent_first(frame)["id"].tolist() == ["new", "old", "wrong"]
+    edited = frame.assign(**{"FECHA DE RECEPCIÓN": "", LAST_EDIT_COLUMN: frame["FECHA DE RECEPCIÓN"]})
+    assert recent_first(edited)["id"].tolist() == ["new", "old", "wrong"]
+    # En la bitácora, el registro bueno del mismo pedido sigue contando.
+    day, _, clock = wrong.partition(" ")
+    history = pd.DataFrame({"id": ["old", "wrong", "wrong"], "FECHA_INICIO": ["2026-10-20", "2026-10-21", day],
+                            "HORA_INICIO": ["", "", clock]})
+    orders = pd.DataFrame({"id": ["old", "wrong"], "FECHA DE RECEPCIÓN": ""})
+    assert recent_first(with_history_activity(orders, history, "id"))["id"].tolist() == ["wrong", "old"]
 
 
 def test_sort_handles_timezones_ties_bad_dates_and_legacy_rows_without_mutation():

@@ -206,6 +206,32 @@ def test_direcciones_escritas_sin_formato(texto, esperado):
     assert {clave: d.get(clave, "") for clave in esperado} == esperado
 
 
+@pytest.mark.parametrize("colonia", ["Col. Juárez", "Col Juárez", "Fracc. Las Flores"])
+def test_la_colonia_en_su_renglon_no_es_el_destinatario(colonia):
+    direccion = leer_texto(f"Dr. Luis Demo\nReforma 222\n{colonia}\nTel. 5512345678\n06600 CDMX").direccion
+    assert direccion["nombre"] == "Dr. Luis Demo" and direccion["codigo_postal"] == "06600"
+
+
+@pytest.mark.parametrize("prefijo", [
+    "[10:33 a.m., 24/12/2026] Ana: ",                          # computadora
+    "[10:33 a.\u202fm., 24/12/2026] +52 55 1234 9876: ",       # computadora, contacto sin guardar
+    "\u200e[24/12/26, 10:33:12 a.\u202fm.] ~\u202fAna Demo: ",  # iPhone
+    "[24/12, 10:33 p. m.] Ana: ",                              # Android, sin año
+    "[24/12/2026 22:33] Ana: ",
+])
+def test_encabezado_que_agrega_whatsapp_al_copiar_varios_mensajes(prefijo):
+    mensajes = ["Dra. Ana Demo Ruiz", "Calle Hidalgo 45 Col. Centro CP 64000 Monterrey NL", "8112345678"]
+    leida = leer_texto("\n".join(prefijo + mensaje for mensaje in mensajes)).direccion
+    assert leida == leer_texto("\n".join(mensajes)).direccion
+    assert (leida["nombre"], leida["telefono"]) == ("Dra. Ana Demo Ruiz", "8112345678")
+    assert leida["calle_numero"] == "Calle Hidalgo 45"
+
+
+def test_un_corchete_de_la_direccion_no_se_quita():
+    lineas = lectura._lineas("[Local 4] Plaza Sur: Calle 1\n[Horario 9:00 a 14:00] Recibe: Ana Demo")
+    assert lineas == ["[Local 4] Plaza Sur: Calle 1", "[Horario 9:00 a 14:00] Recibe: Ana Demo"]
+
+
 def test_un_no_suelto_en_la_conversacion_no_es_etiqueta():
     d = leer_texto("Ana López\nNo\nCalle 5 de Mayo 20, Col. Centro, C.P. 64000, Monterrey, NL\nTel 8112345678").direccion
     assert d["calle_numero"] == "Calle 5 de Mayo 20" and d["nombre"] == "Ana López"
@@ -325,3 +351,18 @@ def test_archivo_de_otro_destinatario_no_se_mezcla():
     assert combinada.direccion == {"nombre": "Ana", "calle_numero": "Calle 1"}
     assert avisos == ["La captura b.png es de otro destinatario (Pedro); se usó el PDF a.pdf."]
     assert combinar_lecturas([Lectura(fuente="x", motivo="no")]) == (None, ["No se leyó x: no."])
+
+
+def test_ocr_usa_un_solo_hilo_para_no_atorarse_con_el_servidor_ocupado(monkeypatch):
+    import guias_lectura
+
+    llamada = {}
+
+    def ejecutar(orden, **opciones):
+        llamada.update(opciones)
+        return type("Resultado", (), {"stdout": b"Dra. Ana Demo"})()
+
+    monkeypatch.setattr(guias_lectura, "_idioma_ocr", lambda: "spa+eng")
+    monkeypatch.setattr(guias_lectura.subprocess, "run", ejecutar)
+    assert guias_lectura._ocr(Image.new("RGB", (40, 40))) == "Dra. Ana Demo"
+    assert llamada["env"]["OMP_THREAD_LIMIT"] == "1" and "PATH" in llamada["env"]

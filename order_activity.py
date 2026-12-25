@@ -2,8 +2,8 @@
 
 from datetime import datetime, timezone
 from collections import Counter
-from functools import wraps
-from threading import RLock
+from functools import lru_cache, wraps
+from threading import Lock, RLock
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -20,6 +20,8 @@ URGENT_FIRST = "Atender urgentes primero"
 ORDER_MODES = [RECENT_FIRST, SHEET_ORDER, URGENT_FIRST]
 APP_TIMEZONE = ZoneInfo("America/Mexico_City")
 _write_lock = RLock()
+_log_id_lock = Lock()
+_last_log_ids: dict[str, int] = {}
 
 
 def serialized_order_write(function):
@@ -29,6 +31,37 @@ def serialized_order_write(function):
         with _write_lock:
             return function(*args, **kwargs)
     return save
+
+
+# Aquí y no en lab_pg.py: Streamlit vuelve a crear las variables de lab_pg en cada
+# recarga y no las comparte entre personas.
+_stage_locks: dict[str, Lock] = {}
+# Altas sin confirmar que Google aún podría aplicar: {renglón: (folio, hasta cuándo se aparta)}.
+unconfirmed_orders: dict[int, tuple[str, float]] = {}
+UNCONFIRMED_ORDER_SECONDS = 600
+
+
+def one_stage_at_a_time(function):
+    """Un pedido no avanza otra vez hasta que su etapa anterior tenga su registro de tiempo.
+
+    Va por DENTRO de ``uninterrupted``. Sólo espera quien cambia ese mismo pedido.
+    """
+    @wraps(function)
+    def run(*, identifier, **kwargs):
+        with _stage_locks.setdefault(str(identifier).strip(), Lock()):
+            return function(identifier=identifier, **kwargs)
+    return run
+
+
+def reserve_log_id(history: str, last_id: int) -> int:
+    """Siguiente ID_LOG de una bitácora sin repetirlo entre dos guardados a la vez.
+
+    Cada uno leyó la hoja (``last_id``) antes de que el otro escribiera; el
+    último número entregado se recuerda aquí, común a todas las sesiones.
+    """
+    with _log_id_lock:
+        _last_log_ids[history] = max(_last_log_ids.get(history, 0), last_id) + 1
+        return _last_log_ids[history]
 
 
 def edit_timestamp(now: datetime) -> str:
@@ -62,7 +95,11 @@ def prepare_activity_column(worksheet, values: list[list[str]]) -> tuple[list[st
 
 def activity_timestamp(value):
     """Lee fechas ISO y de Sheets; las fechas sin zona son de Ciudad de México."""
-    text = str(value).strip()
+    return _activity_timestamp(str(value).strip())
+
+
+@lru_cache(maxsize=50_000)
+def _activity_timestamp(text):
     if text.lower() in {"", "none", "nan", "nat", "<na>"}:
         return pd.NaT
     try:
@@ -81,43 +118,60 @@ def activity_timestamp(value):
         return pd.NaT
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=APP_TIMEZONE)
-    return pd.Timestamp(parsed.astimezone(timezone.utc))
+    try:
+        # Un año mal escrito (0226, 2926) no cabe en las fechas de pandas: cuenta
+        # como "sin fecha" para ese pedido y no detiene toda la tabla.
+        return pd.Timestamp(parsed.astimezone(timezone.utc)).as_unit("ns")
+    except (OverflowError, pd.errors.OutOfBoundsDatetime):
+        return pd.NaT
 
 
-def with_history_activity(
-    frame: pd.DataFrame, history: pd.DataFrame, id_column: str, *, order_ids=None, resolve_legacy: bool = True,
-) -> pd.DataFrame:
-    """Añade sólo a la copia de lectura la última actividad real de la bitácora.
-
-    Se usan registros, inicios/cierres, pagos e impresión; nunca fechas límite
-    o de entrega futura. Los folios se resuelven dentro de su hoja de origen.
-    """
-    result = frame.copy()
-    if id_column not in result:
-        return result
-    identifiers = list(result[id_column] if order_ids is None else order_ids)
-    identifiers = [str(value).strip() for value in identifiers]
+def latest_history_activity(
+    history: pd.DataFrame, id_column: str, order_ids, *, resolve_legacy: bool = True,
+) -> dict[str, pd.Timestamp]:
+    """Última actividad de cada folio; se calcula una vez y sirve a todas las tablas de la pantalla."""
+    identifiers = [str(value).strip() for value in order_ids]
     counts = Counter(identifiers)
     resolve = identifier_resolver(identifiers) if resolve_legacy else lambda value: str(value).strip()
     latest = {}
     if id_column in history:
-        events = (("FECHA_REGISTRO_LOG", None), ("FECHA_INICIO", "HORA_INICIO"),
-                  ("FECHA_FIN", "HORA_FIN"), ("PAGO_FECHA", None),
-                  ("FECHA_IMPRESION", "HORA_IMPRESION"))
-        for row in history.to_dict("records"):
-            identifier = resolve(row.get(id_column, ""))
+        events = [(history[day].tolist(), history[clock].tolist() if clock in history else [""] * len(history))
+                  for day, clock in (("FECHA_REGISTRO_LOG", None), ("FECHA_INICIO", "HORA_INICIO"),
+                                     ("FECHA_FIN", "HORA_FIN"), ("PAGO_FECHA", None),
+                                     ("FECHA_IMPRESION", "HORA_IMPRESION")) if day in history]
+        for position, value in enumerate(history[id_column].tolist()):
+            identifier = resolve(value)
             if not identifier or counts[identifier] != 1:
                 continue
-            for date_column, time_column in events:
-                day = str(row.get(date_column, "")).strip()
+            for days, clocks in events:
+                day = str(days[position]).strip()
                 if day.lower() in {"", "none", "nan", "nat", "<na>"}:
                     continue
-                clock = str(row.get(time_column, "")).strip() if time_column else ""
+                clock = str(clocks[position]).strip()
                 if clock.lower() in {"none", "nan", "nat", "<na>"}:
                     clock = ""
                 stamp = activity_timestamp(f"{day} {clock}".strip())
                 if pd.notna(stamp) and (identifier not in latest or stamp > latest[identifier]):
                     latest[identifier] = stamp
+    return latest
+
+
+def with_history_activity(
+    frame: pd.DataFrame, history: pd.DataFrame, id_column: str, *, order_ids=None, resolve_legacy: bool = True,
+    latest: dict[str, pd.Timestamp] | None = None,
+) -> pd.DataFrame:
+    """Añade sólo a la copia de lectura la última actividad real de la bitácora.
+
+    Se usan registros, inicios/cierres, pagos e impresión; nunca fechas límite
+    o de entrega futura. Los folios se resuelven dentro de su hoja de origen.
+    ``latest`` es lo ya calculado con ``latest_history_activity``.
+    """
+    result = frame.copy()
+    if id_column not in result:
+        return result
+    if latest is None:
+        latest = latest_history_activity(history, id_column, result[id_column] if order_ids is None else order_ids,
+                                         resolve_legacy=resolve_legacy)
     result[HISTORY_ACTIVITY_COLUMN] = [latest.get(str(value).strip(), pd.NaT) for value in result[id_column]]
     return result
 

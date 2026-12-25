@@ -161,7 +161,8 @@ class InvoiceStore:
 
 
 @st.cache_resource(show_spinner=False)
-def get_store() -> InvoiceStore:
+def get_store(attempts: int = 3) -> InvoiceStore:
+    """Conexión a S3 que se rinde pronto: quien espera es la página de una persona."""
     try:
         aws = st.secrets.get("aws", {})
         aws = aws if isinstance(aws, Mapping) else {}
@@ -177,7 +178,9 @@ def get_store() -> InvoiceStore:
     credentials = {"aws_session_token": config["aws_session_token"]} if config["aws_session_token"] else {}
     return InvoiceStore(boto3.client("s3", aws_access_key_id=config["aws_access_key_id"],
                                     aws_secret_access_key=config["aws_secret_access_key"], region_name=config["aws_region"],
-                                    config=Config(signature_version="s3v4"), **credentials),
+                                    config=Config(signature_version="s3v4", connect_timeout=5, read_timeout=20,
+                                                  retries={"total_max_attempts": attempts, "mode": "standard"}),
+                                    **credentials),
                         config["s3_bucket_name"])
 
 
@@ -188,7 +191,7 @@ def _list_invoice_rows(case_type: str, identifier: str) -> list[tuple[str, str, 
     # Guardar sólo valores básicos evita perder una consulta S3 que sí funcionó.
     return [(invoice.key, invoice.name, invoice.size,
              invoice.modified.isoformat() if invoice.modified else None)
-            for invoice in get_store().list(case_type, identifier)]
+            for invoice in get_store(attempts=2).list(case_type, identifier)]
 
 
 def list_invoices(case_type: str, identifier: str) -> list[Invoice]:

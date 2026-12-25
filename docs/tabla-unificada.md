@@ -104,9 +104,16 @@ valida este permiso antes de escribir, además de bloquear los controles.
    seleccionar varios pedidos de producción.
 4. Buscar casos y Recibidos de Forms tienen sus propias pestañas.
    Las etapas de los pedidos permanecen juntas en Seguimiento.
-5. **Actualizar datos** vuelve a leer los pedidos y calcular el semáforo.
+5. **Actualizar datos** vuelve a leer los pedidos, los procesos y las respuestas de
+   Forms, y calcula el semáforo. También vuelve a buscar las pestañas, por si alguien
+   reemplazó una en Google Sheets por una copia con el mismo nombre.
    La hora de consulta es visible. Los filtros y las acciones quedan bloqueados
    mientras hay celdas pendientes, para no perder cambios sin guardarlos.
+6. Con cambios sin guardar (tabla activa, Pausados, Enviados o fichas) la app no
+   cambia de pestaña ni de vista: se queda donde estaba y dice a dónde regresar.
+   La campana de Forms hace lo mismo. **Cerrar sesión** avisa primero y ofrece
+   **Descartar cambios y cerrar sesión**. Un pedido nuevo a medio escribir se
+   conserva mientras se edita la tabla; su botón se activa al guardar o descartar.
 
 ## Orden de los casos por última edición
 
@@ -172,6 +179,16 @@ Se utilizan las claves AWS existentes, en la raíz de Streamlit Secrets o en
 leer/escribir archivos (`s3:GetObject`, `s3:PutObject`) bajo el prefijo `facturas/`.
 No se habilitan permisos públicos al subir las facturas. Estos permisos y la
 configuración real del bucket se comprueban en el entorno desplegado.
+
+Los archivos de planeación (`estefano/<folio>/`) y los comprobantes de pago
+(`pagos/<folio>/`) usan el mismo bucket y los mismos dos permisos sobre los
+objetos de esos prefijos: `s3:PutObject` para subirlos y `s3:GetObject` para
+**Abrir archivo del pedido** y **Abrir comprobante**, que también son enlaces
+temporales de 30 minutos. Los enlaces `http` pegados a mano se abren tal cual.
+
+Si S3 no contesta, la app espera como máximo 5 segundos para conectarse y 20 por
+respuesta, con tres intentos (dos al consultar las facturas), y lo dice. Un
+archivo que no se pudo subir detiene el guardado: ni el pago ni la etapa cambian.
 
 ### Si no se pueden consultar las facturas
 
@@ -257,10 +274,15 @@ automáticamente. Sólo **Folio** y **Semáforo** son columnas fijas de consulta
 casilla **Abrir** es únicamente un control); todas las demás columnas provenientes
 de Sheets se pueden corregir. Las columnas automáticas se pueden ocultar en grupo.
 
+Si las columnas que no se mueven dejan menos de 100 píxeles para recorrer las
+demás (celular, laptop), la tabla suelta algunas: **Abrir** y el folio siempre
+quedan a la vista. Pasa igual en Alineadores.
+
 Las columnas no fijas se pueden arrastrar desde su encabezado. **Guardar orden**
 se activa después de mover una columna y persiste el acomodo por usuario en
 `PREFERENCIAS APP`, dentro del mismo archivo de Google Sheets configurado para
-la app, por lo que se recupera en otra sesión o equipo. El historial de cada
+la app, por lo que se recupera en otra sesión o equipo (en una sesión nueva puede
+tardar hasta un minuto si la hoja se cambió a mano). El historial de cada
 pedido ya muestra `USUARIO`, que se registra en `TIEMPOS_APARATOS` al cambiar de
 etapa.
 
@@ -363,7 +385,7 @@ aparato en `PROCESOS POR APARATO`; no se escriben en Sheets.
 | Columna | Qué muestra |
 | --- | --- |
 | Siguiente etapa | La siguiente etapa obligatoria del flujo (sin las opcionales `ESCANEO MAL` y `SOLICITUD DE CAMBIOS`). |
-| Próxima fecha | Etapas de Stefano: «Regresa Stefano: vie 09/10 13:56», contado desde el envío registrado. Espera del doctor: «Esperando doctor desde lun 05/10 (2 días hábiles)». Pagos: «Esperando pago desde …». Otras etapas con tiempo: «Vence: …». |
+| Próxima fecha | Etapas de Stefano: «Regresa Stefano: vie 09/10 13:56», contado desde el envío registrado. Espera del doctor: «Esperando doctor desde lun 05/10 (2 días hábiles)». Pagos: «Esperando pago desde …». Otras etapas con tiempo: «Vence: …». Es el momento en que el semáforo se pone rojo, siempre con su hora; lo que empieza en sábado o domingo cuenta desde el lunes a las 00:00. |
 | Entrega estimada | Día en que el pedido entraría a `PRODUCTO ENVIADO`: parte del vencimiento de la etapa actual (o de ahora, si ya pasó o la etapa no tiene tiempo) y suma el tiempo de cada etapa obligatoria pendiente. |
 
 El pago nunca detiene la entrega estimada (las etapas de pago suman cero, porque
@@ -386,18 +408,78 @@ la próxima fecha y la entrega estimada junto al semáforo.
   el pedido vuelve a la tabla principal. `TIEMPOS_APARATOS` registra el cambio
   como actualización del histórico o reactivación, según corresponda. Admin,
   Jime y Lesly pueden cambiar las etapas; Vero sólo consulta el histórico.
-- Mientras haya etapas elegidas sin guardar en Enviados no se puede actualizar
-  datos, filtrar ni guardar la tabla principal; lo mismo al revés.
+- Mientras haya etapas elegidas sin guardar en Enviados o Confección en pausa no
+  se puede actualizar datos, filtrar ni guardar la tabla principal; lo mismo al
+  revés. Tampoco se ofrecen el cambio de etapa por lote, la impresión, la
+  planeación ni el pago: borrarían lo elegido. Cada tabla tiene su propio
+  **Descartar cambios**, que no toca las otras.
+- Un folio repetido en `ESTATUS APARATOS` no detiene a los demás pedidos: un aviso
+  dice cuál es y que lo cambiado en esos renglones no se guarda. Se corrige en
+  Google Sheets y se pulsa **Actualizar datos**.
 - Se omiten folios reservados que no tienen datos de un pedido.
 - Todos ven la tabla activa; sus permisos existentes controlan las escrituras.
 - Los pagos y la impresión se capturan con sus acciones, no editando sus fechas
   directamente en la cuadrícula. Se conservan autorización de anticipo,
   comprobantes, fechas automáticas, archivos S3 y bitácora de transiciones.
-- Se vuelven a leer los datos antes de guardar. Los conflictos detectados se
-  rechazan, y se actualizan sólo las celdas modificadas, identificadas por folio.
-- Sheets no ofrece una transacción entre las dos hojas. Una falla de red puede
-  dejar parte de un lote guardado o el status guardado sin su bitácora; la app
-  informa el fallo y recarga para revisar antes de reintentar.
+  Pago, planeación, impresión y la pestaña de Vero sólo guardan si el pedido
+  sigue en la etapa que se ve (el pago, también con el mismo `PAGO`); si alguien
+  lo cambió, no se guarda ni se sube nada y se pide **Actualizar datos**.
+- Si la página se reconecta y el servidor ya no tiene el archivo elegido, el
+  guardado se detiene y pide quitarlo y volver a elegirlo.
+- Se vuelven a leer los datos antes de guardar y se actualizan sólo las celdas
+  modificadas, identificadas por folio. Un conflicto encontrado antes de empezar
+  rechaza todo el lote y los cambios siguen en la tabla: pulsa **Descartar
+  cambios**, revisa el pedido y vuelve a capturarlo. Si otra persona cambia un
+  pedido cuando el lote ya empezó, sólo ese se rechaza y los demás se guardan.
+- Un pedido sólo avanza desde la etapa que se ve en pantalla. Con una pantalla
+  vieja se avisa qué columna cambió, en vez de regresar la etapa.
+- Una fecha, un aparato, una lista o un comentario ya elegidos cuentan aunque se
+  pulse **Guardar cambios** sin **Aplicar**. Antes de cambiar de pestaña sí hay
+  que terminar la celda con Enter.
+- Si Google falla a la mitad, el lote se detiene. El aviso dice qué se guardó,
+  qué falló y qué **no se intentó guardar**; esos cambios se capturan otra vez.
+- Si Google sólo pide esperar porque hubo demasiadas consultas en un minuto, el
+  lote no se detiene: lo dice en pantalla, espera sin bloquear a los demás,
+  vuelve a revisar el pedido y continúa con él. Si tras poco más de un minuto
+  sigue igual, se detiene como con cualquier otra falla.
+- Si alguien borra, inserta u ordena renglones en Sheets mientras se guarda, la
+  app busca el folio, corrige el renglón y avisa cuáles pedidos conviene revisar.
+  Con las columnas no puede hacerlo: no muevas, insertes ni borres columnas mientras
+  otros guardan.
+- `TIEMPOS_APARATOS` se lee antes de cambiar la etapa. Si no se puede leer, o le
+  falta (o está repetido) el título del folio, `STATUS`, inicio o fin, no se guarda
+  nada y se dice cuál título corregir. Si alguien le cambió el nombre a la pestaña,
+  la app lo dice en vez de crear otra vacía. Al cambiar de etapa se cierran todos los tiempos abiertos
+  de ese pedido. `ENVÍO DE ENCUESTA` no abre otro tiempo: queda anotado con quién
+  y cuándo en el registro que se cierra.
+- Sheets no ofrece una transacción entre las dos hojas. Si después de guardar la
+  etapa falla su registro de tiempo, la app lo dice: no captures otra vez la
+  etapa, el tiempo vuelve a contarse en la siguiente.
+- Mientras guarda, la página se bloquea y dice «Guardando… Espera a que termine»:
+  lo que se escribiera en ese momento se perdería al redibujar la tabla.
+- Recargar o cambiar de vista no corta un guardado que ya empezó; una página recién
+  abierta espera a que termine el de esa persona antes de leer. Si sólo cambiaste
+  de vista, el resultado aparece al volver a la tabla; pulsar otra vez **Guardar
+  cambios** mientras tanto no lo repite.
+- Los colores de un lote se aplican juntos al final. Son sólo un adorno: si Google
+  no los aplica, los datos quedaron guardados igual.
+
+### Pedido nuevo
+
+- El folio es `DDMMAAAA-NNN` y no se repite aunque dos personas guarden a la vez.
+  Tampoco se reutiliza el de un pedido borrado que sigue en `TIEMPOS_APARATOS`,
+  así que la numeración puede tener huecos.
+- Se usa el primer renglón sin folio, aparato, doctor, paciente ni otro dato de
+  alta. Un renglón que alguien captura a mano sin folio todavía no se toca.
+- Cuando `ESTATUS APARATOS` se llena, la app agrega 100 renglones. Revisa que los
+  nuevos tengan las listas y formatos de los demás, y que la fórmula de `FECHA
+  PARA ENTREGA` los incluya (su rango termina en un renglón fijo).
+- Si Google no contesta y no se sabe si quedó, vuelve a pulsar **Guardar nuevo
+  pedido** sin cambiar los datos: primero se busca ese pedido y no se duplica. Su
+  renglón y su folio quedan apartados 10 minutos para los demás, por si Google lo
+  escribe tarde.
+- Si la página se recarga a medio guardado y se vuelve a enviar el mismo
+  formulario, la app espera al primero y no crea otro pedido.
 
 ## Validación
 

@@ -3,9 +3,11 @@ import sys
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import alineadores_pg as app
+from libro_falso import api_error
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = Path(__file__).resolve().parent
@@ -98,6 +100,33 @@ def test_general_table_tells_origin_even_with_repeated_folios():
         ["🏢 Polanco", "001", "", "500"],
     ]
     assert table[app.GENERAL_ROW_KEY_COLUMN].is_unique
+
+
+@pytest.mark.parametrize("missing", [float("nan"), None])
+def test_general_table_leaves_unknown_hours_empty(missing):
+    sources = [
+        {"origin": origin, "snapshot": {"table": pd.DataFrame(
+            {app.ID_COLUMN: ["001", "002"], "HORAS EN ETAPA": [hours, missing], "PLAZO HORAS": [hours, missing],
+             "TIPO": ["ARTTDLAB", None]})}}
+        for origin, hours in (("📋 Seguimiento", 3.5), ("🏢 Polanco", missing))
+    ]
+    table = app.build_general_table(sources)
+    for column in ("HORAS EN ETAPA", "PLAZO HORAS"):
+        assert pd.api.types.is_float_dtype(table[column])
+        assert table[column].notna().tolist() == [True, False, False, False]
+    assert table["TIPO"].tolist() == ["ARTTDLAB", "", "ARTTDLAB", ""]
+
+
+def test_general_view_without_active_orders_still_shows_its_cards_and_the_archives():
+    at = general_app().run()
+    for name in (app.SHEET_ORDERS, app.SHEET_POLANCO):
+        del at.session_state["sheets"][name].values[2:]
+    app.read_order_values.clear()
+    for key in [key for key in at.session_state.filtered_state if key.endswith("aligners_snapshot")]:
+        del at.session_state[key]
+    at.run()
+    assert not at.exception
+    assert any("No hay pedidos activos" in item.value for item in at.info)
 
 
 def test_general_view_lists_every_sheet_and_opens_polanco_card():
@@ -225,6 +254,61 @@ def test_general_grid_saves_each_edit_in_its_own_sheet():
     assert at.session_state["grid_shown"][app.ORIGIN_COLUMN].tolist() == ["📋 Seguimiento"]
 
 
+def test_general_save_keeps_the_table_when_google_fails_before_writing():
+    at = general_app()
+    at.session_state["grid_edits"] = {
+        "🏢 Polanco|001": {"NOMBRE PACIENTE": "Beto Corregido"},
+        "📋 Seguimiento|001": {"NOMBRE PACIENTE": "Ana Corregida"},
+    }
+    at.run()
+    orders = at.session_state["sheets"][app.SHEET_ORDERS]
+    read, failures = orders.get_all_values, [api_error(503)]
+    orders.get_all_values = lambda: (_ for _ in ()).throw(failures.pop()) if failures else read()
+    at.button(key="general_aligners_save").click().run()
+    assert not at.exception
+    patients = lambda: [at.session_state["sheets"][name].values[2][4] for name in (app.SHEET_ORDERS, app.SHEET_POLANCO)]
+    message, = [item.value for item in at.error]
+    assert "001: Google Sheets no contestó" in message and "lo que capturaste sigue aquí" in message
+    assert patients() == ["Ana", "Beto"]
+    # Lo capturado sigue contado y el segundo clic lo guarda.
+    assert not at.button(key="general_aligners_save").disabled
+    at.button(key="general_aligners_save").click().run()
+    assert patients() == ["Ana Corregida", "Beto Corregido"] and not at.error
+
+
+def test_general_save_stops_when_google_fails_and_names_the_orders_of_every_sheet():
+    at = general_app()
+    at.session_state["grid_edits"] = {
+        "🏢 Polanco|001": {"NOMBRE PACIENTE": "Beto Corregido"},
+        "📋 Seguimiento|001": {"NOMBRE PACIENTE": "Ana Corregida"},
+    }
+    at.run()
+    polanco = at.session_state["sheets"][app.SHEET_POLANCO]
+    polanco.get_all_values = lambda: (_ for _ in ()).throw(api_error(503))
+    at.button(key="general_aligners_save").click().run()
+    assert at.session_state["sheets"][app.SHEET_ORDERS].values[2][4] == "Ana Corregida"
+    # Lo de Seguimiento sí quedó y la tabla se volvió a crear: no se promete que lo capturado siga ahí.
+    message, again = [item.value for item in at.error]
+    assert message.startswith("Polanco · 001: Google Sheets no contestó") and "sigue aquí" not in message
+    assert again == "Polanco · No se guardó: 001. Vuelve a capturar esos cambios."
+
+
+def test_general_notice_forgets_what_another_sheet_already_corrected():
+    at = general_app()
+    polanco = {"🏢 Polanco|001": {"NOMBRE PACIENTE": "Beto Corregido"}}
+    at.session_state["grid_edits"] = {**polanco, "📋 Seguimiento|001": {"FECHA DE RECEPCIÓN": "2026-02-31"}}
+    at.run()
+    at.button(key="general_aligners_save").click().run()
+    assert "FECHA DE RECEPCIÓN no es válida" in at.error[0].value
+    at.session_state["grid_edits"] = polanco
+    at.session_state["sheets"][app.SHEET_POLANCO].get_all_values = lambda: (_ for _ in ()).throw(api_error(503))
+    at.button(key="general_aligners_save").click().run()
+    at.run()
+    message, = [item.value for item in at.error]
+    assert "Polanco · 001: Google Sheets no contestó" in message and "FECHA" not in message
+    assert message.count("No se guardó nada") == 1
+
+
 def test_pending_general_edits_lock_filters_and_can_be_discarded():
     at = general_app()
     at.session_state["grid_edits"] = {"🏢 Polanco|001": {"NOMBRE PACIENTE": "Sin guardar"}}
@@ -233,7 +317,10 @@ def test_pending_general_edits_lock_filters_and_can_be_discarded():
     assert not at.exception
     assert at.selectbox(key="general_origin_filter").disabled
     assert at.button(key="general_refresh").disabled
+    # Quitar pestañas vuelve a montar la tabla y borraría lo editado.
+    assert at.toggle(key=app.GENERAL_HIDE_TOGGLE_KEY).disabled
     at.button(key="general_aligners_discard").click().run()
     assert not at.exception
+    assert not at.toggle(key=app.GENERAL_HIDE_TOGGLE_KEY).disabled
     assert not at.selectbox(key="general_origin_filter").disabled
     assert at.session_state["sheets"][app.SHEET_POLANCO].values[2][4] == "Beto"

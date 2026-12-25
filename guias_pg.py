@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
+import threading
 import time
 import uuid
 from datetime import date, datetime, timedelta
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
@@ -24,9 +26,13 @@ import gspread
 import pandas as pd
 import streamlit as st
 from google.oauth2.service_account import Credentials
+from google_access import google_error_kind, google_error_text, limit_client, literal_text, run_gsheets_request
 from streamlit.errors import StreamlitAPIException
-from guias_clientes import SavedAddress, build_client_directory, saved_address_label
+from guias_clientes import (SavedAddress, build_client_directory, parse_datetime_series, saved_address_labels,
+                            unique_labels)
 from guias_lectura import UPLOAD_TYPES, Lectura, combinar_lecturas, leer_archivo, leer_texto, normalizar
+from page_errors import show_load_error
+from save_guard import uninterrupted
 from user_permissions import can_edit_orders
 
 SCOPE = [
@@ -57,6 +63,7 @@ GUIDES_PENDING_LABEL = "⏳ En espera de guía"
 # Dónde se ven las solicitudes en espera: un expander dentro de Guías cargadas.
 GUIDES_PENDING_LOCATION = f"{GUIDES_TAB_LOADED} › {GUIDES_PENDING_LABEL}"
 GUIDES_REFRESH_TOKEN_KEY = "guides_refresh_token"
+GUIDES_HISTORY_TOKEN_KEY = "guides_history_token"
 
 # app_v agrega estas columnas a data_pedidos si faltan antes de registrar.
 REQUIRED_ORDER_HEADERS = [
@@ -173,25 +180,6 @@ def rerun_active_tab() -> None:
         st.rerun()
 
 
-def is_google_sheets_rate_limit_error(exc: Exception) -> bool:
-    if not isinstance(exc, gspread.exceptions.APIError):
-        return False
-    status_code = getattr(getattr(exc, "response", None), "status_code", None)
-    error_text = str(exc).upper()
-    return status_code == 429 or "RATE_LIMIT_EXCEEDED" in error_text or "RESOURCE_EXHAUSTED" in error_text
-
-
-def run_gsheets_request(operation: Callable[[], Any], *, retries: int = 3, base_delay: float = 1.0) -> Any:
-    for attempt in range(retries + 1):
-        try:
-            return operation()
-        except Exception as exc:
-            if not is_google_sheets_rate_limit_error(exc) or attempt >= retries:
-                raise
-            time.sleep(base_delay * (2 ** attempt))
-    raise RuntimeError("No se pudo completar la operación de Google Sheets.")
-
-
 # ==============================
 # Configuración y conexión
 # ==============================
@@ -230,7 +218,7 @@ def configured_credentials_info(secret_source: Any | None = None) -> dict[str, A
 
 def _get_gs_client():
     credentials = Credentials.from_service_account_info(configured_credentials_info(), scopes=SCOPE)
-    return gspread.authorize(credentials)
+    return limit_client(gspread.authorize(credentials))
 
 
 @st.cache_resource
@@ -285,7 +273,8 @@ def build_guide_request_values(
     """Arma el renglón exactamente como lo guarda app_v para ARTTD JIMENA.
 
     Las columnas de pago, crédito y casos especiales quedan vacías porque una
-    solicitud de guía no es una venta.
+    solicitud de guía no es una venta. Lo escrito a mano va como texto: Sheets
+    tomaba por fórmula una indicación como "- 2 cajas" y almacén veía #ERROR!.
     """
 
     values_by_header = {
@@ -293,14 +282,14 @@ def build_guide_request_values(
         "Hora_Registro": hora_registro,
         "Vendedor": GUIDE_VENDOR_NAME,
         "Vendedor_Registro": GUIDE_VENDOR_NAME,
-        "Cliente": cliente,
-        "RegistroCliente": cliente,
-        "Folio_Factura": folio_factura,
+        "Cliente": literal_text(cliente),
+        "RegistroCliente": literal_text(cliente),
+        "Folio_Factura": literal_text(folio_factura),
         "Tipo_Venta": "Venta TD",
         "TD_Leal_Etapa": "NO APLICA",
         "Tipo_Envio": TIPO_ENVIO_GUIA,
         "Fecha_Entrega": fecha_entrega.strftime("%Y-%m-%d"),
-        "Comentario": comentario,
+        "Comentario": literal_text(comentario),
         "Estado": ESTADO_INICIAL,
         "Aplica_Pago": "No",
         "Direccion_Guia_Retorno": direccion_guia,
@@ -370,7 +359,11 @@ def realign_appended_row(worksheet, response: Any, values: Sequence[Any]) -> Non
 
 def append_row_with_confirmation(worksheet, values: Sequence[Any], pedido_id: str, id_col_index: int,
                                  retries: int = 5, base_delay: float = 1.0) -> None:
-    """Agrega el renglón una sola vez: si el ID ya existe no lo vuelve a escribir."""
+    """Agrega el renglón una sola vez: si el ID ya existe no lo vuelve a escribir.
+
+    Si Google contestó en qué renglón lo agregó y luego no deja releer, vale esa
+    respuesta: decir que no se registró hacía capturar otra vez la solicitud.
+    """
 
     last_error: Exception | None = None
     for attempt in range(retries):
@@ -380,13 +373,19 @@ def append_row_with_confirmation(worksheet, values: Sequence[Any], pedido_id: st
             # "A1" ancla el append a la tabla que inicia en la columna A.
             response = worksheet.append_row(list(values), value_input_option="USER_ENTERED", table_range="A1")
             realign_appended_row(worksheet, response, values)
-            if pedido_id in worksheet.col_values(id_col_index + 1):
+            try:
+                written = pedido_id in worksheet.col_values(id_col_index + 1)
+            except Exception as exc:
+                if google_error_kind(exc) not in {"quota", "down"} or not appended_range_start(response):
+                    raise
+                written = True
+            if written:
                 return
             raise RuntimeError("La escritura no se confirmó")
         except Exception as exc:
             last_error = exc
             time.sleep(base_delay * (attempt + 1))
-    raise RuntimeError(f"No se pudo confirmar la escritura en Google Sheets: {last_error}")
+    raise RuntimeError(f"No se pudo confirmar la escritura en Google Sheets: {last_error}") from last_error
 
 
 def request_fingerprint(request: Mapping[str, Any]) -> str:
@@ -397,16 +396,16 @@ def submission_identity_for(request: Mapping[str, Any]) -> tuple[str, str]:
     """Reutiliza el ID si se reenvía la misma solicitud tras un error de conexión.
 
     Así un reintento no duplica el renglón cuando la primera escritura sí llegó.
+    La fecha no cuenta para reconocerla: la pone la app y cambia a medianoche. La
+    hora se renueva por si el renglón apenas se va a escribir.
     """
 
-    fingerprint = request_fingerprint(request)
+    fingerprint = request_fingerprint({key: value for key, value in request.items() if key != "fecha_entrega"})
+    pedido_id, hora_registro = build_submission_identity()
     pending = st.session_state.get("guides_pending_identity") or {}
     if pending.get("fingerprint") == fingerprint:
-        return pending["pedido_id"], pending["hora_registro"]
-    pedido_id, hora_registro = build_submission_identity()
-    st.session_state["guides_pending_identity"] = {
-        "fingerprint": fingerprint, "pedido_id": pedido_id, "hora_registro": hora_registro,
-    }
+        return pending["pedido_id"], hora_registro
+    st.session_state["guides_pending_identity"] = {"fingerprint": fingerprint, "pedido_id": pedido_id}
     return pedido_id, hora_registro
 
 
@@ -431,8 +430,34 @@ def register_guide_request(request: Mapping[str, Any]) -> tuple[str, str]:
         fecha_entrega=request["fecha_entrega"],
     )
     append_row_with_confirmation(worksheet, values, pedido_id, headers.index("ID_Pedido"))
+    # Para todas las sesiones: quien recargó mientras se registraba la ve en espera.
+    read_current_sheet.clear()
     st.session_state.pop("guides_pending_identity", None)
     return cliente, pedido_id
+
+
+@uninterrupted
+def save_guide_request(request: Mapping[str, Any], version: int) -> None:
+    """Registra la solicitud y deja listos su aviso y un formulario vacío.
+
+    Todo junto, sin que Streamlit lo corte: si la persona abre otra pestaña o vista
+    mientras se registra, al volver ve que sí quedó y no la captura otra vez.
+    """
+
+    # Si la página se vuelve a cargar a medio registro (regresó la señal), el mismo
+    # formulario se puede enviar otra vez: espera al primero y no agrega otro renglón.
+    with st.session_state.setdefault("guides_save_lock", threading.Lock()):
+        if st.session_state.get("guides_form_version", 0) != version:
+            return
+        destinatario, pedido_id = register_guide_request(request)
+        st.session_state["guides_request_success"] = (
+            f"✅ Solicitud de guía registrada para {destinatario} (ID {pedido_id})."
+        )
+        st.session_state["guides_request_celebrate"] = True
+        st.session_state.pop(autofill_note_key(version), None)
+        st.session_state["guides_form_version"] = version + 1
+        # Relee data_pedidos para que la nueva solicitud ya aparezca en En espera.
+        st.session_state[GUIDES_REFRESH_TOKEN_KEY] = time.time()
 
 
 # ==============================
@@ -455,21 +480,41 @@ def values_to_dataframe(values: Sequence[Sequence[Any]]) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=headers)
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def read_guides_sources(refresh_token: float | None = None) -> dict[str, pd.DataFrame]:
-    """Lee las hojas donde viven las solicitudes, sólo con las columnas útiles."""
+def _read_sheet(sheet_name: str) -> pd.DataFrame:
+    """Una hoja de solicitudes, sólo con las columnas útiles."""
 
+    try:
+        worksheet = get_worksheet(sheet_name)
+    except gspread.exceptions.WorksheetNotFound:
+        return pd.DataFrame()
+    df = values_to_dataframe(run_gsheets_request(worksheet.get_all_values))
+    return df[[column for column in SOURCE_COLUMNS if column in df.columns]].copy()
+
+
+# Cada hoja se guarda aparte: registrar sólo cambia data_pedidos, y el histórico es
+# mucho más grande para volver a bajarlo cada vez.
+@st.cache_data(ttl=60, show_spinner=False)
+def read_current_sheet(refresh_token: float | None = None) -> pd.DataFrame:
     _ = refresh_token
-    sources: dict[str, pd.DataFrame] = {}
-    for sheet_name in (SHEET_PEDIDOS_HISTORICOS, SHEET_PEDIDOS_OPERATIVOS):
-        try:
-            worksheet = get_worksheet(sheet_name)
-        except gspread.exceptions.WorksheetNotFound:
-            sources[sheet_name] = pd.DataFrame()
-            continue
-        df = values_to_dataframe(run_gsheets_request(worksheet.get_all_values))
-        sources[sheet_name] = df[[column for column in SOURCE_COLUMNS if column in df.columns]].copy()
-    return sources
+    return _read_sheet(SHEET_PEDIDOS_OPERATIVOS)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def read_history_sheet(refresh_token: float | None = None) -> pd.DataFrame:
+    _ = refresh_token
+    return _read_sheet(SHEET_PEDIDOS_HISTORICOS)
+
+
+def read_guides_sources(
+    refresh_tokens: tuple[float | None, float | None] = (None, None),
+) -> dict[str, pd.DataFrame]:
+    """Las hojas donde viven las solicitudes; un token distinto relee la suya."""
+
+    current_token, history_token = refresh_tokens
+    return {
+        SHEET_PEDIDOS_HISTORICOS: read_history_sheet(history_token),
+        SHEET_PEDIDOS_OPERATIVOS: read_current_sheet(current_token),
+    }
 
 
 def _with_columns(df: pd.DataFrame | None, columns: Sequence[str]) -> pd.DataFrame:
@@ -478,13 +523,6 @@ def _with_columns(df: pd.DataFrame | None, columns: Sequence[str]) -> pd.DataFra
         if column not in df.columns:
             df[column] = ""
     return df.fillna("").astype(str)
-
-
-def parse_datetime_series(series: pd.Series) -> pd.Series:
-    try:
-        return pd.to_datetime(series, errors="coerce", format="mixed")
-    except (TypeError, ValueError):
-        return pd.to_datetime(series, errors="coerce")
 
 
 def _with_request_dates(df: pd.DataFrame) -> pd.DataFrame:
@@ -518,6 +556,21 @@ def _guide_requests(sources: Mapping[str, pd.DataFrame], *, with_guide: bool) ->
     return _with_request_dates(pd.concat(frames, ignore_index=True)) if frames else None
 
 
+def split_guide_urls(cell: Any) -> list[str]:
+    """Guías de una celda de Adjuntos_Guia, en orden; la última es la vigente.
+
+    Se separa sólo donde empieza otro enlace, porque el nombre de un archivo puede
+    llevar coma, y se tolera una celda corregida a mano (saltos de línea, ";").
+    """
+
+    text = clean_cell(cell)
+    links = re.split(r"(?=https?://)", text, flags=re.IGNORECASE)
+    parts = links if len(links) > 1 else text.split(",")
+    urls = [url for url in (part.strip(" \t\r\n,;") for part in parts) if url]
+    # Un enlace repetido cuenta una vez, en su último lugar.
+    return list(dict.fromkeys(reversed(urls)))[::-1]
+
+
 def build_guides_dataset(sources: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
     """Solicitudes de guía a las que almacén ya les subió la guía en Adjuntos_Guia."""
 
@@ -525,7 +578,7 @@ def build_guides_dataset(sources: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
     if df is None:
         return pd.DataFrame(columns=GUIDE_COLUMNS)
     df["URLs_Guia"] = df["Adjuntos_Guia"]
-    df["Ultima_Guia"] = df["URLs_Guia"].map(lambda text: text.split(",")[-1].strip())
+    df["Ultima_Guia"] = df["URLs_Guia"].map(lambda text: (split_guide_urls(text) or [""])[-1])
     return df[GUIDE_COLUMNS].reset_index(drop=True)
 
 
@@ -636,6 +689,24 @@ def guide_display_label(row: pd.Series) -> str:
     requested = row["Fecha_Filtro_Referencia"]
     when = f" · {requested:%d/%m/%y}" if pd.notna(requested) else ""
     return f"📋 {row['Folio_O_ID']} – {row['Cliente']} – {row['Vendedor_Registro']}{when}"
+
+
+def guide_request_keys(guides: pd.DataFrame) -> list[str]:
+    """Identifica cada solicitud sin depender de su renglón ni del texto que se ve."""
+
+    ids = guides["ID_Pedido"].str.strip()
+    return unique_labels(ids.where(ids.ne(""), guides["Folio_O_ID"]), "::" + guides["Fuente"])
+
+
+def guide_display_labels(guides: pd.DataFrame) -> list[str]:
+    """Las que se verían iguales llevan además la hora y, si hace falta, el final del ID y la hoja."""
+
+    return unique_labels(
+        [guide_display_label(row) for _, row in guides.iterrows()],
+        guides["Hora_Registro_dt"].dt.strftime(" · %H:%M").fillna(""),
+        " · …" + guides["ID_Pedido"].str.strip().str[-6:],
+        " · " + guides["Fuente"].map(lambda source: SOURCE_LABELS.get(source, source)),
+    )
 
 
 def normalize_url(value: str) -> str:
@@ -769,14 +840,16 @@ def section_title(text: str) -> None:
     st.markdown(f'<div class="guides-section-title">{text}</div>', unsafe_allow_html=True)
 
 
-def current_refresh_token() -> float | None:
-    return st.session_state.get(GUIDES_REFRESH_TOKEN_KEY)
+def current_refresh_tokens() -> tuple[float | None, float | None]:
+    """(data_pedidos, datos_pedidos): registrar renueva la primera; Actualizar guías, las dos."""
+
+    return st.session_state.get(GUIDES_REFRESH_TOKEN_KEY), st.session_state.get(GUIDES_HISTORY_TOKEN_KEY)
 
 
 def load_guides_datasets() -> tuple[pd.DataFrame, pd.DataFrame]:
     """(solicitudes con guía cargada, solicitudes en espera del último mes) de una sola lectura."""
 
-    sources = read_guides_sources(current_refresh_token())
+    sources = read_guides_sources(current_refresh_tokens())
     return build_guides_dataset(sources), recent_guides(build_pending_dataset(sources))
 
 
@@ -965,36 +1038,44 @@ def render_autofill_note(version: int) -> None:
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def cached_client_directory(refresh_token: float | None = None) -> list[SavedAddress]:
+def cached_client_directory(
+    refresh_tokens: tuple[float | None, float | None] = (None, None),
+) -> list[SavedAddress]:
     """Se arma una vez por lectura de las hojas, no en cada clic de la pestaña."""
 
-    return build_client_directory(read_guides_sources(refresh_token))
+    return build_client_directory(read_guides_sources(refresh_tokens))
 
 
-def load_client_directory() -> list[SavedAddress]:
+def load_client_directory() -> list[SavedAddress] | None:
+    """None si no se pudo armar: sin buscador, la solicitud se captura a mano como siempre."""
+
     try:
-        return cached_client_directory(current_refresh_token())
-    except Exception:
-        return []  # sin buscador, la solicitud se captura a mano como siempre
+        return cached_client_directory(current_refresh_tokens())
+    except Exception as exc:
+        logging.getLogger("laboratorio").error("No se pudo armar la lista de clientes anteriores", exc_info=exc)
+        return None
 
 
-def render_quick_fill(version: int) -> None:
+def render_quick_fill(version: int, directory: Sequence[SavedAddress] | None) -> None:
     """Cliente anterior, texto pegado o archivo: llenan la dirección del formulario."""
 
     with st.container(border=True, key=f"guides_quick_fill_{version}"):
-        _render_quick_fill_tools(version)
+        _render_quick_fill_tools(version, directory)
 
 
-def _render_quick_fill_tools(version: int) -> None:
+def _render_quick_fill_tools(version: int, directory: Sequence[SavedAddress] | None) -> None:
     section_title("⚡ Llenado rápido de la dirección")
     st.caption("Busca a un cliente al que ya se le envió, pega los datos tal como te los mandaron o sube "
                "la factura o una captura. Después revisa el formulario y registra.")
-    directory = load_client_directory()
-    if directory:
+    if directory is None:
+        st.caption("🔎 No se pudo leer la lista de clientes anteriores. Mientras tanto pega los datos, "
+                   "sube un archivo o captura la dirección a mano.")
+    elif directory:
         entries = {entry.key: entry for entry in directory}
+        labels = dict(zip(entries, saved_address_labels(list(entries.values()))))
         st.selectbox(
             "🔎 Cliente anterior", list(entries), index=None, key=saved_client_key(version),
-            format_func=lambda key: saved_address_label(entries[key]),
+            format_func=labels.__getitem__,
             placeholder="Escribe el nombre del doctor o destinatario…",
             on_change=on_saved_client_selected, args=(version, entries),
             help="Clientes con solicitudes de guía o ventas con guía registradas. Cada solicitud que "
@@ -1024,8 +1105,11 @@ def _render_quick_fill_tools(version: int) -> None:
     render_autofill_note(version)
 
 
-def render_request_tab(current_user: str = "Admin") -> None:
-    """Formulario de solicitud de guía DHL a nombre de ARTTD JIMENA."""
+def render_request_tab(current_user: str = "Admin", lists_error: Exception | None = None) -> None:
+    """Formulario de solicitud de guía DHL a nombre de ARTTD JIMENA.
+
+    ``lists_error`` es la falla al leer las listas: se avisa, pero no impide registrar.
+    """
 
     if not can_edit_orders(current_user):
         st.info("Tu acceso a Guías es de sólo lectura.")
@@ -1036,12 +1120,19 @@ def render_request_tab(current_user: str = "Admin") -> None:
         f"Puedes seguirla en {GUIDES_TAB_LOADED}: queda en «{GUIDES_PENDING_LABEL}» hasta que "
         "almacén suba la guía."
     )
-    render_request_feedback()
+    # En un contenedor fijo: al aparecer o quitarse, los avisos no mueven el formulario.
+    with st.container():
+        render_request_feedback()
+        if lists_error is not None:
+            st.warning(" ".join(filter(None, (
+                "⚠️ No se pudieron leer las listas de solicitudes.", google_error_text(lists_error),
+                "Lo que escribiste sigue aquí; puedes registrar la solicitud sin esperarlas."))))
     version = st.session_state.get("guides_form_version", 0)
     today = app_today()
     # País vive en session_state (no en value=) para que el llenado rápido lo cambie sin aviso.
     st.session_state.setdefault(form_key("pais", version), DEFAULT_COUNTRY)
-    render_quick_fill(version)
+    # Si las listas ya fallaron no se piden otra vez: sólo alargaría la espera.
+    render_quick_fill(version, load_client_directory() if lists_error is None else None)
 
     def field(label: str, key: str, *, area: bool = False, container=st, **kwargs) -> str:
         widget = container.text_area if area else container.text_input
@@ -1091,20 +1182,14 @@ def render_request_tab(current_user: str = "Admin") -> None:
     request = {"folio_factura": folio, "comentario": comentario, "direccion": address, "fecha_entrega": today}
     try:
         with st.spinner("Registrando la solicitud de guía..."):
-            destinatario, pedido_id = register_guide_request(request)
+            save_guide_request(request, version)
     except Exception as exc:
-        st.error(f"❌ No se pudo registrar la solicitud de guía.\n\n🔍 Detalle: {exc}")
-        st.info("Si fue un error de conexión, vuelve a presionar Registrar solicitud de guía: "
-                "la misma solicitud no se duplica.")
+        logging.getLogger("laboratorio").error("No se pudo registrar la solicitud de guía", exc_info=exc)
+        st.error("❌ No se pudo confirmar que la solicitud de guía quedó registrada.\n\n"
+                 f"🔍 {google_error_text(exc) or f'Detalle: {exc}'}")
+        st.info("Lo que escribiste sigue aquí. Vuelve a presionar Registrar solicitud de guía sin "
+                "cambiar los datos: si ya había quedado registrada, no se duplica.")
         return
-    st.session_state["guides_request_success"] = (
-        f"✅ Solicitud de guía registrada para {destinatario} (ID {pedido_id})."
-    )
-    st.session_state["guides_request_celebrate"] = True
-    st.session_state.pop(autofill_note_key(version), None)
-    st.session_state["guides_form_version"] = version + 1
-    # Relee las hojas para que la nueva solicitud ya aparezca en En espera.
-    st.session_state[GUIDES_REFRESH_TOKEN_KEY] = time.time()
     rerun_active_tab()
 
 
@@ -1113,8 +1198,9 @@ def refresh_guides() -> None:
     if time.time() - last < GUIDES_REFRESH_COOLDOWN_SECONDS:
         st.session_state["guides_refresh_wait"] = True
         return
-    st.session_state["guides_last_refresh"] = time.time()
-    st.session_state[GUIDES_REFRESH_TOKEN_KEY] = time.time()
+    now = time.time()
+    st.session_state["guides_last_refresh"] = now
+    st.session_state[GUIDES_REFRESH_TOKEN_KEY] = st.session_state[GUIDES_HISTORY_TOKEN_KEY] = now
 
 
 def render_tab_guides_notice(guides: pd.DataFrame) -> None:
@@ -1141,15 +1227,23 @@ def render_tab_guides_notice(guides: pd.DataFrame) -> None:
 
 
 def render_guide_link(row: pd.Series) -> None:
-    """Botón a la última guía cargada, como app_v."""
+    """Botón a la última guía cargada, como app_v; si hay más, todas en un expander."""
 
     section_title("📎 Guía cargada")
-    url = clean_cell(row.get("Ultima_Guia", ""))
-    if not url:
+    urls = split_guide_urls(row.get("URLs_Guia", ""))
+    if not urls:
         st.warning("⚠️ No se encontró una URL válida para la guía.")
         return
-    st.link_button(f"📄 {file_name_from_url(url)}", guide_browser_url(url),
-                   key=f"guides_link_{hashlib.sha256(url.encode()).hexdigest()[:10]}")
+
+    def link(url: str, number: str = "") -> None:
+        st.link_button(f"📄 {number}{file_name_from_url(url)}", guide_browser_url(url),
+                       key=f"guides_link_{number}{hashlib.sha256(url.encode()).hexdigest()[:10]}")
+
+    link(urls[-1])
+    if len(urls) > 1:
+        with st.expander(f"Ver todas las guías ({len(urls)})"):
+            for position, url in enumerate(urls, start=1):
+                link(url, f"{position}. ")
 
 
 def render_refresh_toolbar() -> None:
@@ -1243,49 +1337,66 @@ def render_loaded_tab(dataset: pd.DataFrame, pending: pd.DataFrame) -> None:
     date_mode = "range" if use_range else ("7d" if last_7 else "day")
     guides = apply_guides_filters(guides, vendor=vendor, date_mode=date_mode, start=start, end=end,
                                   day=day, today=today).reset_index(drop=True)
-    guides["display_label"] = guides.apply(guide_display_label, axis=1)
+    requests = guide_request_keys(guides)
 
     table = guides.assign(Fecha=guides["Fecha_Filtro_Referencia"].dt.strftime("%d/%m/%y").fillna(""))
     table["Fuente"] = table["Fuente"].map(lambda source: SOURCE_LABELS.get(source, source))
     table = table[list(TABLE_COLUMNS)].rename(columns=TABLE_COLUMNS)
-    event = st.dataframe(table, width="stretch", hide_index=True, key="guides_table",
+    # La tabla recuerda el número de renglón, no la solicitud: cuando la lista cambia
+    # empieza sin marca, para no abrir la guía de quien quedó en ese lugar.
+    list_id = hashlib.sha256("\n".join(requests).encode("utf-8")).hexdigest()[:10]
+    event = st.dataframe(table, width="stretch", hide_index=True, key=f"guides_table_{list_id}",
                          on_select="rerun", selection_mode="single-row")
     selected_rows = event.selection.rows
-    if selected_rows and 0 <= selected_rows[0] < len(guides):
-        label = guides.iloc[selected_rows[0]]["display_label"]
-        # Sólo sincroniza al cambiar de fila para que el selector se pueda mover después.
-        if st.session_state.get("guides_last_table_row") != label:
-            st.session_state["guides_selected_order"] = label
-            st.session_state["guides_last_table_row"] = label
+    marked = requests[selected_rows[0]] if selected_rows and 0 <= selected_rows[0] < len(requests) else None
+    # Sólo sincroniza al cambiar de fila para que el selector se pueda mover después.
+    if st.session_state.get("guides_last_table_row") != marked:
+        st.session_state["guides_last_table_row"] = marked
+        if marked is not None:
+            st.session_state["guides_selected_order"] = marked
 
     section_title("📥 Selecciona una solicitud para abrir su guía")
-    options = guides["display_label"].tolist()
-    if not options:
+    if not requests:
         st.info("No hay solicitudes con los filtros seleccionados.")
         return
-    if st.session_state.get("guides_selected_order") not in options:
-        st.session_state["guides_selected_order"] = options[0]
-    selected = st.selectbox("📋 Solicitud", options, key="guides_selected_order")
-    render_guide_link(guides[guides["display_label"] == selected].iloc[0])
+    # Se vuelve a escribir siempre: el navegador devuelve el texto de la opción, y ese
+    # texto cambia cuando llega otra solicitud que se vería igual.
+    current = st.session_state.get("guides_selected_order")
+    st.session_state["guides_selected_order"] = current if current in requests else requests[0]
+    labels = dict(zip(requests, guide_display_labels(guides)))
+    selected = st.selectbox("📋 Solicitud", requests, key="guides_selected_order", format_func=labels.__getitem__)
+    render_guide_link(guides.iloc[requests.index(selected)])
 
 
 @st.fragment(key="lab_guides_tab_content")
 def render_guides_tabs(current_user: str) -> None:
-    """Ejecuta únicamente la pestaña visible, como las demás vistas del laboratorio."""
+    """El formulario se dibuja siempre; Guías cargadas, sólo mientras está abierta.
 
-    dataset, pending = load_guides_datasets()
-    render_guides_notice(dataset, pending)
+    Streamlit olvida los campos que no se dibujan y no atiende su botón: ni asomarse
+    a la otra pestaña ni una falla al leer las listas deben quitar el formulario.
+    """
+
+    lists_error = None
+    try:
+        dataset, pending = load_guides_datasets()
+    except Exception as exc:
+        lists_error = exc
+        logging.getLogger("laboratorio").error("No se pudieron leer las listas de guías", exc_info=exc)
+    with st.container():
+        if lists_error is None:
+            render_guides_notice(dataset, pending)
     labels = GUIDES_TAB_LABELS if can_edit_orders(current_user) else [GUIDES_TAB_LOADED]
     tabs = st.tabs(labels, key=f"guides_primary_tabs_{current_user}", on_change="rerun")
     for label, tab in zip(labels, tabs):
-        if not tab.open:
-            continue
         with tab:
             if label == GUIDES_TAB_REQUEST:
-                render_request_tab(current_user)
+                render_request_tab(current_user, lists_error)
+            elif not tab.open:
+                continue
+            elif lists_error is not None:
+                show_load_error(lists_error, "la lista de guías", source="el Excel de ventas (data_pedidos)")
             else:
                 render_loaded_tab(dataset, pending)
-        break
 
 
 def render_embedded_workspace(current_user: str) -> None:

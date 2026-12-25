@@ -5,3 +5,7 @@ backgroundColor = "#F1EEFA"
 secondaryBackgroundColor = "#E2D8F3"
 textColor = "#332444"
 font = "sans serif"
+
+[server]
+# La tabla de pedidos viaja comprimida: varias veces menos datos con la señal del celular.
+enableWebsocketCompression = true

@@ -34,7 +34,7 @@ class WorkbenchDateEditor {
         const note = document.createElement("small");
         note.textContent = this.original && !originalIso
             ? "Valor anterior: " + this.original + ". Se conserva hasta que elijas una fecha."
-            : "Hora de Ciudad de México · Después pulsa Guardar cambios.";
+            : "Hora de Ciudad de México · Pulsa Aplicar y después Guardar cambios.";
         this.gui.appendChild(note);
         const actions = document.createElement("div");
         actions.className = "lab-date-actions";

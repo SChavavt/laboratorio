@@ -30,6 +30,8 @@ def test_payload_de_app_v_y_de_esta_vista_se_lee_de_regreso():
     assert parse_address_payload(payload(interior="3B", referencias="Portón negro")) == {
         key: value for key, value in {**HILDA, "interior": "3B", "referencias": "Portón negro"}.items() if value
     }
+    varios = parse_address_payload(payload(referencias="Casa azul\nPortón: el del fondo"))
+    assert varios["referencias"] == "Casa azul\nPortón: el del fondo"
     # Dirección escrita a mano (antes de los campos DHL): se interpreta como texto.
     libre = parse_address_payload("Calle Morelos 45, Col. Centro, C.P. 64000, Monterrey, NL. Tel 8123456789")
     assert (libre["calle_numero"], libre["codigo_postal"], libre["telefono"]) == (
@@ -69,6 +71,15 @@ def test_directorio_junta_envios_repetidos_y_limita_direcciones_por_cliente():
         "HILDA TORRE MARTINEZ — Av. México 2000 · Guadalajara, Jalisco — cliente CLÍNICA DENTAL SUR"
         " — último envío 01/10/26"
     )
+
+
+def test_una_hora_con_zona_no_quita_a_los_clientes_guardados():
+    directory = build_client_directory({"data_pedidos": pd.DataFrame([
+        row("PED-1", "2026-10-02T03:00:00Z", payload()),
+        row("PED-2", "2026-10-02 09:00:00", payload(nombre="Pedro Luna")),
+        row("PED-3", "#REF!", payload(nombre="Sin Fecha")),
+    ])})
+    assert [entry.last_used for entry in directory] == [datetime(2026, 10, 2, 9), datetime(2026, 10, 1, 21), None]
 
 
 def test_sin_columna_de_direccion_no_hay_directorio():

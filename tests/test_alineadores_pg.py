@@ -124,6 +124,26 @@ def log(identifier="001", status="REVISIÓN DE ARCHIVOS", hours=2, maximum="24",
     }
 
 
+@pytest.mark.parametrize("start,configured,maximum,expected", [
+    # El sábado y domingo cuentan desde el lunes a las 00:00.
+    (datetime(2026, 12, 26, 15), "<5 hrs", "5", "2026-12-28 05:00:00"),
+    (datetime(2026, 12, 27, 9), "<2 dias", "48", "2026-12-30 00:00:00"),
+    (datetime(2026, 12, 26, 15), "<5 dias", "120", "2027-01-02 00:00:00"),
+    (datetime(2026, 12, 25, 20), "<1,5 dias", "36", "2026-12-29 08:00:00"),
+])
+def test_shown_limit_is_the_moment_the_light_turns_red(definitions, start, configured, maximum, expected):
+    moment = datetime.strptime(expected, "%Y-%m-%d %H:%M:%S")
+    assert app.add_business_time(start, configured) == (expected[:10], expected[11:])
+    # Un límite guardado antes del arreglo (lunes a la hora del sábado) tampoco engaña.
+    stored = {"FECHA_INICIO": start.strftime("%Y-%m-%d"), "HORA_INICIO": start.strftime("%H:%M:%S"),
+              "FECHA_LIMITE": expected[:10], "HORA_LIMITE": "23:59:59" if start.weekday() > 4 else expected[11:]}
+    for now, red in ((moment - timedelta(minutes=1), False), (moment, True)):
+        row = app.build_tracking_table(pd.DataFrame([order()]), pd.DataFrame([log(maximum=maximum, **stored)]),
+                                       definitions, now=now).iloc[0]
+        assert (row["SEMÁFORO"] == "🔴 Atrasado") is red
+        assert row["LÍMITE ETAPA"] == expected
+
+
 def test_process_matrix_separates_optional_pauses_from_normal_flow(definitions):
     conventional = definitions["CONVENCIONAL"]
     assert conventional.normal_statuses == (
@@ -1048,6 +1068,7 @@ def test_save_accepts_manual_jump_and_logs_it(definitions, monkeypatch):
     monkeypatch.setattr(app, "update_order_row", lambda identifier, delta, **kwargs:
                         writes.append((identifier, delta)) or {"success": True, "error": ""})
     monkeypatch.setattr(app, "register_status_change", lambda **kwargs: logs.append(kwargs))
+    monkeypatch.setattr(app, "read_times_log", lambda: [app.TIMES_HEADERS])
     monkeypatch.setattr(app, "clear_sheet_data_cache", lambda: None)
     monkeypatch.setattr(app, "reset_workbench", lambda: None)
     source = pd.DataFrame([order()])

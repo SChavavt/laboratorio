@@ -1,15 +1,16 @@
 class WorkbenchApparatusEditor {
     init(params) {
         this.params = params;
-        this.catalog = params.context.apparatusOptions || [];
         this.originalValue = params.value || "";
+        this.changed = false;
         const selectedNames = String(this.originalValue)
             .split(/\s*\+\s*/)
             .map(value => value.trim())
             .filter(Boolean);
-        this.selected = new Set(
-            this.catalog.filter(option => selectedNames.includes(option))
-        );
+        // Un aparato que el pedido ya tenía y no está en el catálogo se ve marcado y
+        // se conserva mientras la persona no lo desmarque.
+        this.catalog = [...new Set([...(params.context.apparatusOptions || []), ...selectedNames])];
+        this.selected = new Set(selectedNames);
         this.value = this.canonicalValue();
 
         this.gui = document.createElement("div");
@@ -48,6 +49,7 @@ class WorkbenchApparatusEditor {
                 event.preventDefault();
                 if (this.selected.has(option)) this.selected.delete(option);
                 else this.selected.add(option);
+                this.changed = true;
                 this.value = this.canonicalValue();
                 this.refresh();
             });
@@ -96,5 +98,5 @@ class WorkbenchApparatusEditor {
     getGui() { return this.gui; }
     afterGuiAttached() { this.options[0]?.focus({preventScroll: true}); }
     isPopup() { return true; }
-    getValue() { return this.value || this.originalValue; }
+    getValue() { return (this.changed && this.value) || this.originalValue; }
 }

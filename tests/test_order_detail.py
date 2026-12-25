@@ -137,6 +137,15 @@ def test_sheet_catalog_allows_new_option_and_rejects_arbitrary_value(monkeypatch
     assert lab.validate_workbench_changes(source, source, [('001', {'SERVICIO': 'INVALIDO'})], 'Jime', select_catalog=catalog)
 
 
+def test_an_unlisted_apparatus_already_in_the_order_does_not_block_choosing_another():
+    source = pd.DataFrame([{lab.ID_COLUMN: '001', lab.APARATO_COLUMN: 'LEONE + APARATO ESPECIAL',
+                            lab.STATUS_COLUMN: 'REVISIÓN DE ARCHIVOS'}])
+    check = lambda value: lab.validate_workbench_changes(source, source, [('001', {lab.APARATO_COLUMN: value})], 'Jime')
+    assert check('MSE + LEONE + APARATO ESPECIAL') == []
+    assert 'aparato válido' in check('LEONE + OTRO ESCRITO A MANO')[0]
+    assert 'aparato válido' in check('')[0]
+
+
 def button(at, label):
     return next(item for item in at.button if item.label == label)
 
@@ -215,6 +224,15 @@ def test_form_saves_only_selected_id_and_changed_fields_then_stays_open():
     assert not at.text_input(key='workbench_search').disabled
 
 
+def test_refresh_button_opens_the_sheet_tabs_again(monkeypatch):
+    """Si alguien reemplazó la pestaña en Google Sheets, el botón deja de usar la vieja."""
+    at, released = apparatus_app(), []
+    monkeypatch.setattr(lab, 'forget_worksheets', lambda: released.append(True), raising=False)
+    button(at, 'Actualizar datos').click().run()
+    assert not at.exception
+    assert released == [True]
+
+
 @pytest.mark.parametrize('user', ['Admin', 'Jime', 'Lesly'])
 def test_status_choices_follow_saved_stage_until_next_save(user):
     at = apparatus_app()
@@ -283,6 +301,7 @@ with patch.multiple(app,
     clear_sheet_data_cache=lambda: None,
     update_row_by_columna_1=update,
     register_status_change=lambda **kwargs: st.session_state['logs'].append(kwargs),
+    read_tiempos_values=lambda: [],
 ):
     app.main()
 '''
@@ -336,10 +355,7 @@ def test_manual_stage_does_not_save_over_pending_archive_edits(monkeypatch, arch
     field(at, 'STATUS').select(detail.MORE_STAGES).run()
     next(item for item in at.selectbox if item.label == 'Etapa del flujo').select('ORDEN RECIBIDA').run()
     assert not button(at, '💾 Guardar este pedido').disabled
-    if archive == 'sent':
-        monkeypatch.setattr(lab, 'workbench_sent_pending_count', lambda: 1)
-    else:
-        at.session_state['workbench_paused_pending'] = True
+    monkeypatch.setattr(lab, f'workbench_{archive}_pending_count', lambda: 1)
     at.run()
     assert not at.exception
     assert button(at, '💾 Guardar este pedido').disabled
@@ -422,10 +438,7 @@ def test_grid_manual_change_waits_for_archive_edits(monkeypatch, archive):
     key = at.session_state['workbench_editor_key']
     at.session_state[key] = {'editedRows': [{'Columna 1': '001', 'STATUS': 'ORDEN RECIBIDA',
                                            '__manualStageTarget': 'ORDEN RECIBIDA'}], 'selectedIds': ['001']}
-    if archive == 'sent':
-        monkeypatch.setattr(lab, 'workbench_sent_pending_count', lambda: 1)
-    else:
-        at.session_state['workbench_paused_pending'] = True
+    monkeypatch.setattr(lab, f'workbench_{archive}_pending_count', lambda: 1)
     at.run()
     assert not at.exception
     assert button(at, 'Guardar cambios').disabled
@@ -451,6 +464,20 @@ def test_draft_survives_uncheck_and_failed_save_and_can_be_discarded():
     assert not at.exception
     assert not at.text_input(key='workbench_search').disabled
     assert at.session_state['demo_rows'][1]['VENDEDOR'] == 'JIMENA'
+
+
+def test_what_was_typed_while_the_card_was_saving_is_still_pending(monkeypatch):
+    state = {'order_detail_drafts_demo': {
+        '001': {'baseline': {'VENDEDOR': 'JIMENA', 'NOMBRE PACIENTE': 'Ana'}, 'changes': {'VENDEDOR': 'MICHELLE'}},
+        '002': {'baseline': {'VENDEDOR': 'JIMENA'}, 'changes': {}}}}
+    monkeypatch.setattr(detail.st, 'session_state', state)
+    detail.keep_unsaved('demo', '001', {'VENDEDOR': 'MICHELLE'})
+    assert detail.pending_count('demo') == 0
+    # El borrador sigue ahí para anotar lo que el navegador entrega en la corrida siguiente.
+    draft = state['order_detail_drafts_demo']['001']
+    assert draft == {'baseline': {'VENDEDOR': 'MICHELLE', 'NOMBRE PACIENTE': 'Ana'}, 'changes': {}}
+    draft['changes']['NOMBRE PACIENTE'] = 'Beto'
+    assert detail.pending_count('demo') == 1
 
 
 def test_card_shows_stage_and_signal_once_without_fixed_texts():
@@ -688,6 +715,63 @@ def test_equal_folios_have_isolated_drafts_between_areas(monkeypatch):
     detail.clear_drafts('polanco_aligners')
     assert detail.pending_count('apparatus') == detail.pending_count('aligners') == 1
     assert detail.pending_count('polanco_aligners') == 0
+
+
+RESTORED = """
+import sys
+sys.path.insert(0, {root!r})
+import streamlit as st
+import pandas as pd
+import order_detail as detail
+import lab_pg as app
+row = pd.Series({{'id': '001', 'NOMBRE DOCTOR': 'Doctora', 'VENDEDOR': 'JIME', 'TRATAMIENTO': 'MSE',
+                 'FECHA PAGO': '', 'FECHA CITA': '2 septiembre 2026 09:15', 'DETALLE COMENTARIOS': 'Nota'}})
+result = detail.render_editor(row, namespace='demo', id_column='id', columns=list(row.index[1:]),
+    catalog={{'VENDEDOR': ['JIME', 'MICHELLE'], 'TRATAMIENTO': ['MSE', 'TIGER']}}, labels={{}}, palettes={{}},
+    option_label=lambda column, value: value, equivalent=app.values_equivalent_for_column,
+    multiple=('TRATAMIENTO',), datetime_columns=('FECHA CITA',),
+    parse_date=app.parse_simple_date, format_date=app.format_sheet_date,
+    parse_datetime=app.parse_spanish_datetime, format_datetime=app.format_sheet_datetime, now=app.app_now)
+if result:
+    st.session_state['saved'] = result
+"""
+
+
+@pytest.mark.parametrize('column,suffix,typed,saved', [
+    ('NOMBRE DOCTOR', '', 'Doctora corregida', 'Doctora corregida'),
+    ('DETALLE COMENTARIOS', '', 'Nota nueva', 'Nota nueva'),
+    ('VENDEDOR', '', 'MICHELLE', 'MICHELLE'),
+    ('TRATAMIENTO', '', ['MSE', 'TIGER'], 'MSE, TIGER'),
+    ('FECHA PAGO', '', date(2026, 9, 1), lab.format_sheet_date(date(2026, 9, 1))),
+    ('FECHA CITA', '_date', date(2026, 9, 1), lab.format_sheet_datetime(datetime(2026, 9, 1, 9, 15))),
+])
+def test_what_the_browser_restores_after_a_restart_can_be_saved(column, suffix, typed, saved):
+    """El navegador devuelve lo escrito a una sesión nueva sin avisar que cambió."""
+    at = AppTest.from_string(RESTORED.format(root=ROOT)).run()
+    assert not at.exception and button(at, '💾 Guardar este pedido').disabled
+    key = next(item.key for kind in ('text_input', 'text_area', 'selectbox', 'multiselect', 'date_input')
+               for item in at.get(kind) if item.key.endswith(f'_{column}{suffix}'))
+    at.session_state[key] = typed
+    at.run()
+    assert not at.exception
+    assert not button(at, '💾 Guardar este pedido').disabled
+    button(at, '💾 Guardar este pedido').click().run()
+    assert at.session_state['saved'][1] == {column: saved}
+
+
+def test_disabled_save_explains_how_to_finish_typing():
+    at = AppTest.from_string(RESTORED.format(root=ROOT)).run()
+    assert any('pulsa Enter o toca fuera del cuadro' in item.value for item in at.caption)
+
+
+def test_client_name_is_shown_as_written_in_the_card_title():
+    at = AppTest.from_string(f"""
+import sys
+sys.path.insert(0, {ROOT!r})
+import order_detail as detail
+detail.render_header('demo', detail.order_title({{'NOMBRE DOCTOR': 'Ana *VIP* [sucursal_2] $5'}}), [])
+""").run()
+    assert at.subheader[0].value == r'Pedido · Ana \*VIP\* \[sucursal\_2\] \$5'
 
 
 def test_compact_selection_opens_last_checked_order_and_retains_manual_choice():

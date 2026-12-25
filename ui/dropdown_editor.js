@@ -9,8 +9,10 @@ class DropdownEditor {
             ? [exact || valueText] : SPLIT_DROPDOWN_VALUES(valueText, this.spec.values);
         this.values = [...new Set([...this.spec.values, ...parts])];
         this.selected = new Set(parts);
+        this.untouched = parts.join(', ');
         this.gui = document.createElement('div');
         this.gui.className = 'lab-dropdown-editor';
+        this.gui.tabIndex = -1;
         const title = document.createElement('strong');
         title.textContent = this.spec.multiple ? 'Elige una o varias opciones' : 'Elige una opción';
         this.gui.appendChild(title);
@@ -51,14 +53,19 @@ class DropdownEditor {
             button.textContent = (this.selected.has(value) ? '✓ ' : '') + (this.spec.labels[value] || value);
             button.addEventListener('click', () => {
                 if (!this.spec.multiple) { this.selected = new Set([value]); this.params.stopEditing(); }
-                else { this.selected.has(value) ? this.selected.delete(value) : this.selected.add(value); this.renderOptions(); }
+                else { this.selected.has(value) ? this.selected.delete(value) : this.selected.add(value); this.renderOptions();
+                    this.gui.focus(); }  // El botón pulsado se redibujó: sin foco, Escape y Enter no llegaban.
             });
             this.list.appendChild(button);
         });
     }
     getGui() { return this.gui; }
     afterGuiAttached() { this.search.focus(); }
-    getValue() { return this.cancelled ? this.original : [...this.selected].join(', '); }
+    getValue() {
+        const value = [...this.selected].join(', ');
+        // Abrir la lista sin elegir nada no cambia cómo estaba escrito en la hoja.
+        return this.cancelled || value === this.untouched ? this.original : value;
+    }
     isCancelAfterEnd() { return !!this.cancelled; }
     isPopup() { return true; }
 }

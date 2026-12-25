@@ -21,6 +21,7 @@ de registrar.
 """
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import unicodedata
@@ -142,6 +143,13 @@ _TELEFONO_COSTA_RICA = re.compile(r"(?<!\d)([2-8](?:[ ()\-.]*\d){7})(?![ ()\-.]*
 _TELEFONO_FACTURA = r"\(?\+?\d[\d() .\-]*\d"
 _COLONIA = re.compile(r"\b(fraccionamiento|fracc\.?|colonia|col\.?)(?!\w)\s*[:.]?\s*", re.IGNORECASE)
 _HORA = re.compile(r"\s*\d{1,2}:\d{2}\s*(?:[ap]\.?\s*m\.?|[ap]m)?\s*[✓✔]*$", re.IGNORECASE)
+# Al copiar varios mensajes, WhatsApp antepone "[10:33 a.m., 24/12/2026] Ana: " (en iPhone la
+# fecha va primero, con segundos y una marca invisible). Se exigen corchete, hora y fecha.
+_HORA_WHATSAPP = r"\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]\.?\s*m\.?)?"
+_FECHA_WHATSAPP = r"\d{1,2}[/.-]\d{1,2}(?:[/.-]\d{2,4})?"
+_PREFIJO_WHATSAPP = re.compile(
+    rf"^[\s\u200e\u200f]*\[(?:{_HORA_WHATSAPP},?\s+{_FECHA_WHATSAPP}|{_FECHA_WHATSAPP},?\s+{_HORA_WHATSAPP})\]"
+    r"[^:]{1,60}:[\s\u200e\u200f]*", re.IGNORECASE)
 _CORREO = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}")
 
 
@@ -460,7 +468,7 @@ def _etiqueta(linea: str) -> tuple[str, str | None] | None:
 def _lineas(texto: str) -> list[str]:
     limpias = []
     for linea in unicodedata.normalize("NFC", str(texto or "")).replace("\t", " ").splitlines():
-        linea = _limpiar(_HORA.sub("", linea))
+        linea = _limpiar(_HORA.sub("", _PREFIJO_WHATSAPP.sub("", linea)))
         if linea and normalizar(linea) not in _RENGLONES_IGNORADOS:
             limpias.append(linea)
     return limpias
@@ -505,7 +513,7 @@ def _parece_nombre(linea: str) -> bool:
         return False
     if re.search(
         r"\b(?:hola|gracias|buenos?|buenas?|saludos|telefono|celular|direccion|calle|avenida|colonia"
-        r"|fraccionamiento|guia|envio|paqueteria|favor)\b",
+        r"|col|fraccionamiento|fracc|guia|envio|paqueteria|favor)\b",
         normalizar(linea),
     ):
         return False
@@ -812,6 +820,8 @@ def _ocr(imagen) -> str:
     resultado = subprocess.run(
         ["tesseract", "stdin", "stdout", "-l", _idioma_ocr(), "--psm", "6"],
         input=preparado.getvalue(), capture_output=True, timeout=30, check=True,
+        # Con varios hilos, tesseract se atora cuando el servidor está ocupado.
+        env={**os.environ, "OMP_THREAD_LIMIT": "1"},
     )
     return resultado.stdout.decode("utf-8", errors="replace")
 

@@ -7,7 +7,8 @@ import pandas as pd
 from st_aggrid import AgGrid, JsCode
 
 from workbench_grid import GRID_CSS, date_editor
-from grid_interactions import COLLECT_ROWS, configure_selection, response_frame
+from grid_interactions import (COLLECT_ROWS, LONG_TEXT_EDITOR, PIN_WHAT_FITS, RESTORED_EVENT, SCROLL_BACK,
+                               configure_selection, response_frame, warn_lost)
 
 
 @lru_cache(maxsize=1)
@@ -213,6 +214,8 @@ def build_aligners_grid_options(
                     "timeZone": time_zone,
                 },
             )
+        elif can_edit and "COMENTARIO" in column:
+            config.update(LONG_TEXT_EDITOR)
 
         if can_edit and column == "STATUS":
             config["cellClass"] = JsCode(
@@ -281,6 +284,9 @@ def build_aligners_grid_options(
             "filter": False,
             "cellDataType": False,
         },
+        "onGridReady": JsCode(f"function(params) {{ {SCROLL_BACK}(params); }}"),
+        "onGridSizeChanged": PIN_WHAT_FITS,
+        "onColumnResized": PIN_WHAT_FITS,
         "rowHeight": 36,
         "headerHeight": 42,
         "animateRows": False,
@@ -307,7 +313,7 @@ def build_aligners_grid_options(
 def render_aligners_grid(
     grid: pd.DataFrame, options: dict, key: str, id_column: str = "No. Orden"
 ) -> pd.DataFrame:
-    configure_selection(options, grid, id_column)
+    configure_selection(options, grid, id_column, key)
     response = AgGrid(
         grid.copy(),
         gridOptions=options,
@@ -315,7 +321,7 @@ def render_aligners_grid(
         height=min(680, max(270, 36 * (len(grid) + 1) + 24)),
         data_return_mode="CUSTOM",
         custom_jscode_for_grid_return=COLLECT_ROWS,
-        update_on=["cellValueChanged"],
+        update_on=["cellValueChanged", RESTORED_EVENT],
         allow_unsafe_jscode=True,
         enable_enterprise_modules=False,
         server_sync_strategy="client_wins",
@@ -323,4 +329,6 @@ def render_aligners_grid(
         custom_css=GRID_CSS,
         show_toolbar=False,
     )
-    return response_frame(grid, response, id_column)
+    edited = response_frame(grid, response, id_column)
+    warn_lost(edited.attrs.get("lost"))
+    return edited

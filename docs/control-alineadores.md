@@ -121,7 +121,9 @@ Los detalles de persistencia y el alcance de los guardados se describen en
   "Reactivado desde el histórico de Enviados.".
 - Mientras haya etapas elegidas sin guardar en Enviados o Caso en pausa no se
   puede refrescar, cambiar de pestaña ni guardar la tabla principal; lo mismo
-  al revés. En Seguimiento General también se protegen las otras hojas.
+  al revés. En Seguimiento General también se protegen las otras hojas. El
+  selector de vista, la campana de Forms y **Cerrar sesión** hacen la misma
+  revisión: la app se queda donde estaba y avisa qué falta guardar.
 
 ## Ficha del pedido
 
@@ -146,7 +148,8 @@ sus facturas y los enlaces existentes de sus columnas de archivos.
 **Abrir PDF** y **Descargar PDF** usan enlaces temporales; **Actualizar facturas**
 renueva la lista y esos enlaces. Desde el mismo resultado se pueden añadir
 facturas a órdenes archivadas. Los folios duplicados dentro de una hoja requieren
-corregir la hoja antes de consultar o adjuntar sus facturas.
+corregir la hoja antes de consultar o adjuntar sus facturas. Si a una hoja le
+cambiaron el nombre, la búsqueda lo dice y sigue con las otras.
 
 La configuración AWS y los permisos del prefijo `facturas/` se describen en
 [Facturas PDF y buscador de casos](tabla-unificada.md#facturas-pdf-y-buscador-de-casos).
@@ -201,7 +204,7 @@ activa de Seguimiento.
 - **Antigüedad:** días hábiles (lunes a viernes) desde `FECHA DE RECEPCIÓN`; si la
   celda está vacía se usa el primer registro del pedido en la bitácora.
 - Se actualiza solo cada 60 s (las lecturas de Sheets se comparten 30 s entre
-  todas las sesiones). Si Sheets falla, conserva la última lectura y lo avisa.
+  todas las sesiones, y todas sus hojas se piden en una sola lectura). Si Sheets falla, conserva la última lectura y lo avisa.
   **Actualizar** fuerza una lectura nueva. El selector permite ver ambas hojas o
   una sola.
 - **Modo pantalla** oculta menús, encabezado y pestañas, pinta el tablero a
@@ -242,6 +245,8 @@ nueva a un formulario que puede abrir: Admin, Jime, Lesly, Juan y Paula los 5
   en un aviso flotante que se desvanece solo y en el botón **🔔 N respuestas
   nuevas de Forms** debajo del encabezado. La pestaña del navegador muestra
   `(N)` para notarlo aunque la app esté en segundo plano.
+- La campana es un extra: espera 10 s como máximo y no reintenta. Si Google no
+  contesta, nadie vuelve a preguntar en 50 s y se conserva la última lectura.
 - **Ver** abre la vista, la pestaña 📥 Recibidos de Forms, la subpestaña del
   formulario y deja seleccionada esa respuesta. Si hay cambios sin guardar, avisa
   y no cambia de vista, igual que el selector de vista.
@@ -297,12 +302,68 @@ python -m pytest -q tests/test_workbench.py tests/test_alineadores_pg.py tests/t
   se leen de las tablas nativas de cada hoja, incluidas las opciones aún no usadas.
   Los colores individuales de chips no están expuestos por la API de Sheets:
   los indicadores visuales son de la app y no alteran los valores guardados.
+- Si la tabla tiene cambios sin guardar, el formulario conserva lo escrito y sólo se
+  apaga **Guardar nueva orden** hasta guardarlos o descartarlos.
 - El catálogo se lee al abrir el formulario por primera vez y se conserva durante
   la sesión. Actualizar datos vuelve a consultar las opciones de Sheets.
 - Cada seguimiento conserva su fotografía de datos y su editor por separado. Los
   cambios pendientes deben guardarse o descartarse antes de cambiar de pestaña.
-- Si la orden se guarda pero falla la bitácora, la app lo informa y permite reparar
-  la medición; no solicita volver a crear la orden.
+- Si la orden se guarda pero falla la bitácora, la app lo informa y permite iniciar
+  la medición desde la ficha; no solicita volver a crear la orden.
+- Si Google no contesta al guardar, la app busca el folio recién generado. Si no
+  puede saber si quedó, conserva lo capturado y el siguiente clic en **Guardar
+  nueva orden** busca primero esa orden, para no duplicarla.
+- Si la página se recarga a medio guardado y se vuelve a enviar el mismo
+  formulario, la app espera al primero y no crea otra orden.
+
+### Si Google falla al cargar
+
+- Cada pestaña explica la falla en su lugar, después de decir qué se guardó, y
+  ofrece **🔄 Reintentar** sin recargar la página.
+- En Seguimiento General, la hoja que no se pudo leer se nombra y las otras siguen
+  disponibles; también se nombra si le falta un título o lo tiene repetido. Si hay
+  celdas sin guardar, la que faltó se vuelve a pedir hasta que
+  se guarden o descarten, para no mover la tabla.
+
+### Guardado de pedidos existentes
+
+- Antes de escribir se comprueba el folio y que nadie haya cambiado los mismos
+  datos. Si alguien mueve renglones en la hoja durante el guardado, el cambio se
+  corrige al pedido correcto y la app avisa cuáles dos conviene revisar.
+- En un lote, un pedido cambiado por otra persona se omite con su aviso y los
+  demás sí se guardan. Si falla Google, el lote se detiene y se nombran los
+  pedidos que no se intentaron, también los de otras hojas en Seguimiento General.
+  Si falló antes de guardar el primero, lo capturado sigue en la tabla y basta
+  volver a pulsar **Guardar cambios**.
+- Si Google sólo pide esperar porque hubo demasiadas consultas en un minuto, el
+  lote no se detiene: lo dice en pantalla, espera sin bloquear a los demás,
+  vuelve a revisar el pedido y continúa con él. Si tras poco más de un minuto
+  sigue igual, se detiene como con cualquier otra falla.
+- Los colores de STATUS de un lote se aplican juntos al final.
+- Un número de orden repetido en la hoja sólo se bloquea a sí mismo: un aviso lo
+  nombra, sus celdas quedan de sólo lectura hasta corregir la hoja y los demás
+  pedidos se guardan con normalidad.
+- La bitácora se lee antes de cambiar una etapa. Si alguien quitó o cambió el
+  título de una de sus columnas obligatorias (ORDEN, STATUS, inicio o fin), o lo
+  repitió, la app dice cuál y no cambia la etapa; los demás campos sí se pueden
+  guardar. Si alguien le cambió el nombre a la pestaña de tiempos, la app lo dice en
+  vez de crear otra vacía.
+- Mientras guarda, la página se bloquea y dice «Guardando… Espera a que termine».
+- No muevas, insertes ni borres columnas en Google Sheets mientras otros guardan: la
+  app reconoce los renglones movidos por su número de orden, pero no las columnas.
+- Si Google falla antes de escribir, o algún valor no está permitido, no se guarda
+  nada: la app lo dice junto a **Guardar cambios** hasta que se guarde o descarte, y
+  la tabla conserva lo capturado, también si la señal se cortó mientras tanto.
+- Si la app se reinicia o pasan varios minutos sin señal, lo editado en la tabla
+  regresa. Lo que otra persona haya cambiado mientras tanto no se pisa: la app lo
+  dice debajo de la tabla.
+- Si otra persona cambió el pedido abierto en la ficha, se muestran sus datos
+  nuevos y se conserva lo capturado; se revisa y se pulsa Guardar otra vez.
+- **Historial y opciones avanzadas › Iniciar conteo de esta etapa desde ahora**
+  inicia o repara la medición. Comprueba antes que el pedido siga en esa etapa.
+- Comentarios y nombres se guardan tal como se escriben, aunque empiecen con `=`,
+  `+` o `-` o parezcan un número o una fecha (`00123`, `3/7`); un rango de
+  alineadores como `1-7` no se convierte en fecha.
 
 ### Formulario AERIS
 
@@ -339,8 +400,12 @@ Usa el mismo registro que ARTTD JIMENA en app_v, para que almacén las vea igual
   `id_vendedor = ARTTDJIM01`, `Estado = 🟡 Pendiente`, `Fecha_Entrega` = hoy,
   destinatario en `Cliente` y dirección en `Direccion_Guia_Retorno`). Si faltan
   las columnas que app_v agrega (`TD_Leal_Etapa`, `Tipo_Venta`, crédito y
-  `Direccion_Guia_Retorno`) se crean al registrar. Reenviar la misma solicitud
-  tras un error de conexión reutiliza su ID, así que no se duplica.
+  `Direccion_Guia_Retorno`) se crean al registrar. Destinatario, folio e
+  indicaciones que empiezan con `=`, `+` o `-` se guardan como texto para que
+  Sheets no los tome por fórmula. Reenviar la misma solicitud tras un error de
+  conexión reutiliza su ID, así que no se duplica; también queda registrada, con
+  su aviso, si se cambia de vista a medio guardar. El formulario conserva lo
+  capturado al abrir Guías cargadas y aunque no se puedan leer las listas.
 - **⚡ Llenado rápido de la dirección** (arriba del formulario). Todo llena los
   campos del formulario para revisarlos antes de registrar; nada se registra solo:
   - **🔎 Cliente anterior**: se escribe el nombre y se elige. Salen los
@@ -349,13 +414,15 @@ Usa el mismo registro que ARTTD JIMENA en app_v, para que almacén las vea igual
     foráneas con guía, de cualquier vendedor. Hasta 3 direcciones distintas por
     destinatario, la más reciente primero, con la fecha del último envío. No hay
     hoja aparte: cada solicitud registrada aparece aquí la siguiente vez. El
-    nombre se muestra sin acentos para encontrarlo escribiendo «martinez».
+    nombre se muestra sin acentos para encontrarlo escribiendo «martinez»; dos
+    opciones que se verían iguales muestran también su C.P.
   - **📋 Pegar datos de envío**: el mensaje de WhatsApp o el correo tal como lo
     mandó el cliente. Reconoce datos con etiqueta (`CALLE:`, `NO. EXTERIOR:`,
     `NO. INTERIOR:`, `COLONIA:`, `C.P.:`, `Municipio / Alcaldía:`, `Tel`, `Cel`,
     `Correo`, `Referencias`, `Entre calles`…) y direcciones escritas de corrido.
     Si el texto trae los bloques `REMITENTE` y `DESTINATARIO` (formato de los
-    correos de guía) sólo se usa el destinatario.
+    correos de guía) sólo se usa el destinatario. El encabezado que agrega WhatsApp
+    al copiar varios mensajes (`[hora, fecha] contacto:`) se quita.
     En direcciones de Costa Rica, `Distrito` llena Colonia, `Cantón` llena
     Municipio (y Ciudad si no viene explícita) y `Provincia` llena Estado.
     Se conserva la lada `+506` y el contacto junto al correo o celular tiene
@@ -376,6 +443,10 @@ Usa el mismo registro que ARTTD JIMENA en app_v, para que almacén las vea igual
   Guía`) de ARTTD JIMENA y SCHAVA a las que almacén ya les cargó la guía, del
   último mes, en `data_pedidos` (En curso) y `datos_pedidos` (Histórico). Tiene
   filtros por quién solicitó, últimos 7 días, fecha o rango, y el botón para
-  abrir la guía.
+  abrir la guía. Si almacén subió varias, el botón abre la última y **Ver todas
+  las guías** las muestra una por una. Las solicitudes con el mismo folio,
+  destinatario y día se distinguen por la hora.
+- Las listas se releen cada 60 s, al registrar (sólo `data_pedidos`) y con
+  **🔄 Actualizar guías** (las dos hojas).
 - Arriba de las pestañas aparece el aviso de solicitudes con guía cargada en las
   últimas 12 h para `ARTTDJIM01`.

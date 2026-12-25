@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pandas as pd
 from st_aggrid import AgGrid, JsCode
-from grid_interactions import COLLECT_ROWS, configure_selection, response_frame
+from grid_interactions import (COLLECT_ROWS, LONG_TEXT_EDITOR, PIN_WHAT_FITS, RESTORED_EVENT, SCROLL_BACK,
+                               configure_selection, response_frame, warn_lost)
 
 BUSINESS_ORDER = ["APARATO", "STATUS", "NOMBRE DOCTOR", "NOMBRE PACIENTE", "DETALLE COMENTARIOS"]
 # Ayuda de las fechas de Stefano que la app registra sola; la ficha (lab_pg) la reutiliza.
@@ -234,6 +235,8 @@ def build_grid_options(grid, *, editable, automatic, stage_options, select_optio
             config.update(cellEditor=date_editor(), cellEditorPopup=True,
                           cellEditorParams={"withTime": column in datetime_columns,
                                             "initialValues": date_values[column], "timeZone": time_zone})
+        elif can_edit and "COMENTARIO" in column:
+            config.update(LONG_TEXT_EDITOR)
         if can_edit and column == "STATUS":
             config["cellClass"] = JsCode(r"""function(p) {
                 const identifier = p.data['Columna 1'];
@@ -279,6 +282,7 @@ def build_grid_options(grid, *, editable, automatic, stage_options, select_optio
         "apparatusOptions": apparatus_options or [], "apparatusColors": apparatus_palette,
         "palettes": palettes},
         "defaultColDef": {"resizable": True, "sortable": True, "filter": False, "cellDataType": False},
+        "onGridSizeChanged": PIN_WHAT_FITS, "onColumnResized": PIN_WHAT_FITS,
         "rowHeight": 36, "headerHeight": 42, "animateRows": False,
         # Un grid creado dentro de un expander cerrado recibe ancho cero en su
         # primer render. Al abrirlo, fuerza a AG Grid a recalcular su layout;
@@ -294,23 +298,8 @@ def build_grid_options(grid, *, editable, automatic, stage_options, select_optio
             observer.observe(document.body);
             setTimeout(relayout, 0);
             setTimeout(relayout, 250);
-
-            // Guardar cambios reconstruye la grilla entera (nueva clave), así
-            // que sin esto el scroll siempre regresa al principio. Se vuelve
-            // a intentar por si las filas aún no están dibujadas.
-            const scrollToId = params.context.scrollToId;
-            if (scrollToId) {
-                const scrollToRow = () => {
-                    let target = null;
-                    params.api.forEachNode(node => {
-                        if (!target && node.data && node.data['Columna 1'] === scrollToId) target = node;
-                    });
-                    if (target) params.api.ensureIndexVisible(target.rowIndex, 'middle');
-                };
-                setTimeout(scrollToRow, 0);
-                setTimeout(scrollToRow, 250);
-            }
-        }"""),
+            SCROLL_BACK(params);
+        }""".replace("SCROLL_BACK", SCROLL_BACK)),
         "autoSizeStrategy": {"type": "fitCellContents", "skipHeader": False, "defaultMinWidth": 76},
         "suppressColumnVirtualisation": True, "enableBrowserTooltips": True,
         "singleClickEdit": True, "stopEditingWhenCellsLoseFocus": True,
@@ -321,14 +310,15 @@ def build_grid_options(grid, *, editable, automatic, stage_options, select_optio
 
 
 def render_grid(grid: pd.DataFrame, options: dict, key: str) -> tuple[pd.DataFrame, list[str]]:
-    configure_selection(options, grid, "Columna 1")
+    configure_selection(options, grid, "Columna 1", key)
     response = AgGrid(
         grid.copy(), gridOptions=options, key=key, height=min(680, max(270, 36 * (len(grid) + 1) + 24)),
         data_return_mode="CUSTOM", custom_jscode_for_grid_return=COLLECT_ROWS,
-        update_on=["cellValueChanged", ("columnMoved", 350)], allow_unsafe_jscode=True,
+        update_on=["cellValueChanged", ("columnMoved", 350), RESTORED_EVENT], allow_unsafe_jscode=True,
         enable_enterprise_modules=False, server_sync_strategy="client_wins",
         theme="streamlit", custom_css=GRID_CSS, show_toolbar=False,
     )
     edited = response_frame(grid, response, "Columna 1")
+    warn_lost(edited.attrs.get("lost"))
     order = response.get("columnOrder") or [column["field"] for column in options["columnDefs"]]
     return edited, order
