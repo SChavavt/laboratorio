@@ -40,7 +40,8 @@ import case_invoices
 import case_search
 from user_permissions import (APP_USERS, VIEW_AND_CREATE_USERS, can_change_status, can_create_orders,
                               can_edit_orders, status_only)
-from grid_interactions import forget_tables, held, pressed_with_last_cell, response_frame
+from grid_interactions import (forget_saved_tables, forget_tables, held, pressed_with_last_cell, quoted,
+                               response_frame)
 import dropdown_fields
 from google_access import (REQUEST_TIMEOUT, RowChanged, TabMissing, UnconfirmedWrite, confirmed_request, forget_tabs,
                            google_error_kind, google_error_text, is_google_sheets_rate_limit_error, limit_client,
@@ -3891,12 +3892,9 @@ def take_feedback(pending: int, origin: str = "") -> list[str]:
     key = tracking_key("aligners_feedback")
     saved, errors, message = st.session_state.get(key) or ([], [], "")
     untouched = errors[-1:] == [NOTHING_SAVED]
-    shown = st.session_state.pop(f"{key}_shown", False)
-    if untouched and pending:
-        st.session_state[f"{key}_shown"] = True
-    else:
+    if not (untouched and pending):
         st.session_state.pop(key, None)
-        if untouched and shown:  # Lo que faltaba guardar ya se descartó.
+        if untouched:  # Lo que faltaba guardar ya se descartó o se dejó como estaba.
             return []
     if saved:
         st.toast(origin + (message or "Guardado: " + ", ".join(saved)), icon="✅")
@@ -4428,15 +4426,15 @@ def update_conflicted_draft(namespace: str, identifier: str, editable: Iterable[
         if values_equivalent(column, baseline[column], value):
             continue
         baseline[column] = value
-        shown = clean_cell(value).strip() or "vacío"
+        shown = quoted(clean_cell(value).strip() or "vacío")
         if column not in changes:
             if column in editable:
-                notes.append(f"{column} ahora es «{shown}»")
+                notes.append(f"{column} ahora es {shown}")
         elif values_equivalent(column, value, changes[column]):
             changes.pop(column)
-            notes.append(f"{column} ya se había guardado como «{shown}»")
+            notes.append(f"{column} ya se había guardado como {shown}")
         else:
-            notes.append(f"{column} ahora es «{shown}» y tú capturaste «{clean_cell(changes[column]) or 'vacío'}»")
+            notes.append(f"{column} ahora es {shown} y tú capturaste {quoted(clean_cell(changes[column]) or 'vacío')}")
     plan, shipments = shipment_layout(current.index)
     for block in [*([plan] if plan else []), *shipments]:
         refresh_shipment_total(namespace, identifier, block)
@@ -4585,8 +4583,11 @@ def render_case_actions(
                          key=tracking_key("aligners_bulk_apply")):
                 edited = selected.copy()
                 edited[STATUS_COLUMN] = target
-                save_workbench_changes(selected, selected, edited, current_user, definitions)
-                rerun_active_tab()
+                _, errors = save_workbench_changes(selected, selected, edited, current_user, definitions)
+                if errors[-1:] != [NOTHING_SAVED]:
+                    rerun_active_tab()
+                st.session_state.pop(tracking_key("aligners_feedback"), None)  # Se dice aquí mismo.
+                show_untouched_save(errors)
     row = order_detail.choose_order(detail_rows, namespace, ID_COLUMN)
     if row is None:
         return
@@ -5559,11 +5560,9 @@ def _save_general_changes(batches: list[dict[str, Any]], current_user: str) -> l
                         origin = source["origin"].split(" ", 1)[1]  # st.error separa el emoji del principio.
                         return [*(f"{origin} · {error}" for error in errors[:-1]), errors[-1]]
                     # Lo de la hoja anterior sí quedó y la tabla se vuelve a crear: aquí hay que capturar otra vez.
-                    failed = errors[:-1]
-                    rest = [identifier for identifier, _ in batch["changes"]
-                            if not any(error.startswith(f"{identifier}: ") for error in failed)]
+                    again = ", ".join(identifier for identifier, _ in batch["changes"])
                     st.session_state[tracking_key("aligners_feedback")] = (
-                        [], [*failed, *([not_tried_text(rest)] if rest else [])], "")
+                        [], [*errors[:-1], f"No se guardó: {again}. Vuelve a capturar esos cambios."], "")
     reset_general_grid()
     return []
 
@@ -6462,6 +6461,7 @@ def render_app_tabs(current_user: str) -> None:
             else:
                 render_aligners_forms_tab()
         break
+    forget_saved_tables()
     if not pending and workspace_pending_edits():
         # Al reconectarse, el navegador devuelve la tabla ya editada; Actualizar datos
         # y los filtros se dibujaron antes de saberlo y borrarían esos cambios.

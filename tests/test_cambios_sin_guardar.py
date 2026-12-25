@@ -12,7 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import alineadores_pg as align
 import lab_pg as app
-from grid_interactions import BEFORE_FIELD, table_context
+from grid_interactions import BEFORE_FIELD, TABLES_KEY, table_context
+from test_dropdown_fields import run_js
 from test_workbench import case
 
 PENDING = "sin guardar"
@@ -90,6 +91,18 @@ def button(at, label, index=0):
 
 def sheet_row(at, identifier):
     return next(row for row in at.session_state["rows"] if row[app.ID_COLUMN] == identifier)
+
+
+def left_in_page(at, tables):
+    """Tablas que la página sigue recordando después de sus guiones; ``tables`` es clave: sesión."""
+    scripts = [frame.proto.srcdoc.split("<script>")[1].split("</script>")[0] for frame in at.get("iframe")
+               if "labTables" in frame.proto.srcdoc]
+    return run_js('''
+window.parent = {document: {}, labTables: Object.fromEntries(
+    Object.entries(data.tables).map(([table, session]) => [table.replace(/_[^_]*$/, ''), {table, session}]))};
+data.scripts.forEach(code => eval(code));
+console.log(JSON.stringify(Object.values(window.parent.labTables).map(item => item.table)));
+''', tables=tables, scripts=scripts)
 
 
 def texts(at):
@@ -415,6 +428,61 @@ def test_what_someone_else_changed_during_a_reconnection_is_told_and_not_replace
     button(at, "Guardar cambios").click().run()
     assert not at.exception
     assert [sheet_row(at, identifier)["NOMBRE DOCTOR"] for identifier in ("001", "003")] == [theirs, "Mía"]
+
+
+def test_the_owner_chosen_by_hand_comes_back_with_the_edits_of_a_new_session():
+    """Vero ve sus pedidos de entrada: al reiniciarse la app volvía a VERO y se perdía lo editado en otros."""
+    def vero():
+        rows = [*ROWS, case("004", "LISTO P/EMPAQUETADO")]
+        at = AppTest.from_string(APPARATUS.format(root=str(ROOT), rows=rows), default_timeout=20)
+        at.query_params["vista"] = "aparatos"
+        at.session_state["authenticated_user"] = at.session_state["current_user"] = "Vero"
+        return at
+
+    before, fresh = vero(), vero()
+    before.run()
+    owner = before.selectbox(key="workbench_owner")
+    assert owner.value == "VERO"
+    owner.set_value("Todos").run()
+    edit(before, "workbench", "001", "NOMBRE DOCTOR", "Doctora corregida")
+    key = before.session_state["workbench_editor_key"]
+    fresh.session_state[key] = before.session_state[key]
+    fresh._run(before._tree.get_widget_states())  # Como el navegador al volver con otra sesión.
+    assert not fresh.exception and fresh.selectbox(key="workbench_owner").value == "Todos"
+    assert not button(fresh, "Guardar cambios").disabled
+
+
+@pytest.mark.parametrize("table, identifier, search", [
+    ("workbench", "004", "workbench_search"), ("workbench_sent", "900", "workbench_sent_search"),
+    ("workbench_paused", "002", None)])
+def test_the_page_forgets_a_saved_table_that_was_left_without_orders(table, identifier, search):
+    """Otra sesión la tomaba como pendiente: una reactivación ya guardada volvía a ofrecerse."""
+    at = apparatus(case("004", "EMPACADO/LISTO P/ENVÍO"))
+    if search:
+        at.text_input(key=search).set_value(identifier).run()
+    saved, other = at.session_state[f"{table}_editor_key"], "otra_mesa_1"
+    assert left_in_page(at, {saved: "s1", other: "s1"}) == [saved, other]
+    before = sheet_row(at, identifier)[app.STATUS_COLUMN]
+    edit(at, table, identifier, value="PRODUCTO ENVIADO" if table == "workbench" else "ORDEN RECIBIDA")
+    state = at.session_state[saved]
+    at.run()
+    at.session_state[saved] = state
+    {"workbench": lambda: button(at, "Guardar cambios"), "workbench_sent": lambda: button(at, "Guardar etapas"),
+     "workbench_paused": lambda: at.button(key="save_paused_workbench")}[table]().click().run()
+    assert not at.exception and sheet_row(at, identifier)[app.STATUS_COLUMN] != before
+    assert left_in_page(at, {saved: "s1", other: "s1"}) == [other]
+
+
+def test_the_page_forgets_the_tables_of_whoever_was_there_before_a_password_login():
+    """Se conservaba la de cada pestaña que la persona nueva no abría, y al reiniciarse la app aparecía como suya."""
+    at = apparatus()
+    tables = {"polanco_mesa_1": "de Jime", "mesa_1": "de Lesly"}
+    assert left_in_page(at, tables) == list(tables)
+    at.session_state[TABLES_KEY] = {"session": "de Lesly", "first": None}
+    at.query_params["vista"] = "guias"  # También si entra a una vista sin tablas.
+    at.session_state[app.LAB_WORKSPACE_STATE_KEY] = app.LAB_VIEW_GUIDES
+    at.run()
+    assert "vista de guías" in texts(at) and left_in_page(at, tables) == ["mesa_1"]
 
 
 @pytest.mark.parametrize("module", [app, align])

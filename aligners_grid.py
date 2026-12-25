@@ -7,8 +7,8 @@ import pandas as pd
 from st_aggrid import AgGrid, JsCode
 
 from workbench_grid import GRID_CSS, date_editor
-from grid_interactions import (COLLECT_ROWS, LONG_TEXT_EDITOR, PIN_WHAT_FITS, SCROLL_BACK, configure_selection,
-                               response_frame, warn_lost)
+from grid_interactions import (COLLECT_ROWS, LONG_TEXT_EDITOR, PIN_WHAT_FITS, RESTORED_EVENT, SCROLL_BACK,
+                               configure_selection, response_frame, warn_lost)
 
 
 @lru_cache(maxsize=1)
@@ -321,7 +321,7 @@ def render_aligners_grid(
         height=min(680, max(270, 36 * (len(grid) + 1) + 24)),
         data_return_mode="CUSTOM",
         custom_jscode_for_grid_return=COLLECT_ROWS,
-        update_on=["cellValueChanged"],
+        update_on=["cellValueChanged", RESTORED_EVENT],
         allow_unsafe_jscode=True,
         enable_enterprise_modules=False,
         server_sync_strategy="client_wins",

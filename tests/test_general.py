@@ -288,8 +288,9 @@ def test_general_save_stops_when_google_fails_and_names_the_orders_of_every_shee
     at.button(key="general_aligners_save").click().run()
     assert at.session_state["sheets"][app.SHEET_ORDERS].values[2][4] == "Ana Corregida"
     # Lo de Seguimiento sí quedó y la tabla se volvió a crear: no se promete que lo capturado siga ahí.
-    message, = [item.value for item in at.error]
+    message, again = [item.value for item in at.error]
     assert message.startswith("Polanco · 001: Google Sheets no contestó") and "sigue aquí" not in message
+    assert again == "Polanco · No se guardó: 001. Vuelve a capturar esos cambios."
 
 
 def test_pending_general_edits_lock_filters_and_can_be_discarded():

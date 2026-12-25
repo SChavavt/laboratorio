@@ -14,7 +14,7 @@ import test_alineadores_guardar
 from grid_interactions import BEFORE_FIELD
 from libro_falso import api_error
 from test_alineadores_guardar import FIRST, LOG, MAIN, PAGE_STATE, SECOND, open_stages, order_row
-from test_cambios_sin_guardar import cut_signal_once
+from test_cambios_sin_guardar import cut_signal_once, left_in_page
 from test_polanco import FORM_CATALOG
 
 GENERAL, TRACKING = app.GENERAL_TAB_LABEL, "📋 Seguimiento"
@@ -216,9 +216,24 @@ def test_a_bulk_stage_change_that_failed_is_always_told(page, book, view):
     book.on("read", LOG, error=api_error(503), times=99)
     button(at, "Aplicar a 2 pedidos").click().run()
     assert not at.exception and not book.count("write")
-    assert any("Google" in item.value for item in at.error) and any("No se guardó nada" in item.value for item in at.error)
+    expander = next(item for item in at.expander if "Cambiar etapa de los seleccionados" in item.label)
+    notice, = [item.value for item in at.error]  # Junto al botón: arriba movía la tabla y no se veía.
+    assert "Google" in notice and "No se guardó nada" in notice and expander.error[0].value == notice
     at.run()
     assert not at.error
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_a_rejected_value_put_back_as_it_was_leaves_no_notice(page, book, view):
+    """Volvía a salir arriba de la tabla, la empujaba y se perdía lo que se tecleaba enseguida."""
+    at = page(view)
+    browser(at, {"001": {"FECHA DE RECEPCIÓN": "2026-02-31"}})
+    at.run()
+    press_save(at)
+    assert "No se guardó nada" in at.error[0].value
+    browser(at)
+    at.run()
+    assert not at.exception and not at.error
 
 
 @pytest.mark.parametrize("discard", [app.discard_active_changes, lambda: app.discard_archive_changes("sent")])
@@ -278,10 +293,37 @@ def test_what_someone_else_changed_during_a_reconnection_is_told_and_not_replace
     at.session_state[editor_key(at)] = state
     at.run()
     notice, = [item.value for item in at.warning if "no se guardará" in item.value]
-    assert "001** · NOMBRE PACIENTE: capturaste «Ana»" in notice and "099** ya no está" in notice and "002" not in notice
+    assert "001** · NOMBRE PACIENTE: capturaste «Ana»" in notice and "099** no está" in notice and "002" not in notice
     press_save(at)
     assert not at.exception and not at.error
     assert [book.column(MAIN, "NOMBRE PACIENTE", identifier) for identifier in ("001", "002")] == [theirs, "Beto"]
+
+
+@pytest.mark.parametrize("view, prefix", [(GENERAL, app.GENERAL_KEY_PREFIX), (TRACKING, "aligners_")])
+def test_the_page_forgets_a_saved_table_that_was_left_without_orders(page, book, view, prefix):
+    at = page(view)
+    if view == GENERAL:
+        at.selectbox(key=prefix + "origin_filter").set_value(TRACKING)
+    at.text_input(key=prefix + "search").set_value("001").run()
+    saved, other = editor_key(at), "general_aligners_grid_otra"
+    assert not at.get("iframe")
+    browser(at, {"001": {app.STATUS_COLUMN: "CANCELADO"}})
+    at.run()
+    press_save(at)
+    assert not at.exception and book.column(MAIN, app.STATUS_COLUMN, "001") == "CANCELADO"
+    assert "No hay pedidos que coincidan" in " ".join(item.value for item in at.info)
+    assert left_in_page(at, {saved: "s1", other: "s1"}) == [other]
+
+
+def test_the_notice_of_a_card_shows_the_amounts_as_they_were_written(page, book):
+    at = page(TRACKING)
+    draft = {"baseline": {"ADEUDO": ""}, "changes": {"ADEUDO": "$500"}}
+    row = {app.ID_COLUMN: "001", "ADEUDO": "$900"}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(app, "saved_order", lambda _: app.pd.Series(row))
+        patch.setattr(app, "_order_draft", lambda *_: draft)
+        assert app.update_conflicted_draft("aligners", "001", ["ADEUDO"])
+    assert r"ADEUDO ahora es «\$900» y tú capturaste «\$500»" in draft["notice"]
 
 
 @pytest.mark.parametrize("view", VIEWS)

@@ -135,11 +135,13 @@ const [collect, restore] = data.codes.map(code => eval('(' + code + ')'));
 const mount = (table, session = 's1', first = false, rows = ['001', '002']) => {
     rows = rows.map(id => ({id, STATUS: 'Revisión', notes: 'Antes'}));
     const context = {idColumn: 'id', kind: 'mesa', table, session, first};
+    const collected = event => { sent = structuredClone(collect({eventData: {api, ...event}})); };
     const nodes = rows.map(data => ({data, setDataValue(field, newValue) {
         const oldValue = data[field];
-        if (oldValue !== newValue) { data[field] = newValue; sent = structuredClone(collect({eventData: {
-            api, data, colDef: {field}, type: 'cellValueChanged', oldValue, newValue}})); } }}));
-    const api = {getGridOption: () => context, forEachNode: callback => nodes.forEach(callback), getColumnState: () => []};
+        if (oldValue !== newValue) { data[field] = newValue;
+            collected({data, colDef: {field}, type: 'cellValueChanged', oldValue, newValue}); } }}));
+    const api = {getGridOption: () => context, forEachNode: callback => nodes.forEach(callback), getColumnState: () => [],
+                 dispatchEvent: collected};
     let sent = null;
     restore({api, context});
     return {rows, context, sent: () => sent, edit: (index, field, value, target) => {
@@ -203,6 +205,47 @@ console.log(JSON.stringify(sent));
     assert sent[2:] == [[{'id': '001', 'notes': 'Nota', '__before': {'notes': 'Antes'}}], []]
 
 
+def test_edits_whose_orders_left_the_table_still_reach_python():
+    """Si ningún pedido editado sigue en la tabla, nada cambia en ella y el aviso no salía."""
+    result = run_js(MOUNT + '''
+const old = mount('a');
+old.edit(0, 'notes', 'Nota');
+console.log(JSON.stringify([mount('b', 's2', true, ['002']).sent(), mount('c', 's2', false, ['002']).sent()]));
+''', codes=[javascript(code) for code in COLLECT_AND_RESTORE])
+    assert result[0]['editedRows'] == [{'id': '001', 'notes': 'Nota', '__before': {'notes': 'Antes'}}] and result[1] is None
+    options = interactions.configure_selection({'context': {}, 'columnDefs': []}, pd.DataFrame(), 'id', 'mesa_1')
+    assert interactions.RESTORED_EVENT in options['onFirstDataRendered'].js_code
+
+
+@pytest.mark.parametrize('module, render', [(apparatus_grid, 'render_grid'), (aligners_grid, 'render_aligners_grid')])
+def test_both_grids_listen_when_edits_come_back_without_their_order(monkeypatch, module, render):
+    heard = []
+    monkeypatch.setattr(module, 'AgGrid', lambda *_, update_on, **__: heard.extend(update_on) or {})
+    getattr(module, render)(pd.DataFrame({'Columna 1': [], 'No. Orden': []}), {'context': {}, 'columnDefs': []}, 'mesa_1')
+    assert interactions.RESTORED_EVENT in heard
+
+
+def test_an_edit_of_another_session_is_told_although_the_old_value_is_typed_again():
+    """La hoja ya dice otra cosa: el aviso desaparecía y la pantalla mostraba lo que ya no es."""
+    sent = run_js(MOUNT + '''
+mount('a').edit(0, 'notes', 'Nota');
+const adopted = mount('b', 's2', true);
+adopted.edit(0, 'notes', 'Antes');
+console.log(JSON.stringify(adopted.sent().editedRows));
+''', codes=[javascript(code) for code in COLLECT_AND_RESTORE])
+    assert sent == [{'id': '001', 'notes': 'Antes', '__before': {'notes': 'Antes'}}]
+
+
+def test_the_notice_shows_what_was_typed_and_ignores_the_zeros_google_drops():
+    interactions.st.session_state[interactions.TABLES_KEY] = {'session': 's2', 'first': {}}
+    grid = pd.DataFrame([{'id': '001', 'amount': 1700.5, 'notes': '$800', 'whole': 10}], dtype=object)
+    typed = {'amount': '1700.50', 'notes': 'Pago $500 y debe $300\n\n- [x] *hoy*', 'whole': '100'}
+    row = {'id': '001', **typed, '__before': dict.fromkeys(typed, '')}
+    lost = interactions.response_frame(grid, {'editedRows': [row], 'born': 's1'}, 'id').attrs['lost']
+    assert lost == [r'- **001** · notes: capturaste «Pago \$500 y debe \$300 - \[x\] \*hoy\*» y ahora dice «\$800»',
+                    '- **001** · whole: capturaste «100» y ahora dice «10»']
+
+
 def test_edits_of_another_session_never_replace_what_someone_else_saved():
     interactions.st.session_state[interactions.TABLES_KEY] = {'session': 's2', 'first': {}}
     grid = pd.DataFrame([
@@ -217,7 +260,7 @@ def test_edits_of_another_session_never_replace_what_someone_else_saved():
     assert len(edited) == 1
     conflict, missing = edited.attrs['lost']
     assert 'Polanco · 001** · patient: capturaste «Mío» y ahora dice «De otra persona»' in conflict
-    assert 'Polanco · 002** ya no está en esta tabla' in missing and 'patient: «Beto»' in missing
+    assert 'Polanco · 002** no está en esta tabla' in missing and 'patient: «Beto»' in missing
     # En la misma sesión la comparación con la hoja se hace al guardar.
     same = interactions.response_frame(grid, {**response, 'born': 's2'}, 'id')
     assert not same.attrs['lost'] and same.iloc[0]['patient'] == 'Mío' and len(same) == 2

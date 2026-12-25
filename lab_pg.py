@@ -43,7 +43,8 @@ from order_activity import (UNCONFIRMED_ORDER_SECONDS, one_stage_at_a_time, unco
                             ACTIVITY_ORDER_VERSION, edit_timestamp, initialize_recent_order,
                             latest_history_activity, prepare_activity_column, recent_first, reserve_log_id,
                             serialized_order_write, with_history_activity)
-from grid_interactions import forget_tables, held, pressed_with_last_cell, response_frame
+from grid_interactions import (forget_saved_tables, forget_tables, held, password_session, pressed_with_last_cell,
+                               response_frame)
 import dropdown_fields
 from copy import deepcopy
 from workbench_grid import BUSINESS_ORDER, STEFANO_COLUMN_HELP, build_grid_options, render_grid
@@ -7820,11 +7821,14 @@ def render_workbench(current_user: str) -> None:
     owner_values = sorted({clean_cell(value).strip() for value in table["RESPONSABLE"] if clean_cell(value).strip()})
     owner_options = ["Todos", *owner_values]
     owner_default = workbench_default_owner(current_user, owner_values)
-    if (st.session_state.get("workbench_owner_active_user") != current_user
-            or st.session_state.get("workbench_owner") not in owner_options):
+    # En una sesión nueva el navegador trae lo que se había elegido: ahí sólo se propone el de siempre.
+    new_session = "workbench_owner_active_user" not in st.session_state
+    if not new_session and (st.session_state["workbench_owner_active_user"] != current_user
+                            or st.session_state.get("workbench_owner") not in owner_options):
         st.session_state["workbench_owner"] = owner_default
-        st.session_state["workbench_owner_active_user"] = current_user
-    owner = filters[2].selectbox("Responsable", owner_options, disabled=pending, key=held("workbench_owner", pending))
+    st.session_state["workbench_owner_active_user"] = current_user
+    owner = filters[2].selectbox("Responsable", owner_options, disabled=pending, key=held("workbench_owner", pending),
+                                 index=owner_options.index(owner_default) if new_session else 0)
     priority = filters[3].selectbox("Orden", ORDER_MODES, disabled=pending, key=held("workbench_order", pending))
     more_filters = st.columns(3)
     chosen = {APARATO_COLUMN: apparatuses}
@@ -8064,6 +8068,7 @@ def render_workbench_tabs(current_user: str) -> None:
                 show_unseen_save_results()
                 show_load_error(exc, f"la pestaña {label}", source="CONTROL APARATOS")
         break
+    forget_saved_tables()
     if not pending and workbench_has_pending_edits():
         # Al reconectarse, el navegador devuelve la tabla ya editada; Actualizar datos
         # y los filtros se dibujaron antes de saberlo y borrarían esos cambios.
@@ -8594,6 +8599,10 @@ def render_new_session_notice() -> None:
         """<script>
         (function () {
           var page = window.parent, doc = page.document, session = "@@SESSION@@", before = page.__labSession;
+          var login = "@@LOGIN@@", tables = page.labTables || {};
+          if (login) Object.keys(tables).forEach(function (kind) {
+            if (tables[kind].session !== login) delete tables[kind];
+          });
           page.__labSession = session;
           if (!before || before === session || !@@SHOW@@) return;
           var old = doc.getElementById("lab-new-session");
@@ -8616,7 +8625,7 @@ def render_new_session_notice() -> None:
           box.append(text, close);
           doc.body.appendChild(box);
         })();
-        </script>""".replace("@@SESSION@@", session).replace("@@SHOW@@", show),
+        </script>""".replace("@@SESSION@@", session).replace("@@SHOW@@", show).replace("@@LOGIN@@", password_session()),
         height=0,
     )
 

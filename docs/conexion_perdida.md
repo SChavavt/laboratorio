@@ -11,7 +11,9 @@ Si una app se deja abierta mucho rato (computadora suspendida, celular con la ap
 
 ## Cuando la página vuelve con otra sesión
 
-Si el servidor se reinició o pasaron más de unos dos minutos sin conexión, Streamlit abre una sesión nueva. Lo editado en la tabla regresa y cuenta como cambio pendiente, también si antes se había guardado algo en esa página. Si mientras tanto otra persona cambió esa misma celda, o el pedido salió de la tabla, la app no lo guarda encima: debajo de la tabla dice qué se había capturado y qué dice ahora la hoja; lo demás sí se puede guardar.
+Si el servidor se reinició o pasaron más de unos dos minutos sin conexión, Streamlit abre una sesión nueva. Lo editado en la tabla regresa y cuenta como cambio pendiente, también si antes se había guardado algo en esa página. Si mientras tanto otra persona cambió esa misma celda, o el pedido ya no está en la tabla (se movió, ya se había guardado o su hoja no cargó), la app no lo guarda encima: debajo de la tabla dice qué se había capturado y qué dice ahora la hoja; lo demás sí se puede guardar.
+
+Lo editado vive en la página (`window.labTables`, ver `TABLE_MEMORY` en `grid_interactions.py`). Se olvida al guardar o descartar, aunque la tabla quede vacía y no se vuelva a dibujar, y cuando alguien entra con contraseña.
 
 Lo escrito en una ficha suele regresar, pero se pierde si alguien cambió ese pedido; lo de los formularios también puede perderse. Al recargar la página, o al entrar otra vez con contraseña, no se recupera nada. Por eso `render_new_session_notice()` (en `lab_pg.py`) recuerda en la página la clave de su sesión y, si cambia, muestra abajo "La app se reinició o estuvo varios minutos sin conexión…" hasta pulsar **Entendido**. No sale al recargar la página ni en el modo pantalla del Tablero.
 

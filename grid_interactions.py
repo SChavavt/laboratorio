@@ -2,17 +2,20 @@
 from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
+import json
 import re
 import time
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from st_aggrid import JsCode
 
 from save_guard import SAVING_VEIL
 
 MANUAL_STAGE_FIELD = "__manualStageTarget"
 BEFORE_FIELD = "__before"  # Lo que decía cada celda cuando la persona la editó.
+RESTORED_EVENT = "labRestored"  # Lo editado volvió y falta un pedido: Python debe saberlo aunque nada cambie.
 # El editor de una línea pega los renglones de un comentario; éste los conserva y,
 # si no se le dice otra cosa, corta a 200 caracteres.
 LONG_TEXT_EDITOR = {"cellEditor": "agLargeTextCellEditor", "cellEditorPopup": True,
@@ -60,6 +63,27 @@ def forget_tables():
     st.session_state[TABLES_KEY] = {"session": uuid4().hex, "first": None}
 
 
+def password_session():
+    """Sesión de quien entró con contraseña: la página debe olvidar las tablas de cualquier otra."""
+    tables = st.session_state.get(TABLES_KEY) or {"first": {}}
+    return tables["session"] if tables["first"] is None else ""
+
+
+def forget_saved_tables():
+    """La página olvida las tablas que se guardaron o descartaron y no se volvieron a dibujar.
+
+    Si ya no quedan pedidos que mostrar no hay tabla nueva que tome su lugar, y en otra
+    sesión lo ya guardado volvería como pendiente.
+    """
+    drawn = (st.session_state.get(TABLES_KEY) or {}).get("drawn", {}).values()
+    current = {value for key, value in st.session_state.items() if str(key).endswith("_editor_key")}
+    if saved := [key for key in drawn if key not in current]:
+        components.html("""<script>
+            const tables = window.parent.labTables || {}, saved = SAVED;
+            Object.keys(tables).forEach(kind => { if (saved.includes(tables[kind].table)) delete tables[kind]; });
+        </script>""".replace("SAVED", json.dumps(saved)), height=0)
+
+
 def held(key, locked):
     """Clave de un filtro que se bloquea con cambios pendientes, sin perder lo elegido.
 
@@ -76,18 +100,23 @@ def table_context(key):
     tables = st.session_state.setdefault(TABLES_KEY, {"session": uuid4().hex, "first": {}})
     kind = key.rpartition("_")[0]
     first = tables["first"] is not None and tables["first"].setdefault(kind, key) == key
+    tables.setdefault("drawn", {})[kind] = key
     return {"kind": kind, "table": key, "session": tables["session"], "first": first}
 
 
 RESTORE_EDITS = JsCode("""function(params) {
-    const edits = Object.assign({}, TABLE_MEMORY(params.api).edits), idColumn = params.context.idColumn, rows = [];
+    const state = TABLE_MEMORY(params.api), edits = Object.assign({}, state.edits);
+    const idColumn = params.context.idColumn, rows = [];
     params.api.forEachNode(node => { if (node.data && edits[String(node.data[idColumn])]) rows.push(node); });
     rows.forEach(node => {
         const {__manualStageTarget: target, __before, ...cells} = edits[String(node.data[idColumn])];
         if (target) node.data.__manualStageTarget = target;
         Object.keys(cells).forEach(field => { if (field !== idColumn) node.setDataValue(field, cells[field]); });
     });
-}""".replace("TABLE_MEMORY", TABLE_MEMORY))
+    if (state.born !== state.session && rows.length < Object.keys(edits).length) {
+        params.api.dispatchEvent({type: 'RESTORED_EVENT', api: params.api});
+    }
+}""".replace("TABLE_MEMORY", TABLE_MEMORY).replace("RESTORED_EVENT", RESTORED_EVENT))
 
 # Guardar vuelve a crear la tabla: regresa, una sola vez, a la fila y la columna que se estaban
 # capturando. Se intenta dos veces por si las filas aún no están dibujadas.
@@ -118,7 +147,8 @@ COLLECT_ROWS = JsCode("""function(params) {
         edit[field] = event.data[field] ?? null;
         if (field === 'STATUS') edit.__manualStageTarget = event.data.__manualStageTarget ?? null;
         // Regresó a como estaba: no es un cambio, ni debe pisar lo que otra persona guarde después.
-        if (String(edit[field] ?? '') === String(edit.__before[field] ?? '')) {
+        // Lo que viene de otra sesión sí viaja: la hoja pudo cambiar y hay que decirlo.
+        if (state.born === state.session && String(edit[field] ?? '') === String(edit.__before[field] ?? '')) {
             delete edit[field]; delete edit.__before[field];
             if (field === 'STATUS') delete edit.__manualStageTarget;
             if (!Object.keys(edit.__before).length) delete state.edits[id];
@@ -152,14 +182,19 @@ def pressed_with_last_cell(pressed, key, rerun):
 def _plain(value):
     text = "" if value is None or value != value else str(value).strip()
     text = re.sub(r"^(\d{4})[/-](\d\d)[/-](\d\d)[T ]?", r"\3/\2/\1 ", text).strip()  # Como la escribe el calendario.
-    return re.sub(r"^(-?\d+)\.0+$", r"\1", text)
+    return re.sub(r"^(-?\d+)(\.\d*?)0+$", lambda number: (number[1] + number[2]).rstrip("."), text)
+
+
+def quoted(value):
+    """Lo escrito tal cual, dentro de un aviso: «$500 y debe $300» se leía como fórmula."""
+    return "«" + re.sub(r"([\\`*_~$:#<\[\]])", r"\\\1", re.sub(r"\s+", " ", str(value))) + "»"
 
 
 def warn_lost(lost):
     """Lo editado en otra sesión que ya no se puede guardar sin pisar a otra persona."""
     if lost:
-        st.warning("\n".join(["Estos pedidos cambiaron en Google Sheets mientras no había conexión. Lo que capturaste aquí "
-                              "**no se guardará**: guarda lo demás o pulsa Actualizar datos y, si hace falta, vuelve a capturarlo.",
+        st.warning("\n".join(["Estos pedidos ya no están como cuando los editaste. Lo que capturaste aquí **no se guardará**: "
+                              "guarda lo demás o pulsa Actualizar datos y, si hace falta, vuelve a capturarlo.",
                               "", *lost]))
 
 
@@ -182,8 +217,8 @@ def response_frame(grid, response, id_column):
         matches = edited[id_column].astype(str).eq(str(row.get(id_column, "")))
         before, name = row.get(BEFORE_FIELD) or {}, str(row.get(id_column, "")).replace("|", " · ")
         if not matches.any() and before and inherited:
-            lost.append(f"- **{name}** ya no está en esta tabla. Capturaste " + "; ".join(
-                f"{column}: «{_plain(row.get(column))}»" for column in before))
+            lost.append(f"- **{name}** no está en esta tabla: ya se guardó, alguien lo movió o su hoja no cargó. "
+                        "Capturaste " + "; ".join(f"{column}: {quoted(_plain(row.get(column)))}" for column in before))
         elif not matches.any():
             # Conserva anomalías para que la validación de identidad las rechace.
             edited = pd.concat([edited, pd.DataFrame([row])], ignore_index=True)
@@ -191,7 +226,7 @@ def response_frame(grid, response, id_column):
             for column in grid.columns.intersection(row):
                 now = _plain(grid.loc[matches, column].iloc[0])
                 if inherited and column in before and now not in (_plain(before[column]), _plain(row[column])):
-                    lost.append(f"- **{name}** · {column}: capturaste «{_plain(row[column])}» y ahora dice «{now}»")
+                    lost.append(f"- **{name}** · {column}: capturaste {quoted(_plain(row[column]))} y ahora dice {quoted(now)}")
                 else:
                     edited.loc[matches, column] = row[column]
     if response.get("selectedIds") is not None and "SELECCIONAR" in edited:
