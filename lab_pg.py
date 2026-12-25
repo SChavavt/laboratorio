@@ -7520,15 +7520,16 @@ def render_paused_workbench(
 ) -> None:
     """Muestra el archivo temporal y permite devolver cada caso a su flujo."""
     table = recent_first(table)
-    expanded = bool(st.session_state.get("workbench_paused_expanded", False))
     paused_pending = workbench_paused_pending_count() > 0
-    if not expanded and paused_pending:
+    if paused_pending and not st.session_state.get("workbench_paused_expanded"):
         # Cerrar el expander desmonta la grilla; si hay cambios de etapa sin
         # guardar se perderían en silencio. Se mantiene abierto hasta que el
         # usuario guarde o descarte.
-        expanded = True
         st.session_state["workbench_paused_expanded"] = True
         st.toast("Tienes cambios sin guardar en Confección en pausa: vuelve a abrirla para guardarlos o descartarlos.", icon="⚠️")
+    if "workbench_paused_expanded" in st.session_state:
+        # Se vuelve a escribir para que siga abierta cuando al reactivar cambia la cantidad de su título.
+        st.session_state["workbench_paused_expanded"] = st.session_state["workbench_paused_expanded"]
     st.markdown('<div id="confeccion-en-pausa"></div>', unsafe_allow_html=True)
     # on_change="rerun" hace que abrir/cerrar dispare una corrida real de
     # Python en vez de un simple toggle de CSS en el navegador. Sin esto, la
@@ -7536,7 +7537,7 @@ def render_paused_workbench(
     # queda visible una línea vertical vacía al abrirlo manualmente.
     expander = st.expander(
         f"🚫 Confección en pausa · {len(table)} pedido(s)",
-        expanded=expanded,
+        expanded=False,  # Fijo: si cambiara, tras un reinicio la sección volvería cerrada.
         key="workbench_paused_expanded",
         on_change="rerun",
     )

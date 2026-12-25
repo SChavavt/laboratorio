@@ -3894,16 +3894,28 @@ def take_feedback(pending: int, origin: str = "") -> list[str]:
     untouched = errors[-1:] == [NOTHING_SAVED]
     if not (untouched and pending):
         st.session_state.pop(key, None)
-        if untouched:  # Lo que faltaba guardar ya se descartó o se dejó como estaba.
+        # Lo que faltaba guardar ya se descartó o se dejó como estaba; una etapa sola no queda pendiente.
+        if untouched and not st.session_state.pop(f"{key}_stage", False):
             return []
     if saved:
         st.toast(origin + (message or "Guardado: " + ", ".join(saved)), icon="✅")
     errors = [origin + error for error in errors]
     if pending and not saved:
         return errors
+    if errors:  # La tabla vuelve limpia y el botón queda lejos de aquí: que se vea donde esté la persona.
+        st.toast("  \n".join(errors), icon="⚠️", duration="long")
     for error in errors:
         st.error(error)
     return []
+
+
+def save_stage(source: pd.DataFrame, target: str, current_user: str, definitions: dict) -> tuple[list[str], list[str]]:
+    """Cambia sólo la etapa. No deja nada pendiente: si se corta la señal a medio guardar, take_feedback lo dice al volver."""
+    mark = tracking_key("aligners_feedback") + "_stage"
+    st.session_state[mark] = True
+    result = save_workbench_changes(source, source, source.assign(**{STATUS_COLUMN: target}), current_user, definitions)
+    st.session_state.pop(mark, None)
+    return result
 
 
 def show_untouched_save(errors: list[str]) -> None:
@@ -4542,10 +4554,7 @@ def render_status_only_change(row: pd.Series, current_user: str, definitions: di
                           key=tracking_key(f"aligners_status_only_{identifier}"))
     if st.button("Guardar etapa", type="primary", disabled=not target,
                  key=tracking_key(f"aligners_status_only_save_{identifier}")):
-        source = pd.DataFrame([row])
-        edited = source.copy()
-        edited[STATUS_COLUMN] = target
-        saved, errors = save_workbench_changes(source, source, edited, current_user, definitions)
+        saved, errors = save_stage(pd.DataFrame([row]), target, current_user, definitions)
         if saved:
             st.session_state[tracking_key("aligners_feedback")] = (saved, errors, f"{order_detail.order_title(row)} guardado.")
             rerun_active_tab()
@@ -4581,9 +4590,7 @@ def render_case_actions(
             st.caption("Sólo aparecen etapas y pausas permitidas para todos los pedidos marcados.")
             if st.button(f"Aplicar a {len(selected)} pedidos", disabled=not target,
                          key=tracking_key("aligners_bulk_apply")):
-                edited = selected.copy()
-                edited[STATUS_COLUMN] = target
-                _, errors = save_workbench_changes(selected, selected, edited, current_user, definitions)
+                _, errors = save_stage(selected, target, current_user, definitions)
                 if errors[-1:] != [NOTHING_SAVED]:
                     rerun_active_tab()
                 st.session_state.pop(tracking_key("aligners_feedback"), None)  # Se dice aquí mismo.
@@ -5541,6 +5548,9 @@ def save_general_changes(batches: list[dict[str, Any]], current_user: str) -> li
 
 
 def _save_general_changes(batches: list[dict[str, Any]], current_user: str) -> list[str]:
+    for _, sheet in GENERAL_ORIGINS:  # El aviso de un intento anterior ya no aplica.
+        with order_sheet_scope(sheet):
+            st.session_state.pop(tracking_key("aligners_feedback"), None)
     stopped = False
     for batch in batches:
         source = batch["source"]

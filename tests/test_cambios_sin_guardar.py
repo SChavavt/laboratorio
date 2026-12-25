@@ -128,6 +128,51 @@ def test_paused_stage_counts_as_pending_and_has_its_own_discard():
     assert sheet_row(at, "002")[app.STATUS_COLUMN] == app.PAUSED_STATUS
 
 
+def test_paused_stays_open_after_reactivating_and_after_a_restart():
+    """Su estado inicial cambiaba: tras un reinicio volvía cerrada y escondía la etapa elegida."""
+    at = apparatus(case("004", app.PAUSED_STATUS))
+    paused = lambda: next(item for item in at.expander if "Confección en pausa" in item.label)
+    number = paused().proto.id
+    at.session_state["workbench_paused_expanded"] = False
+    at.run()
+    assert paused().proto.id == number  # Con otro número la página no la reconoce y la deja cerrada.
+    at.session_state["workbench_paused_expanded"] = True
+    at.run()
+    edit(at, "workbench_paused", "002")
+    at.run()
+    edit(at, "workbench_paused", "002")
+    at.button(key="save_paused_workbench").click().run()
+    assert not at.exception and "1 pedido(s)" in paused().label
+    assert paused().proto.expanded and at.button(key="save_paused_workbench")
+
+
+def test_a_filter_released_while_its_section_was_closed_is_shown_when_it_opens_again():
+    """Tras reactivar, la búsqueda de Enviados salía vacía y la lista seguía filtrada: «0 de 727»."""
+    at = AppTest.from_string(f'''
+import sys
+sys.path.insert(0, {str(ROOT)!r})
+import streamlit as st
+from grid_interactions import held
+locked = st.session_state.get("pending", False)
+if not st.session_state.get("closed"):
+    st.text_input("Buscar pedido", key=held("search", locked), disabled=locked)
+    if st.button("Guardar etapas"):
+        st.session_state.update(pending=False, closed=True)
+        st.rerun()
+''').run()
+    at.text_input[0].set_value("900").run()
+    at.session_state["pending"] = True
+    at.run()
+    at.button[0].click().run()
+    assert not at.text_input
+    at.session_state["closed"] = False
+    at.run()
+    assert not at.exception
+    assert at.text_input[0].proto.set_value and at.text_input[0].proto.value == "900"
+    at.run()
+    assert not at.text_input[0].proto.set_value  # Sólo una vez: después manda lo que se escriba.
+
+
 def test_paused_save_waits_for_the_main_table_and_neither_erases_the_other():
     at = apparatus()
     at.text_input(key="workbench_sent_search").set_value("900").run()

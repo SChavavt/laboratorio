@@ -224,6 +224,36 @@ def test_a_bulk_stage_change_that_failed_is_always_told(page, book, view):
 
 
 @pytest.mark.parametrize("view", VIEWS)
+def test_a_bulk_stage_change_that_failed_while_the_signal_was_cut_is_told_on_return(page, book, view):
+    """No queda como cambio pendiente: sin aviso parecía que la etapa sí se había aplicado."""
+    at = page(view)
+    browser(at, selected=["001", "002"])
+    at.run()
+    stage = next(item for item in at.selectbox if item.label == "Etapa para todos")
+    stage.select(next(option for option in stage.options if SECOND in option)).run()
+    book.on("read", LOG, error=api_error(503), do=lambda _: cut_signal_once(), times=3)
+    button(at, "Aplicar a 2 pedidos").click().run()
+    assert not at.exception and not book.count("write")
+    assert "No se guardó nada" in at.error[-1].value and "Google" in at.toast[0].value
+    at.run()
+    assert not at.error
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_the_order_that_was_not_saved_is_told_wherever_the_person_is(page, book, view):
+    """El aviso queda arriba de la tabla, fuera de la pantalla: sólo se veía «Guardado» de los demás."""
+    at = page(view)
+    browser(at, {"001": {"NOMBRE PACIENTE": "Ana"}, "002": {"NOMBRE PACIENTE": "Beto"}})
+    at.run()
+    book.tabs[MAIN][3][4] = "De otra persona"
+    press_save(at)
+    assert not at.exception
+    saved, failed = [item.value for item in at.toast]
+    assert "002: Otro usuario cambió NOMBRE PACIENTE" in failed and failed.endswith(at.error[0].value)
+    assert "Guardado: 001" in saved
+
+
+@pytest.mark.parametrize("view", VIEWS)
 def test_a_rejected_value_put_back_as_it_was_leaves_no_notice(page, book, view):
     """Volvía a salir arriba de la tabla, la empujaba y se perdía lo que se tecleaba enseguida."""
     at = page(view)

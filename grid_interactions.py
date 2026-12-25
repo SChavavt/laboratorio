@@ -89,8 +89,13 @@ def held(key, locked):
 
     En una sesión nueva el filtro y la tabla editada llegan juntos: Streamlit descarta el valor
     de un control que se bloquea antes del siguiente clic, y al quitarse el filtro cambiaba la tabla.
+    Se manda una vez más ya sin bloqueo: si la sección se cierra al guardar, al reabrirla el
+    navegador dibujaba el filtro vacío y aquí seguía puesto.
     """
-    if locked and key in st.session_state:
+    released = st.session_state.pop(f"{key}_held", False)
+    if locked:
+        st.session_state[f"{key}_held"] = True
+    if (locked or released) and key in st.session_state:
         st.session_state[key] = st.session_state[key]
     return key
 
@@ -143,12 +148,16 @@ COLLECT_ROWS = JsCode("""function(params) {
         // reinicia, los datos viejos de esta pantalla pisarían los que otra persona guardó.
         const id = String(event.data[idColumn]), field = event.colDef.field;
         const edit = state.edits[id] || (state.edits[id] = {[idColumn]: event.data[idColumn], __before: {}});
-        if (!(field in edit.__before)) edit.__before[field] = event.oldValue ?? null;
+        const made = state.made || (state.made = {}), cell = JSON.stringify([id, field]);
+        if (!(field in edit.__before)) {
+            edit.__before[field] = event.oldValue ?? null;
+            made[cell] = state.session;
+        }
         edit[field] = event.data[field] ?? null;
         if (field === 'STATUS') edit.__manualStageTarget = event.data.__manualStageTarget ?? null;
         // Regresó a como estaba: no es un cambio, ni debe pisar lo que otra persona guarde después.
         // Lo que viene de otra sesión sí viaja: la hoja pudo cambiar y hay que decirlo.
-        if (state.born === state.session && String(edit[field] ?? '') === String(edit.__before[field] ?? '')) {
+        if ([state.born, made[cell]].includes(state.session) && String(edit[field] ?? '') === String(edit.__before[field] ?? '')) {
             delete edit[field]; delete edit.__before[field];
             if (field === 'STATUS') delete edit.__manualStageTarget;
             if (!Object.keys(edit.__before).length) delete state.edits[id];
@@ -182,12 +191,17 @@ def pressed_with_last_cell(pressed, key, rerun):
 def _plain(value):
     text = "" if value is None or value != value else str(value).strip()
     text = re.sub(r"^(\d{4})[/-](\d\d)[/-](\d\d)[T ]?", r"\3/\2/\1 ", text).strip()  # Como la escribe el calendario.
-    return re.sub(r"^(-?\d+)(\.\d*?)0+$", lambda number: (number[1] + number[2]).rstrip("."), text)
+    return re.sub(r"^(-?\d+)\.0+$", r"\1", text)
+
+
+def _as_stored(value):
+    """Como queda en la hoja si es un número: 1700.50 vuelve como 1700.5."""
+    return re.sub(r"^(-?\d+\.\d*?)0+$", r"\1", _plain(value))
 
 
 def quoted(value):
     """Lo escrito tal cual, dentro de un aviso: «$500 y debe $300» se leía como fórmula."""
-    return "«" + re.sub(r"([\\`*_~$:#<\[\]])", r"\\\1", re.sub(r"\s+", " ", str(value))) + "»"
+    return "«" + re.sub(r"([\\`*_~$:#<&\[\]])", r"\\\1", re.sub(r"\s+", " ", str(value))) + "»"
 
 
 def warn_lost(lost):
@@ -225,7 +239,7 @@ def response_frame(grid, response, id_column):
         else:
             for column in grid.columns.intersection(row):
                 now = _plain(grid.loc[matches, column].iloc[0])
-                if inherited and column in before and now not in (_plain(before[column]), _plain(row[column])):
+                if inherited and column in before and now != _plain(before[column]) and _as_stored(now) != _as_stored(row[column]):
                     lost.append(f"- **{name}** · {column}: capturaste {quoted(_plain(row[column]))} y ahora dice {quoted(now)}")
                 else:
                     edited.loc[matches, column] = row[column]

@@ -236,14 +236,36 @@ console.log(JSON.stringify(adopted.sent().editedRows));
     assert sent == [{'id': '001', 'notes': 'Antes', '__before': {'notes': 'Antes'}}]
 
 
+def test_an_edit_undone_after_reconnecting_does_not_travel():
+    """En otra reconexión se avisaba que no se guardaría algo que nadie había capturado."""
+    sent = run_js(MOUNT + '''
+mount('a').edit(0, 'notes', 'Nota');
+const adopted = mount('b', 's2', true);
+adopted.edit(1, 'notes', 'Provisional');
+adopted.edit(1, 'notes', 'Antes');
+console.log(JSON.stringify(adopted.sent().editedRows.map(row => row.id)));
+''', codes=[javascript(code) for code in COLLECT_AND_RESTORE])
+    assert sent == ['001']
+
+
+@pytest.mark.parametrize('before, now', [('25.1', '25.10'), ('2.50', '2.5'), ('007', '7')])
+def test_a_text_that_only_looks_like_the_same_number_is_not_replaced(before, now):
+    interactions.st.session_state[interactions.TABLES_KEY] = {'session': 's2', 'first': {}}
+    row = {'id': '001', 'notes': 'Lista', '__before': {'notes': before}}
+    edited = interactions.response_frame(pd.DataFrame([{'id': '001', 'notes': now}]),
+                                         {'editedRows': [row], 'born': 's1'}, 'id')
+    assert edited.attrs['lost'] == [f'- **001** · notes: capturaste «Lista» y ahora dice «{now}»']
+    assert edited.loc[0, 'notes'] == now
+
+
 def test_the_notice_shows_what_was_typed_and_ignores_the_zeros_google_drops():
     interactions.st.session_state[interactions.TABLES_KEY] = {'session': 's2', 'first': {}}
     grid = pd.DataFrame([{'id': '001', 'amount': 1700.5, 'notes': '$800', 'whole': 10}], dtype=object)
-    typed = {'amount': '1700.50', 'notes': 'Pago $500 y debe $300\n\n- [x] *hoy*', 'whole': '100'}
+    typed = {'amount': '1700.50', 'notes': 'Pago $500 & debe $300\n\n- [x] *hoy*', 'whole': '100.50'}
     row = {'id': '001', **typed, '__before': dict.fromkeys(typed, '')}
     lost = interactions.response_frame(grid, {'editedRows': [row], 'born': 's1'}, 'id').attrs['lost']
-    assert lost == [r'- **001** · notes: capturaste «Pago \$500 y debe \$300 - \[x\] \*hoy\*» y ahora dice «\$800»',
-                    '- **001** · whole: capturaste «100» y ahora dice «10»']
+    assert lost == [r'- **001** · notes: capturaste «Pago \$500 \& debe \$300 - \[x\] \*hoy\*» y ahora dice «\$800»',
+                    '- **001** · whole: capturaste «100.50» y ahora dice «10»']
 
 
 def test_edits_of_another_session_never_replace_what_someone_else_saved():
