@@ -8582,7 +8582,7 @@ def render_forms_notices(slot: Any, current_user: str) -> None:
 
 
 def render_new_session_notice() -> None:
-    """Avisa en la página abierta que lo que no se había guardado se perdió.
+    """Avisa en la página abierta que lo que no se había guardado pudo perderse.
 
     Si el servidor se reinicia, o tras más de dos minutos sin conexión, la página
     vuelve sola pero con una sesión nueva, y Streamlit no lo dice. El navegador
