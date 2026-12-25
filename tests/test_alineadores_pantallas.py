@@ -317,13 +317,16 @@ def test_the_page_forgets_a_saved_table_that_was_left_without_orders(page, book,
 
 def test_the_notice_of_a_card_shows_the_amounts_as_they_were_written(page, book):
     at = page(TRACKING)
-    draft = {"baseline": {"ADEUDO": ""}, "changes": {"ADEUDO": "$500"}}
-    row = {app.ID_COLUMN: "001", "ADEUDO": "$900"}
+    draft = {"baseline": {"ADEUDO": "", "PAGO": "", "DETALLE COMENTARIOS": ""},
+             "changes": {"ADEUDO": "$500", "DETALLE COMENTARIOS": "Debe $20 y $30"}}
+    row = {app.ID_COLUMN: "001", "ADEUDO": "$900", "PAGO": "$1", "DETALLE COMENTARIOS": "Debe $20 y $30"}
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(app, "saved_order", lambda _: app.pd.Series(row))
         patch.setattr(app, "_order_draft", lambda *_: draft)
-        assert app.update_conflicted_draft("aligners", "001", ["ADEUDO"])
-    assert r"ADEUDO ahora es «\$900» y tú capturaste «\$500»" in draft["notice"]
+        assert app.update_conflicted_draft("aligners", "001", ["ADEUDO", "PAGO"])
+    for text in (r"ADEUDO ahora es «\$900» y tú capturaste «\$500»", r"PAGO ahora es «\$1»",
+                 r"COMENTARIOS ya se había guardado como «Debe \$20 y \$30»"):
+        assert text in draft["notice"]
 
 
 @pytest.mark.parametrize("view", VIEWS)
