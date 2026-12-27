@@ -85,7 +85,8 @@ valida este permiso antes de escribir, además de bloquear los controles.
    cambios manuales se distinguen en la bitácora. La ficha se bloquea mientras
    haya cambios pendientes en las tablas de Enviados y Pausados.
    Admin, Jime y Lesly conservan acceso a todas las áreas y su excepción de pagos;
-   Vero conserva sus permisos limitados a sus propias transiciones. Reactivar
+   Vero conserva sus permisos limitados a sus propias transiciones; el botón de su
+   pestaña sólo avanza, y para pausar se usa la tabla o la ficha. Reactivar
    pedidos pausados o enviados sigue siendo una acción del histórico. Las fechas
    editables abren calendario y, cuando corresponde, hora; **Ahora** registra
    el momento de Ciudad de México y los valores antiguos se conservan al cancelar.

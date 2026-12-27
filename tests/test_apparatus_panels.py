@@ -429,6 +429,20 @@ def test_vero_comment_stays_with_its_order(book, vero):
     assert all("platina" not in entry["COMENTARIOS_CAMBIO"] for entry in book.all("002", TIEMPOS))
 
 
+def test_vero_button_never_offers_to_pause(book, vero):
+    """Desde su última etapa el pedido pasa a otra área: ahí sólo quedaba la pausa."""
+    vero.mark(1)
+    someone_changes(book, "002", "LISTO P/EMPAQUETADO")
+    press(vero.run(), "Cambiar a GENERACIÓN DE GUÍA")
+    press(vero, "Entendido")
+    assert vero.selectbox[0].value == "002" and not [button for button in vero.button if "Cambiar a" in button.label]
+    assert any("No hay un siguiente STATUS permitido para Vero" in info.value for info in vero.info)
+    assert changed_orders(book) == {"002": "GENERACIÓN DE GUÍA"}
+    # Pausar sigue disponible para ella en la tabla y en la ficha.
+    row = pd.Series({"APARATO": "MSE", "STATUS": "GENERACIÓN DE GUÍA"})
+    assert any(app.PAUSED_STATUS in option for option in app.workbench_stage_options(row, "Vero"))
+
+
 # ==============================
 # Impresión y avance por lote
 # ==============================

@@ -6365,7 +6365,9 @@ def render_vero_tab(current_user: str) -> None:
     allowed_targets = [
         status
         for status in get_allowed_next_statuses(apparatus, current_status)
-        if status != current_status and is_transition_allowed_for_user("Vero", current_status, status, apparatus)
+        # El botón sólo avanza: pausar o cancelar se elige en la tabla o en la ficha.
+        if status not in (current_status, PAUSED_STATUS, "CANCELO")
+        and is_transition_allowed_for_user("Vero", current_status, status, apparatus)
     ]
     next_status = allowed_targets[0] if allowed_targets else ""
     # Con pedido y etapa en las claves, ni el comentario ni un clic que llega
