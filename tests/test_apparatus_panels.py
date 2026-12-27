@@ -434,6 +434,20 @@ def test_the_time_never_starts_twice_nor_in_a_stage_already_left(book, monkeypat
     assert book.rows[TIEMPOS] == before
 
 
+@pytest.mark.parametrize("step, status", [("append", 503), ("write", 400)])
+def test_a_timer_that_google_left_halfway_keeps_the_payment(book, card, step, status):
+    paid = {"PAGO_ESTADO": "Anticipo autorizado", "PUEDE_AVANZAR": "Sí", "PAGO_VALIDADO_POR": "Lesly", "PAGO_COMPROBANTE": "pagos/002/r.pdf"}
+    at = card("PAGO CONFECCIÓN", paid, {"PAGO_ESTADO": "Pendiente", "PUEDE_AVANZAR": "No"}, user="Vero")
+    book.plan[step, TIEMPOS] = [api_error(status)]
+    press(at, START_TIMER)
+    assert "No se terminó de iniciar el conteo de 002" in errors(at)
+    assert errors(at).count("Actualizar datos") == (status == 503)  # Una vez: ya lo dice el motivo.
+    press(at.run(), START_TIMER)
+    assert not errors(at) and open_stages(book, "002") == ["PAGO CONFECCIÓN"]
+    opened = book.all("002", TIEMPOS)[-1]
+    assert not opened["FECHA_FIN"] and {column: opened[column] for column in paid} == paid
+
+
 def test_the_notice_of_the_timer_never_waits_for_another_stage(book, page):
     book.rows[ESTATUS][3][2] = LAB
     book.rows[TIEMPOS].pop(2)

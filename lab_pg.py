@@ -3868,7 +3868,9 @@ def register_status_change(
 
     ``values`` es TIEMPOS_APARATOS recién leída con ``read_tiempos_values``;
     leerla antes de escribir STATUS evita dejar la etapa sin su tiempo.
-    ``payment`` es el pago ya capturado en esta misma etapa (ver registered_payment).
+    ``payment`` es el pago ya capturado en esta misma etapa (ver registered_payment):
+    se abre el registro que lo lleva antes de cerrar los que ya lo tenían, para que
+    una falla de Google a la mitad no lo deje sólo en uno cerrado.
     """
 
     new_status = normalize_status_alias(new_status)
@@ -3888,11 +3890,12 @@ def register_status_change(
     try:
         is_terminal = normalize_text(new_status) in {normalize_text(status) for status in TERMINAL_STATUSES}
         # La encuesta y CANCELO no abren tiempo, pero sí queda registrado quién y cuándo.
-        closed = close_previous_active_time(
+        close = lambda: close_previous_active_time(
             previous_identifier or identifier, values,
             next_status=new_status if is_terminal else "",
             comment=f"{combined_comment}\nRegistró {current_user}, {now:%Y-%m-%d %H:%M:%S}",
             files_url=files_url)
+        closed = payment is None and close()
         if is_terminal and closed:
             return
 
@@ -3944,6 +3947,8 @@ def register_status_change(
                 value_input_option="RAW", insert_data_option="INSERT_ROWS",
             ),
             was_logged, retries=TIEMPOS_RETRIES)
+        if payment is not None:
+            close()
     finally:
         clear_sheet_data_cache()
 
@@ -5539,9 +5544,7 @@ def initialize_stage_timer(*, identifier: str, row: pd.Series, current_user: str
                 payment=registered_payment(this_stage) if status in PAYMENT_STATUSES else None)
         except Exception as exc:
             reset_workbench()
-            return (f"No se terminó de iniciar el conteo de {identifier}. {save_error_text(exc)} "
-                    "Pulsa Actualizar datos y vuelve a intentar"
-                    + ("; después revisa si hay que capturar otra vez su pago." if status in PAYMENT_STATUSES else "."))
+            return f"No se terminó de iniciar el conteo de {identifier}. {save_error_text(exc)}"
         st.session_state["workbench_feedback"] = ([f"{identifier}: {note}"], [])
     reset_workbench()
     st.session_state["stage_timer_note"] = (identifier, note)
