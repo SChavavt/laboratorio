@@ -28,8 +28,8 @@ import streamlit as st
 from google.oauth2.service_account import Credentials
 from google_access import google_error_kind, google_error_text, limit_client, literal_text, run_gsheets_request
 from streamlit.errors import StreamlitAPIException
-from guias_clientes import (SavedAddress, build_client_directory, parse_datetime_series, saved_address_labels,
-                            street_key, unique_labels)
+from guias_clientes import (SavedAddress, build_client_directory, interior_key, parse_datetime_series,
+                            saved_address_labels, street_interior, street_key, unique_labels)
 from guias_lectura import UPLOAD_TYPES, Lectura, combinar_lecturas, leer_archivo, leer_texto, normalizar
 from page_errors import show_load_error
 from save_guard import uninterrupted
@@ -982,7 +982,11 @@ def is_another_address(address: Mapping[str, Any], version: int) -> bool:
         new = comparable(clean_cell(address.get(key)))
         if old and new and old != new:
             return True
-    return False
+    # Otro interior en el renglón de la misma calle ("… 100 Int. 305") también es otra dirección.
+    new = street_interior(clean_cell(address.get("calle_numero")))
+    old = {interior_key(clean_cell(st.session_state.get(form_key("interior", version)))),
+           street_interior(clean_cell(st.session_state.get(form_key("calle_numero", version))))} - {""}
+    return bool(new and old and new not in old)
 
 
 def previous_place(version: int) -> list[str]:

@@ -1006,6 +1006,8 @@ PEGADO = "Nombre: JUAN MEJIA\nCalle: {calle}\nColonia: Sur\nC.P.: {cp}\nCiudad: 
     # Si el mensaje nuevo no trae C.P., el que quedó es de la otra dirección.
     ("Calle Nueva 55", "", {}, "Código Postal, Municipio / Alcaldía, Referencias de dirección"),
     ("AVENIDA REFÓRMA No. 10", "06000", {}, None),  # sólo está escrita de otra forma
+    ("Av. Reforma N° 10 Int. 3-B", "06000", {"interior": "Consultorio 3B"}, None),  # el interior viene con la calle
+    ("Av. Reforma 10 Int. 5", "06000", {"interior": "3B"}, "Interior / Depto, Municipio / Alcaldía, Referencias de dirección"),
     ("Calle Nueva 55", "50000", {"municipio": "", "referencias": ""}, None),  # no quedó nada
     ("Calle Nueva 55", "50000", {"calle_numero": "", "codigo_postal": ""}, None),  # no había dirección
     ("Calle Nueva 55", "50000", {"nombre": "OTRA PERSONA"}, None),  # se reemplaza todo
