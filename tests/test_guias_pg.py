@@ -282,6 +282,10 @@ def test_notice_counts_recent_uncleared_guides_of_arttd_jimena():
     ("2026-09-24 08:00:00", "", 12, True),
     ("2026-09-22 17:00:00", "", 12, False),
     ("2026-09-22 17:00:00", "pendiente", 12, False),
+    # Una celda que sólo trae la hora no dice de qué día es; no se toma como de hoy.
+    ("2026-09-22 17:00:00", "00:08:54", 12, False),
+    ("2026-09-22 17:00:00", "9:30 a. m.", 12, False),
+    ("2026-09-24 08:00:00", "09:30", 12, True),
     # Una fecha sin hora vale desde las 00:00, pero nunca antes de haberse solicitado.
     ("2026-09-22 17:00:00", "2026-09-24", 11, True),
     ("2026-09-22 17:00:00", "2026-09-24", 13, False),

@@ -458,5 +458,5 @@ Usa el mismo registro que ARTTD JIMENA en app_v, para que almacén las vea igual
   **🔄 Actualizar guías** (las dos hojas).
 - Arriba de las pestañas aparece el aviso de solicitudes con guía cargada en las
   últimas 12 h para `ARTTDJIM01`. Se cuentan desde `Fecha_Completado`; si está
-  vacía o no se entiende, desde `Hora_Registro`. Los filtros y el orden de la
+  vacía, no se entiende o sólo trae la hora, desde `Hora_Registro`. Los filtros y el orden de la
   lista siguen siendo por la fecha en que se solicitó.
