@@ -5542,7 +5542,7 @@ def _save_general_changes(batches: list[dict[str, Any]], current_user: str) -> l
     for _, sheet in GENERAL_ORIGINS:  # El aviso de un intento anterior ya no aplica.
         with order_sheet_scope(sheet):
             st.session_state.pop(tracking_key("aligners_feedback"), None)
-    stopped = False
+    stopped, written, untouched = False, False, []
     for batch in batches:
         source = batch["source"]
         with order_sheet_scope(source["sheet"]):
@@ -5556,15 +5556,23 @@ def _save_general_changes(batches: list[dict[str, Any]], current_user: str) -> l
                     source["snapshot"]["definitions"], select_catalog=tracking_form_catalog(), outcome=outcome,
                 )
                 # Si sólo falta la bitácora de esta hoja, las demás sí se pueden guardar.
-                stopped = outcome.get("stopped", False) and not outcome.get("log_missing")
+                log_missing = outcome.get("log_missing", False)
+                stopped = outcome.get("stopped", False) and not log_missing
                 if outcome.get("untouched"):
-                    if batch is batches[0]:
-                        origin = source["origin"].split(" ", 1)[1]  # st.error separa el emoji del principio.
-                        return [*(f"{origin} · {error}" for error in errors[:-1]), errors[-1]]
-                    # Lo de la hoja anterior sí quedó y la tabla se vuelve a crear: aquí hay que capturar otra vez.
-                    again = ", ".join(identifier for identifier, _ in batch["changes"])
-                    st.session_state[tracking_key("aligners_feedback")] = (
-                        [], [*errors[:-1], f"No se guardó: {again}. Vuelve a capturar esos cambios."], "")
+                    untouched.append((batch, errors))
+                    if not (written or log_missing):
+                        break
+                else:
+                    written = True
+    if untouched and not written:  # Nada llegó a ninguna hoja: la tabla se queda como está.
+        return [*(f"{batch['source']['origin'].split(' ', 1)[1]} · {error}"  # st.error separa el emoji del principio.
+                  for batch, errors in untouched for error in errors[:-1]), NOTHING_SAVED]
+    for batch, errors in untouched:
+        # Lo de otra hoja sí quedó y la tabla se vuelve a crear: aquí hay que capturar otra vez.
+        again = ", ".join(identifier for identifier, _ in batch["changes"])
+        with order_sheet_scope(batch["source"]["sheet"]):
+            st.session_state[tracking_key("aligners_feedback")] = (
+                [], [*errors[:-1], f"No se guardó: {again}. Vuelve a capturar esos cambios."], "")
     reset_general_grid()
     return []
 

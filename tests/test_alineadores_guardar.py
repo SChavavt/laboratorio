@@ -504,7 +504,10 @@ def save_general(book):
     app.save_general_changes(batches, "Jime")
 
 
-def test_general_saves_the_other_sheets_when_one_time_log_is_missing(book):
+@pytest.mark.parametrize("missing", [*([log] for log in app.ORDER_TIME_SHEETS.values()),
+                                     [LOG, app.SHEET_POLANCO_TIMES], [*app.ORDER_TIME_SHEETS.values()]])
+def test_general_saves_the_sheets_that_have_their_time_log(book, missing):
+    """Sin importar cuál falta. Si a ninguna le queda la suya, la tabla conserva lo capturado."""
     batches = []
     for origin, sheet in app.GENERAL_ORIGINS:
         source = table(sheet)
@@ -515,13 +518,24 @@ def test_general_saves_the_other_sheets_when_one_time_log_is_missing(book):
                         "changes": app.grid_changes(source, edited, definitions())})
     assert [batch["source"]["sheet"] for batch in batches] == [MAIN, app.SHEET_POLANCO, app.SHEET_AERIS]
     app.st.session_state["aligners_form_catalogs"] = {}
-    del book.tabs[app.SHEET_POLANCO_TIMES]
+    for log in missing:
+        del book.tabs[log]
     app.get_worksheet.clear()
-    app.save_general_changes(batches, "Jime")
-    assert [book.column(sheet, app.STATUS_COLUMN, "001") for _, sheet in app.GENERAL_ORIGINS] == [SECOND, FIRST, SECOND]
-    with app.order_sheet_scope(app.SHEET_POLANCO):
-        saved, errors, _ = app.st.session_state[app.tracking_key("aligners_feedback")]
-    assert not saved and "«TIEMPOS_POLANCO»" in errors[0] and "001. Vuelve a capturar" in errors[-1]
+    revision = app.st.session_state.get(app.GENERAL_REVISION_KEY, 0)
+    kept = app.save_general_changes(batches, "Jime")
+    assert app.st.session_state.get(app.GENERAL_REVISION_KEY, 0) == revision + (len(missing) < 3)
+    assert len(kept) == (4 if len(missing) == 3 else 0) and kept[-1:] == [app.NOTHING_SAVED][:len(kept)]
+    for number, (origin, sheet) in enumerate(app.GENERAL_ORIGINS):
+        log = app.ORDER_TIME_SHEETS[sheet]
+        assert book.column(sheet, app.STATUS_COLUMN, "001") == (FIRST if log in missing else SECOND)
+        with app.order_sheet_scope(sheet):
+            saved, errors, _ = app.st.session_state[app.tracking_key("aligners_feedback")]
+        if log not in missing:
+            assert (saved, errors) == (["001"], [])
+        elif kept:
+            assert kept[number].startswith(origin.split(" ", 1)[1]) and f"«{log}»" in kept[number]
+        else:
+            assert not saved and f"«{log}»" in errors[0] and "001. Vuelve a capturar" in errors[-1]
 
 
 @pytest.mark.parametrize("action", ["tab", "general", "new", "timer"])
