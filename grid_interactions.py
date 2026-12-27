@@ -60,12 +60,15 @@ TABLES_KEY = "lab_tables"
 # El navegador pregunta antes de recargar o cerrar la página, sólo si algo se perdería: lo que la app ya
 # marca «con cambios» (tablas y fichas), lo editado en una tabla a la vista (sin señal no llega al servidor)
 # y lo escrito en las altas, que el servidor no conoce hasta guardarlas, o en una ficha que no ha contestado.
+# Del pago sólo cuentan el link y el archivo: la lista del estado se queda igual después de guardar.
 # Corre en la página y una sola vez: lo que crea un iframe deja de responder cuando Streamlit lo quita.
 ASK_BEFORE_LEAVING = """(() => {
     if (window.labUnsaved) return;
     const guide = '[class*="st-key-guides_primary_tabs_"] [data-testid="stForm"]';
     const fields = ':is([class*="st-key-order_field_"], [class*="st-key-shipment_"], [class*="_new_"][class*="_expander"], '
+        + '[class*="st-key-pago_link_"], [class*="st-key-detail_files_"], [class*="st-key-vero_comment_"], '
         + '[class*="st-key-guides_quick_fill_"], ' + guide + ') :is(input, textarea)';
+    const files = ':is([class*="st-key-pago_comprobante_"], [class*="st-key-detail_files_"]) [data-testid="stFileChip"]';
     const before = new WeakMap(), text = field => String(field.value ?? '').trim();
     // Solicitar guía empieza vacía, menos lo que la app da puesto, y la app puede llenarla sin que nadie toque sus campos.
     const given = ':is([class*="st-key-guides_vendedor_"], [class*="st-key-guides_fecha_"], [class*="st-key-guides_pais_"])';
@@ -77,7 +80,7 @@ ASK_BEFORE_LEAVING = """(() => {
         || Object.values(window.labTables || {}).some(({frame, edits, table, sequence}) => !!frame && frame.isConnected
             && (Object.values(edits).some(differs) && !document.getElementsByClassName(`${table}-${sequence}`).length
                 || !!frame.contentWindow.labTyping && frame.contentWindow.labTyping()))
-        || [...document.querySelectorAll(fields)].some(field => start(field) !== text(field));
+        || !!document.querySelector(files) || [...document.querySelectorAll(fields)].some(field => start(field) !== text(field));
     window.addEventListener('beforeunload', event => {
         if (window.labUnsaved()) { event.preventDefault(); event.returnValue = true; }
     });

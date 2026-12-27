@@ -60,7 +60,7 @@ with patch.multiple(
     forms_notice_sources=lambda user: [],
     get_workbench_form_catalog=lambda: {{}},
     read_sheet_df=read,
-    read_tiempos_values=lambda: [],
+    read_tiempos_values=lambda **_: [],
     register_status_change=lambda **kwargs: None,
     update_row_by_columna_1=update,
     render_case_search=lambda user: st.write("buscar"),
@@ -445,12 +445,14 @@ def test_logout_warns_first_and_leaves_nothing_to_the_next_user():
     at.session_state["workbench_selected_ids"] = ["001"]
     at.session_state["order_detail_choice_apparatus"] = "001"
     at.session_state["logged_out"] = True
+    at.session_state["workbench_sent_save_errors"] = ["900 no se guardó"]
     edit(at, "workbench", "001", "NOMBRE DOCTOR", "Doctora corregida")
     at.button(key="logout_discarding").click().run()
     assert not at.exception
     state = at.session_state.filtered_state
     assert not state.get("authenticated_user")
     assert "workbench_selected_ids" not in state and "order_detail_choice_apparatus" not in state
+    assert "workbench_sent_save_errors" not in state
 
 
 @pytest.mark.parametrize("table, identifier, chosen", [
@@ -700,7 +702,7 @@ const page = window.parent, listeners = {beforeunload: [], focusin: []}, asked =
 const listen = (name, callback) => { (listeners[name] ||= []).push(callback); };
 const write = (field, value) => { listeners.focusin.forEach(notify => notify({target: field})); field.value = value; };
 const document = page.document = {pending: false, read: '', addEventListener: listen, createElement: () => ({remove() {}}),
-    querySelector() { return this.pending ? {} : null; }, querySelectorAll: () => fields,
+    querySelector(names) { return (names.includes('stFileChip') ? this.file : this.pending) ? {} : null; }, querySelectorAll: () => fields,
     getElementsByClassName(name) { return this.read.includes(`"${name}"`) ? [{}] : []; },
     head: {appendChild(script) { new Function('window', 'document', script.textContent)(page, document); return script; }}};
 page.addEventListener = listen;
@@ -737,6 +739,8 @@ window.frameElement.isConnected = true; mount('c'); leave('celda abierta');
 typed = 'Antes'; leave('celda sin tocar');
 document.pending = true; leave('la app cuenta cambios');
 document.pending = false; leave('la app ya no cuenta');
+document.file = true; leave('archivo elegido');
+document.file = false; leave('archivo guardado o quitado');
 const field = (value, ...inside) => ({value, closest: selector => inside.find(name => selector.includes(name)) || null});
 const guide = ['primary_tabs_', 'stForm'], order = field(''), card = field('Doctora');
 fields.push(order, card); leave('alta y ficha abiertas');
@@ -759,6 +763,7 @@ console.log(JSON.stringify({asked, once: listeners.beforeunload.length === 1}));
             "la app aún no lee la edición": True, "la app la leyó y no le falta nada": False, "se escribió algo más": True,
             "otra vista": False, "otra vista, celda abierta": False, "celda abierta": True,
             "celda sin tocar": False, "la app cuenta cambios": True, "la app ya no cuenta": False,
+            "archivo elegido": True, "archivo guardado o quitado": False,
             "alta y ficha abiertas": False, "alta escrita": True, "alta borrada": False,
             "ficha a medio escribir": True, "se guardó: los campos son otros": False,
             "guía sin tocar": False, "la app llenó la guía": True, "la app llenó la guía y se pasó por el campo": True,
@@ -772,6 +777,19 @@ def test_the_browser_question_knows_the_names_the_apparatus_page_draws():
     assert not at.exception and "is-pending" in texts(at) and "querySelector('.is-pending')" in ASK_BEFORE_LEAVING
     new_order = next(item for item in at.expander if "Nuevo pedido" in item.label).proto.id
     assert browser_asks_for(at, "order_field_", "_new_", "_expander") and "_new_" in new_order and "_expander" in new_order
+
+
+def test_the_browser_question_knows_the_payment_the_planning_files_and_the_comment_of_vero():
+    at = apparatus(case("005", "PAGO CONFECCIÓN"), case("006", "EN PLANEACIÓN"), case("007", "ARENADO (EN CONFECCIÓN)"))
+    for identifier, panel, names in [("005", "detail_payment_", ["pago_link_", "pago_comprobante_"]),
+                                     ("006", "detail_files_", ["detail_files_"])]:
+        at.session_state[panel + identifier] = True
+        open_card(at, identifier)
+        assert not at.exception and browser_asks_for(at, *names)
+    at.session_state["authenticated_user"] = at.session_state["current_user"] = "Vero"
+    at.session_state["lab_primary_tabs_Vero"] = app.APP_TAB_OPTIONS["vero"]
+    at.run()
+    assert not at.exception and browser_asks_for(at, "vero_comment_")
 
 
 @pytest.mark.parametrize("identifier, value, before, left", [
