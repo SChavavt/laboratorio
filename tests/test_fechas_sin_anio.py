@@ -31,6 +31,8 @@ def clock(monkeypatch):
     (date(2026, 12, 31), "2 enero", date(2026, 1, 2)),  # Igual que antes: no se adelanta al año próximo.
     (date(2028, 1, 1), "29 febrero", date(2028, 2, 29)),
     (date(2027, 1, 4), "29 febrero", None),
+    # Un número raro o enorme deja sin fecha a esa celda; no detiene toda la tabla.
+    *((date(2027, 1, 4), text, None) for text in ("➊ diciembre", "5512345678 enero")),
     (date(2027, 1, 4), "29 diciembre 2027", date(2027, 12, 29)),  # Con año, se respeta.
     (date(2027, 1, 4), "2027-12-29", date(2027, 12, 29))])
 def test_a_date_without_year_is_never_far_in_the_future(clock, today, text, expected):

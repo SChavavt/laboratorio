@@ -779,13 +779,13 @@ def parse_simple_date(value: Any) -> date | None:
         return None
     normalized = normalize_text(text).replace("/", "-")
     parts = normalized.split()
-    if len(parts) >= 2 and parts[0].isdigit() and parts[1] in SPANISH_MONTHS:
+    if len(parts) >= 2 and parts[0].isdecimal() and parts[1] in SPANISH_MONTHS:
         day, month = int(parts[0]), SPANISH_MONTHS[parts[1]]
         try:
-            if len(parts) >= 3 and parts[2].isdigit():
+            if len(parts) >= 3 and parts[2].isdecimal():
                 return date(int(parts[2]), month, day)
             return date_without_year(day, month, app_today())
-        except ValueError:
+        except (ValueError, OverflowError):
             return None
     parsed = parse_datetime_text(text)
     return None if pd.isna(parsed) else parsed.date()

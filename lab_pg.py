@@ -776,13 +776,13 @@ def parse_simple_date(value: Any) -> date | None:
 
     normalized = normalize_text(text).replace("/", "-")
     parts = normalized.split()
-    if len(parts) >= 2 and parts[0].isdigit() and parts[1] in SPANISH_MONTHS:
+    if len(parts) >= 2 and parts[0].isdecimal() and parts[1] in SPANISH_MONTHS:
         day, month = int(parts[0]), SPANISH_MONTHS[parts[1]]
         try:
-            if len(parts) >= 3 and parts[2].isdigit():
+            if len(parts) >= 3 and parts[2].isdecimal():
                 return date(int(parts[2]), month, day)
             return date_without_year(day, month, app_today())
-        except ValueError:
+        except (ValueError, OverflowError):
             return None
 
     parsed = parse_datetime_text(text, dayfirst=True)
@@ -800,12 +800,12 @@ def parse_spanish_datetime(value: Any) -> datetime | None:
 
     normalized = normalize_text(text).replace("/", "-")
     parts = normalized.split()
-    if len(parts) >= 2 and parts[0].isdigit() and parts[1] in SPANISH_MONTHS:
+    if len(parts) >= 2 and parts[0].isdecimal() and parts[1] in SPANISH_MONTHS:
         day = int(parts[0])
         month = SPANISH_MONTHS[parts[1]]
         year = None
         time_parts = parts[2:]
-        if time_parts and time_parts[0].isdigit() and len(time_parts[0]) == 4:
+        if time_parts and time_parts[0].isdecimal() and len(time_parts[0]) == 4:
             year = int(time_parts[0])
             time_parts = time_parts[1:]
 
@@ -823,7 +823,7 @@ def parse_spanish_datetime(value: Any) -> datetime | None:
         try:
             written = date(year, month, day) if year is not None else date_without_year(day, month, app_today())
             return datetime.combine(written, parsed_time)
-        except ValueError:
+        except (ValueError, OverflowError):
             return None
 
     parsed = parse_datetime_text(text, dayfirst=True)

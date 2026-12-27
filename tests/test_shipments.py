@@ -164,7 +164,7 @@ def test_next_shipment_shows_previous_values_copies_and_saves_only_its_block():
     row = order_row(**{"NO. ALIN SUP": "14", "NO. ALIN INF": "14", "Total": "28",
                        "TEMP. SUP": "0", "TEMP. INF": "0", "NO. ALIN SUP_2": "1-7",
                        "NO. ALIN INF_2": "1-7", "Total_2": "14",
-                       "FECHA PAGO IMPRESIÓN": "25 septiembre", "FECHA ENVÍO": "29 septiembre"})
+                       "FECHA PAGO IMPRESIÓN": "25 septiembre", "FECHA ENVÍO": "29 septiembre 2026"})
     at = AppTest.from_string(editor_script(app.SHEET_ORDERS, row), default_timeout=20).run()
     assert not at.exception
     assert any(item.value == "📦 Enviado: **14** de 28 piezas del plan · faltan 14" for item in at.markdown)
@@ -173,7 +173,7 @@ def test_next_shipment_shows_previous_values_copies_and_saves_only_its_block():
     assert not at.exception
     assert shipment_text(at, "🦷 Alineadores sup.").value == ""
     captions = [item.value for item in at.caption]
-    assert "↳ Envío 1: **1-7**" in captions and f"↳ Envío 1: **29/09/{app.app_today().year}**" in captions
+    assert "↳ Envío 1: **1-7**" in captions and "↳ Envío 1: **29/09/2026**" in captions
     button(at, "📋 Usar las mismas cantidades").click().run()
     assert shipment_text(at, "🦷 Alineadores sup.").value == "1-7"
     shipment_text(at, "🦷 Alineadores sup.").input("8-14").run()
