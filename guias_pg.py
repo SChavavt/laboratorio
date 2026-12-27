@@ -29,7 +29,7 @@ from google.oauth2.service_account import Credentials
 from google_access import google_error_kind, google_error_text, limit_client, literal_text, run_gsheets_request
 from streamlit.errors import StreamlitAPIException
 from guias_clientes import (SavedAddress, build_client_directory, parse_datetime_series, saved_address_labels,
-                            unique_labels)
+                            street_key, unique_labels)
 from guias_lectura import UPLOAD_TYPES, Lectura, combinar_lecturas, leer_archivo, leer_texto, normalizar
 from page_errors import show_load_error
 from save_guard import uninterrupted
@@ -98,6 +98,8 @@ DEFAULT_COUNTRY = "México"
 FORM_FIELD_LABELS = {
     key: "Destinatario" if key == "nombre" else label for label, key in (*DHL_REQUIRED_FIELDS, *DHL_OPTIONAL_FIELDS)
 }
+# Datos del lugar: si la dirección cambia y lo leído no los trae, son de la anterior.
+PLACE_FIELDS = ("calle_numero", "colonia", "codigo_postal", "ciudad", "estado", "interior", "municipio", "referencias")
 
 SOURCE_COLUMNS = [
     "ID_Pedido", "Cliente", "Vendedor_Registro", "Tipo_Envio", "Estado",
@@ -940,6 +942,29 @@ def autofill_form(address: Mapping[str, Any], version: int, *, replace: bool = F
     return filled
 
 
+def is_another_address(address: Mapping[str, Any], version: int) -> bool:
+    """La calle o el C.P. leídos no son los que ya estaban; escritos de otra forma cuentan como iguales."""
+
+    for key, comparable in (("calle_numero", street_key), ("codigo_postal", lambda text: re.sub(r"\D", "", text))):
+        old = comparable(clean_cell(st.session_state.get(form_key(key, version))))
+        new = comparable(clean_cell(address.get(key)))
+        if old and new and old != new:
+            return True
+    return False
+
+
+def previous_address_warning(filled: Sequence[str], version: int) -> list[str]:
+    """Aviso con los datos del lugar que siguen en el formulario y no llenó la dirección nueva."""
+
+    kept = [FORM_FIELD_LABELS[key] for key in PLACE_FIELDS if FORM_FIELD_LABELS[key] not in filled
+            and clean_cell(st.session_state.get(form_key(key, version)))]
+    if not kept:
+        return []
+    if len(kept) == 1:
+        return [f"{kept[0]} quedó de la dirección anterior: revísalo."]
+    return [f"{', '.join(kept[:-1])} y {kept[-1]} quedaron de la dirección anterior: revísalos."]
+
+
 def missing_form_fields(version: int) -> list[str]:
     return [FORM_FIELD_LABELS[key] for _, key in DHL_REQUIRED_FIELDS
             if not clean_cell(st.session_state.get(form_key(key, version)))]
@@ -966,7 +991,10 @@ def apply_reading(lectura: Lectura | None, warnings: Sequence[str], version: int
         return
     if lectura.aviso:
         warnings.append(lectura.aviso)
+    another_address = is_another_address(lectura.direccion, version)
     filled = autofill_form(lectura.direccion, version, folio=lectura.folio)
+    if another_address:
+        warnings += previous_address_warning(filled, version)
     set_autofill_note(version, source=lectura.fuente, filled=filled, warnings=list(dict.fromkeys(warnings)))
     # Otro origen de datos: el buscador de clientes anteriores ya no aplica.
     st.session_state[saved_client_key(version)] = None

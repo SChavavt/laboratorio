@@ -436,7 +436,10 @@ Usa el mismo registro que ARTTD JIMENA en app_v, para que almacén las vea igual
     texto.
   - Si los datos son de otro destinatario que el ya escrito, se reemplaza toda la
     dirección para no mezclar dos clientes; si son del mismo, sólo se completan los
-    campos que vienen. Debajo de los botones se ve qué se llenó y qué falta.
+    campos que vienen. Si trae otra calle u otro C.P., los datos del lugar que no
+    vienen (interior, municipio, referencias…) se conservan y un aviso dice cuáles
+    quedaron de la dirección anterior. Debajo de los botones se ve qué se llenó y
+    qué falta.
   - El OCR usa `tesseract` en el servidor (`packages.txt`); la lectura de PDFs,
     `pdfplumber`. Nada se manda a servicios externos.
 - **📦 Guías cargadas**: sólo solicitudes de guía (`Tipo_Envio = 📋 Solicitudes de

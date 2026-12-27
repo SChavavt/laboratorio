@@ -95,6 +95,21 @@ def _address_key(address: Mapping[str, str]) -> str:
     return f"{street}|{re.sub(r'[^0-9]', '', address.get('codigo_postal', ''))}"
 
 
+# Palabras de una calle que cada quien escribe a su modo; las vacías a veces ni se ponen.
+_STREET_SPELLINGS = {
+    "av": "avenida", "ave": "avenida", "avda": "avenida", "blvd": "boulevard", "bulevar": "boulevard",
+    "calz": "calzada", "carr": "carretera", "cda": "cerrada", "priv": "privada", "prol": "prolongacion",
+    "calle": "", "no": "", "num": "", "numero": "", "ext": "", "exterior": "",
+}
+
+
+def street_key(street: str) -> str:
+    """Misma calle aunque cambien acentos, signos, espacios o abreviaturas ("Av." = "Avenida")."""
+    words = (_STREET_SPELLINGS.get(word, word) for word in re.findall(r"[a-z0-9]+", normalizar(street)))
+    # Entre dos números sí se deja el espacio: "Calle 1 23" no es "Calle 12 3".
+    return re.sub(r"(?<!\d) | (?!\d)", "", " ".join(filter(None, words)))
+
+
 def _name_key(name: str) -> str:
     return re.sub(r"[^a-z0-9 ]", "", normalizar(name)).strip()
 
