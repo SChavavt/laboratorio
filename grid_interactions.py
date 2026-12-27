@@ -53,9 +53,29 @@ TABLE_MEMORY = """(api => {
     const {kind, table, session, first} = api.getGridOption('context'), last = tables[kind];
     const same = last && (last.session === session ? last.table === table : first);
     const state = api.__orderEvents || (same ? last : {edits: {}, sequence: 0, born: session});
-    return tables[kind] = api.__orderEvents = Object.assign(state, {table, session});
+    return tables[kind] = api.__orderEvents = Object.assign(state, {table, session, frame: window.frameElement});
 })"""
 TABLES_KEY = "lab_tables"
+
+# El navegador pregunta antes de recargar o cerrar la página, sólo si algo se perdería: lo que la app ya
+# marca «con cambios» (tablas y fichas), lo editado en una tabla a la vista (sin señal no llega al servidor)
+# y lo escrito en las altas, que el servidor no conoce hasta guardarlas, o en una ficha que no ha contestado.
+# Corre en la página y una sola vez: lo que crea un iframe deja de responder cuando Streamlit lo quita.
+ASK_BEFORE_LEAVING = """(() => {
+    if (window.labUnsaved) return;
+    const fields = ':is([class*="st-key-order_field_"], [class*="st-key-shipment_"], [class*="_new_"][class*="_expander"], '
+        + '[class*="st-key-guides_quick_fill_"], [class*="st-key-guides_primary_tabs_"] [data-testid="stForm"]) '
+        + ':is(input, textarea)';
+    const before = new WeakMap(), text = field => String(field.value ?? '').trim();
+    document.addEventListener('focusin', ({target}) => before.has(target) || before.set(target, text(target)));
+    window.labUnsaved = () => !!document.querySelector('.is-pending')
+        || Object.values(window.labTables || {}).some(({frame, edits}) => !!frame && frame.isConnected
+            && (Object.keys(edits).length > 0 || !!frame.contentWindow.labTyping && frame.contentWindow.labTyping()))
+        || [...document.querySelectorAll(fields)].some(field => before.has(field) && before.get(field) !== text(field));
+    window.addEventListener('beforeunload', event => {
+        if (window.labUnsaved()) { event.preventDefault(); event.returnValue = true; }
+    });
+})();"""
 
 
 def forget_tables():
@@ -262,6 +282,10 @@ def configure_selection(options, grid, id_column, key=""):
     # de ella, como en Guardar cambios, seguían abiertos y lo elegido no contaba como cambio.
     options["onCellEditingStarted"] = JsCode("""function(params) {
         const cell = {rowNodes: [params.node], columns: [params.column]};
+        window.labTyping = () => {  // Para ASK_BEFORE_LEAVING: lo escrito en una celda que sigue abierta.
+            const editor = params.api.getCellEditorInstances(cell)[0];
+            return !!editor && String(editor.getValue() ?? '') !== String(params.value ?? '');
+        };
         const leave = event => {
             const editor = params.api.getCellEditorInstances(cell)[0];
             if (!editor) window.removeEventListener('blur', leave);

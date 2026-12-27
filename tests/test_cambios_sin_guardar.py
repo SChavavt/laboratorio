@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT))
 import alineadores_pg as align
 import lab_pg as app
 from grid_interactions import BEFORE_FIELD, TABLES_KEY, table_context
-from test_dropdown_fields import run_js
+from test_dropdown_fields import COLLECT_AND_RESTORE, MOUNT, javascript, run_js
 from test_workbench import case
 
 PENDING = "sin guardar"
@@ -644,6 +644,53 @@ def test_page_is_told_when_it_comes_back_with_another_session(monkeypatch):
     same, again, other, screen = pages
     assert same == again != other
     assert "|| !true)" in other and "|| !false)" in screen
+
+
+def test_the_browser_asks_before_reloading_only_if_something_would_be_lost(monkeypatch):
+    """Recargar con cambios sin guardar los borraba sin decir nada; preguntar de más cansa y se deja de leer."""
+    pages = []
+    monkeypatch.setattr(app.components, "html", lambda html, height: pages.append(html))
+    monkeypatch.setattr(app.st, "session_state", {})
+    app.render_new_session_notice()
+    assert run_js('''
+const page = window.parent, listeners = {beforeunload: [], focusin: []}, asked = {}, fields = [];
+const listen = (name, callback) => { (listeners[name] ||= []).push(callback); };
+const write = (field, value) => { listeners.focusin.forEach(notify => notify({target: field})); field.value = value; };
+const document = page.document = {pending: false, addEventListener: listen, createElement: () => ({remove() {}}),
+    querySelector() { return this.pending ? {} : null; }, querySelectorAll: () => fields,
+    head: {appendChild(script) { new Function('window', 'document', script.textContent)(page, document); return script; }}};
+page.addEventListener = listen;
+window.frameElement = {isConnected: true, contentWindow: window};
+const leave = name => { let stopped = false;
+    listeners.beforeunload.forEach(ask => ask({preventDefault() { stopped = true; }})); asked[name] = stopped; };
+[1, 2].forEach(() => eval(data.script));  // Cada corrida de la página lo manda otra vez.
+''' + MOUNT + '''
+leave('nada');
+let table = mount('a');
+table.edit(0, 'notes', 'Nota'); leave('celda editada');
+table.edit(0, 'notes', 'Antes'); leave('celda como estaba');
+table.edit(0, 'notes', 'Nota'); mount('b'); leave('guardada o descartada');
+mount('b').edit(1, 'notes', 'Nota'); mount('b'); leave('volvió la señal');
+window.frameElement.isConnected = false; leave('otra vista');
+window.labTyping = () => true; leave('otra vista, celda abierta');
+window.frameElement.isConnected = true; mount('c'); leave('celda abierta');
+window.labTyping = () => false; leave('celda sin tocar');
+document.pending = true; leave('la app cuenta cambios');
+document.pending = false; leave('la app ya no cuenta');
+const order = {value: ''}, card = {value: 'Doctora'};
+fields.push(order, card); leave('alta y ficha abiertas');
+write(order, 'Paciente'); leave('alta escrita');
+write(order, ' '); leave('alta borrada');
+write(card, 'Doctora Uno'); leave('ficha a medio escribir');
+fields.length = 0; leave('se guardó: los campos son otros');
+console.log(JSON.stringify({asked, once: listeners.beforeunload.length === 1}));
+''', script=pages[0].split("<script>")[1].split("</script>")[0], codes=[javascript(code) for code in COLLECT_AND_RESTORE]) == {
+        "once": True, "asked": {
+            "nada": False, "celda editada": True, "celda como estaba": False, "guardada o descartada": False,
+            "volvió la señal": True, "otra vista": False, "otra vista, celda abierta": False, "celda abierta": True,
+            "celda sin tocar": False, "la app cuenta cambios": True, "la app ya no cuenta": False,
+            "alta y ficha abiertas": False, "alta escrita": True, "alta borrada": False,
+            "ficha a medio escribir": True, "se guardó: los campos son otros": False}}
 
 
 def test_edits_the_browser_brings_back_after_a_restart_lock_the_refresh_at_once():

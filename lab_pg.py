@@ -43,8 +43,8 @@ from order_activity import (UNCONFIRMED_ORDER_SECONDS, one_stage_at_a_time, unco
                             ACTIVITY_ORDER_VERSION, edit_timestamp, initialize_recent_order,
                             latest_history_activity, prepare_activity_column, recent_first, reserve_log_id,
                             serialized_order_write, with_history_activity)
-from grid_interactions import (forget_saved_tables, forget_tables, held, password_session, pressed_with_last_cell,
-                               response_frame)
+from grid_interactions import (ASK_BEFORE_LEAVING, forget_saved_tables, forget_tables, held, password_session,
+                               pressed_with_last_cell, response_frame)
 import dropdown_fields
 from copy import deepcopy
 from workbench_grid import BUSINESS_ORDER, STEFANO_COLUMN_HELP, build_grid_options, render_grid
@@ -8593,6 +8593,7 @@ def render_new_session_notice() -> None:
     Si el servidor se reinicia, o tras más de dos minutos sin conexión, la página
     vuelve sola pero con una sesión nueva, y Streamlit no lo dice. El navegador
     recuerda la clave de su sesión y nota el cambio. En la TV no hay quien lo lea.
+    De paso instala, una vez por página, la pregunta del navegador antes de recargar o cerrar.
     """
     session = st.session_state.setdefault("lab_page_session", uuid4().hex)
     show = "false" if forms_notice_hidden() else "true"
@@ -8601,6 +8602,11 @@ def render_new_session_notice() -> None:
         (function () {
           var page = window.parent, doc = page.document, session = "@@SESSION@@", before = page.__labSession;
           var login = "@@LOGIN@@", tables = page.labTables || {};
+          try {
+            var ask = doc.createElement("script");
+            ask.textContent = @@ASK@@;
+            doc.head.appendChild(ask).remove();
+          } catch (e) {}  // Es un extra: el aviso de abajo sale de todos modos.
           if (login) Object.keys(tables).forEach(function (kind) {
             if (tables[kind].session !== login) delete tables[kind];
           });
@@ -8626,7 +8632,8 @@ def render_new_session_notice() -> None:
           box.append(text, close);
           doc.body.appendChild(box);
         })();
-        </script>""".replace("@@SESSION@@", session).replace("@@SHOW@@", show).replace("@@LOGIN@@", password_session()),
+        </script>""".replace("@@SESSION@@", session).replace("@@SHOW@@", show).replace("@@LOGIN@@", password_session())
+        .replace("@@ASK@@", json.dumps(ASK_BEFORE_LEAVING)),
         height=0,
     )
 
