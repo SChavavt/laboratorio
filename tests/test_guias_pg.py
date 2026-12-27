@@ -187,7 +187,7 @@ def sources():
          "Adjuntos_Guia": "https://b/g5.pdf", "id_vendedor": "ARTTDJIM01"},
         {"ID_Pedido": "PED-F", "Cliente": "OTRA VENDEDORA", "Vendedor_Registro": "BLANCA BRASILIA",
          "Tipo_Envio": guia, "Hora_Registro": "2026-09-23 09:00:00", "Adjuntos_Guia": "https://b/g6.pdf"},
-        # Sin nada en Adjuntos_Guia sigue en espera, sin importar Estado ni otras columnas.
+        # Sin nada en Adjuntos_Guia sigue en espera aunque diga Completado o tenga otras columnas.
         {"ID_Pedido": "PED-G", "Cliente": "COMPLETADA", "Vendedor_Registro": "ARTTD JIMENA", "Tipo_Envio": guia,
          "Hora_Registro": "2026-09-24 08:00:00", "Estado": "🟢 Completado", "Adjuntos_Guia": "  "},
         {"ID_Pedido": "PED-H", "Cliente": "DE SCHAVA", "Vendedor_Registro": "SCHAVA", "Tipo_Envio": guia,
@@ -508,6 +508,33 @@ def test_pending_expander_shows_even_without_loaded_guides():
     assert not at.exception
     assert at.expander[0].label == "⏳ En espera de guía: 2"
     assert any("Todavía no hay solicitudes de guía con la guía cargada." in item.value for item in at.info)
+
+
+def test_cancelled_requests_are_listed_but_do_not_count_as_waiting(book):
+    book.current.add("PED-X", "2026-09-10 09:00:00", Cliente="LA MAS VIEJA", Estado="🟣 Cancelado")
+    book.current.add("PED-Y", "2026-09-24 11:00:00", Cliente="LA MAS NUEVA", Estado="CANCELADO")
+    book.current.add("PED-W", "2026-09-24 09:00:00", Cliente="EN ESPERA", Estado="🟡 Pendiente")
+    at = open_guides(guides.GUIDES_TAB_LOADED)
+    expander = at.expander[0]
+    assert not at.exception and expander.label == "⏳ En espera de guía: 1"
+    assert any("Tienes 1 solicitud(es) en espera" in item.value for item in at.info)
+    assert any("La más antigua lleva 3 h" in item.value for item in expander.markdown)
+    table = expander.dataframe[0].value
+    assert table[["Destinatario", "Estado", "En espera"]].values.tolist() == [
+        ["EN ESPERA", "🟡 Pendiente", "3 h"], ["LA MAS NUEVA", "CANCELADO", ""], ["LA MAS VIEJA", "🟣 Cancelado", ""]]
+    assert any("incluye 2 solicitudes canceladas, que no cuentan" in item.value for item in expander.caption)
+
+    # Sólo quedan canceladas: no hay pendientes y la lista se sigue viendo.
+    book.current.values = book.current.values[:2]
+    guides.st.cache_data.clear()
+    on_tab(at, guides.GUIDES_TAB_LOADED).run()
+    expander = at.expander[0]
+    assert not at.exception and expander.label == "⏳ En espera de guía: 0"
+    assert "Tienes" not in screen_texts(at) and "La más antigua" not in screen_texts(at)
+    assert [item.value for item in expander.success] == [
+        "No hay solicitudes en espera: almacén ya subió la guía de todas las que no se cancelaron."]
+    assert expander.dataframe[0].value["Destinatario"].tolist() == ["LA MAS VIEJA"]
+    assert any("incluye 1 solicitud cancelada, que no cuenta" in item.value for item in expander.caption)
 
 
 class FakeOrdersSheet(FakeWorksheet):

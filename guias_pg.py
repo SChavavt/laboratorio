@@ -541,8 +541,8 @@ def _with_request_dates(df: pd.DataFrame) -> pd.DataFrame:
 def _guide_requests(sources: Mapping[str, pd.DataFrame], *, with_guide: bool) -> pd.DataFrame | None:
     """Solicitudes de guía de ambas hojas, separadas sólo por Adjuntos_Guia.
 
-    Con contenido en Adjuntos_Guia almacén ya subió la guía; vacía, la solicitud
-    sigue en espera sin importar su Estado.
+    Con contenido en Adjuntos_Guia almacén ya subió la guía; vacía, todavía no. De
+    esas, las canceladas ya no esperan nada (ver ``cancelled_requests``).
     """
 
     frames = []
@@ -597,13 +597,20 @@ def build_guides_dataset(sources: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
     return df[GUIDE_COLUMNS].reset_index(drop=True)
 
 
+def cancelled_requests(df: pd.DataFrame) -> pd.Series:
+    """Cuáles están canceladas según su Estado ("🟣 Cancelado", con o sin emoji)."""
+
+    return df["Estado"].map(lambda status: "cancelad" in normalizar(status)).astype(bool)
+
+
 def build_pending_dataset(sources: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
-    """Solicitudes de guía en espera: todavía no hay nada en Adjuntos_Guia."""
+    """Solicitudes sin nada en Adjuntos_Guia: primero las que esperan guía y al final las canceladas."""
 
     df = _guide_requests(sources, with_guide=False)
     if df is None:
         return pd.DataFrame(columns=PENDING_COLUMNS)
-    return df[PENDING_COLUMNS].reset_index(drop=True)
+    waiting_first = cancelled_requests(df).sort_values(kind="stable").index
+    return df.loc[waiting_first, PENDING_COLUMNS].reset_index(drop=True)
 
 
 def format_waiting_time(since: Any, now: datetime | None = None) -> str:
@@ -622,14 +629,14 @@ def format_waiting_time(since: Any, now: datetime | None = None) -> str:
 
 
 def pending_table(pending: pd.DataFrame, now: datetime | None = None) -> pd.DataFrame:
-    """Tabla visible de las solicitudes en espera."""
+    """Tabla visible de las solicitudes sin guía; una cancelada ya no lleva tiempo en espera."""
 
     now = now or app_now()
     requested = pending["Fecha_Filtro_Referencia"]
     has_time = pending["Hora_Registro_dt"].notna()
     table = pending.assign(
         Solicitada=requested.dt.strftime("%d/%m/%y %H:%M").where(has_time, requested.dt.strftime("%d/%m/%y")),
-        Espera=requested.map(lambda value: format_waiting_time(value, now)),
+        Espera=requested.map(lambda value: format_waiting_time(value, now)).mask(cancelled_requests(pending), ""),
     )
     table["Solicitada"] = table["Solicitada"].fillna("")
     return table[list(PENDING_TABLE_COLUMNS)].rename(columns=PENDING_TABLE_COLUMNS)
@@ -885,7 +892,7 @@ def render_guides_notice(dataset: pd.DataFrame, pending: pd.DataFrame) -> None:
         preview = format_clients_preview(summary["clientes"])
         clients = f" Destinatarios: {preview}." if preview else ""
         st.info(f"📦 Aviso: tienes {summary['total']} solicitud(es) con guía cargada.{clients}")
-    waiting = len(own_pending(pending))
+    waiting = len(own_pending(pending[~cancelled_requests(pending)]))
     if waiting:
         st.info(f"⏳ Tienes {waiting} solicitud(es) en espera: almacén todavía no carga la guía. "
                 f"Revísalas en {GUIDES_PENDING_LOCATION}.")
@@ -1295,7 +1302,10 @@ def render_refresh_toolbar() -> None:
 
 
 def render_pending_expander(pending: pd.DataFrame) -> None:
-    """Solicitudes a las que almacén todavía no les sube la guía, plegadas en Guías cargadas."""
+    """Solicitudes a las que almacén todavía no les sube la guía, plegadas en Guías cargadas.
+
+    Las canceladas se siguen viendo, pero no cuentan: nadie les va a subir la guía.
+    """
 
     vendors = ["Todos", *GUIDE_VENDORS]
     if st.session_state.get("guides_pending_vendor") not in vendors:
@@ -1304,16 +1314,23 @@ def render_pending_expander(pending: pd.DataFrame) -> None:
     pending = visible_vendor_guides(pending)
     if vendor != "Todos":
         pending = pending[pending["Vendedor_Registro"].astype(str).str.strip().eq(vendor)]
+    waiting = pending[~cancelled_requests(pending)]
+    cancelled = len(pending) - len(waiting)
     # La key fija la identidad del expander: no se pliega cuando cambia el conteo del título.
-    with st.expander(f"{GUIDES_PENDING_LABEL}: {len(pending)}", key="guides_pending_expander"):
+    with st.expander(f"{GUIDES_PENDING_LABEL}: {len(waiting)}", key="guides_pending_expander"):
         st.caption("Almacén todavía no les sube la guía; en cuanto la suba, aparecen en la lista de "
                    f"guías cargadas. Se muestran las de los últimos {GUIDES_HISTORY_DAYS} días.")
         st.columns(2)[0].selectbox("👤 Solicitó", vendors, key="guides_pending_vendor")
+        if waiting.empty:
+            st.success("✅ No hay solicitudes en espera: almacén ya subió la guía de todas"
+                       + (" las que no se cancelaron." if cancelled else "."))
+        if cancelled:
+            st.caption("La lista incluye 1 solicitud cancelada, que no cuenta como pendiente." if cancelled == 1 else
+                       f"La lista incluye {cancelled} solicitudes canceladas, que no cuentan como pendientes.")
         if pending.empty:
-            st.success("✅ No hay solicitudes en espera: almacén ya subió la guía de todas.")
             return
         now = app_now()
-        oldest = pending["Fecha_Filtro_Referencia"].min()
+        oldest = waiting["Fecha_Filtro_Referencia"].min()
         if pd.notna(oldest):
             st.markdown('<div class="guides-summary"><span>🕒 La más antigua lleva '
                         f"{format_waiting_time(oldest, now)}</span></div>", unsafe_allow_html=True)
