@@ -48,7 +48,7 @@ from google_access import (REQUEST_TIMEOUT, RowChanged, TabMissing, UnconfirmedW
                            literal_text, missing_tab, open_workbook, run_gsheets_request, write_row)
 from page_errors import show_load_error
 from save_guard import one_press, uninterrupted, wait_out_quota
-from text_cache import clean_column, normalize_key
+from text_cache import clean_column, date_without_year, normalize_key
 from order_identifiers import identifier_resolver
 from copy import deepcopy
 from google.auth.transport.requests import AuthorizedSession
@@ -780,11 +780,11 @@ def parse_simple_date(value: Any) -> date | None:
     normalized = normalize_text(text).replace("/", "-")
     parts = normalized.split()
     if len(parts) >= 2 and parts[0].isdigit() and parts[1] in SPANISH_MONTHS:
-        year = app_today().year
-        if len(parts) >= 3 and parts[2].isdigit():
-            year = int(parts[2])
+        day, month = int(parts[0]), SPANISH_MONTHS[parts[1]]
         try:
-            return date(year, SPANISH_MONTHS[parts[1]], int(parts[0]))
+            if len(parts) >= 3 and parts[2].isdigit():
+                return date(int(parts[2]), month, day)
+            return date_without_year(day, month, app_today())
         except ValueError:
             return None
     parsed = parse_datetime_text(text)

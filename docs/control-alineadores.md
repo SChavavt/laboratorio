@@ -204,7 +204,9 @@ activa de Seguimiento.
 - **Prioridad por antigüedad:** los 10 pedidos activos más antiguos (`#1` … `#10`,
   la misma marca aparece en su tarjeta).
 - **Antigüedad:** días hábiles (lunes a viernes) desde `FECHA DE RECEPCIÓN`; si la
-  celda está vacía se usa el primer registro del pedido en la bitácora.
+  celda está vacía se usa el primer registro del pedido en la bitácora. En toda la
+  app, una fecha sin año («29 diciembre») es de este año, o del pasado si para
+  llegar a ella faltarían más de 60 días. Con año se lee tal cual: así no hay duda.
 - Se actualiza solo cada 60 s (las lecturas de Sheets se comparten 30 s entre
   todas las sesiones, y todas sus hojas se piden en una sola lectura). Si Sheets falla, conserva la última lectura y lo avisa.
   Si falta la bitácora de una hoja, dice cuál arriba del tablero y sigue mostrando las

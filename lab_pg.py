@@ -26,7 +26,7 @@ from google_access import (EXTRA_TIMEOUT, ChangeRejected, RowChanged, Unconfirme
 from order_identifiers import identifier_resolver, matches_identifier
 from page_errors import show_load_error
 from save_guard import one_press, uninterrupted, wait_out_quota, wait_previous_save
-from text_cache import clean_column, normalize_key
+from text_cache import clean_column, date_without_year, normalize_key
 import streamlit as st
 import streamlit.components.v1 as components
 from connection_watchdog import install_connection_watchdog
@@ -777,11 +777,11 @@ def parse_simple_date(value: Any) -> date | None:
     normalized = normalize_text(text).replace("/", "-")
     parts = normalized.split()
     if len(parts) >= 2 and parts[0].isdigit() and parts[1] in SPANISH_MONTHS:
-        year = app_today().year
-        if len(parts) >= 3 and parts[2].isdigit():
-            year = int(parts[2])
+        day, month = int(parts[0]), SPANISH_MONTHS[parts[1]]
         try:
-            return date(year, SPANISH_MONTHS[parts[1]], int(parts[0]))
+            if len(parts) >= 3 and parts[2].isdigit():
+                return date(int(parts[2]), month, day)
+            return date_without_year(day, month, app_today())
         except ValueError:
             return None
 
@@ -803,7 +803,7 @@ def parse_spanish_datetime(value: Any) -> datetime | None:
     if len(parts) >= 2 and parts[0].isdigit() and parts[1] in SPANISH_MONTHS:
         day = int(parts[0])
         month = SPANISH_MONTHS[parts[1]]
-        year = app_today().year
+        year = None
         time_parts = parts[2:]
         if time_parts and time_parts[0].isdigit() and len(time_parts[0]) == 4:
             year = int(time_parts[0])
@@ -821,7 +821,8 @@ def parse_spanish_datetime(value: Any) -> datetime | None:
                 )
 
         try:
-            return datetime.combine(date(year, month, day), parsed_time)
+            written = date(year, month, day) if year is not None else date_without_year(day, month, app_today())
+            return datetime.combine(written, parsed_time)
         except ValueError:
             return None
 
