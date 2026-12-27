@@ -452,4 +452,6 @@ Usa el mismo registro que ARTTD JIMENA en app_v, para que almacén las vea igual
 - Las listas se releen cada 60 s, al registrar (sólo `data_pedidos`) y con
   **🔄 Actualizar guías** (las dos hojas).
 - Arriba de las pestañas aparece el aviso de solicitudes con guía cargada en las
-  últimas 12 h para `ARTTDJIM01`.
+  últimas 12 h para `ARTTDJIM01`. Se cuentan desde `Fecha_Completado`; si está
+  vacía o no se entiende, desde `Hora_Registro`. Los filtros y el orden de la
+  lista siguen siendo por la fecha en que se solicitó.

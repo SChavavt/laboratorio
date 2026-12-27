@@ -257,6 +257,32 @@ def test_notice_counts_recent_uncleared_guides_of_arttd_jimena():
         "total": 0, "clientes": [], "keys": []}
 
 
+@pytest.mark.parametrize("registro, completado, hora, avisa", [
+    ("2026-09-22 17:00:00", "2026-09-24 09:00:00", 12, True),  # se pidió anteayer, la subieron hoy
+    ("2026-09-22 17:00:00", "24/09/2026 09:00:00", 12, True),
+    ("2026-09-22 17:00:00", "2026-09-24 09:00:00", 22, False),
+    ("2026-09-22 17:00:00", "2026-09-24 12:20:00", 12, True),  # el reloj de almacén va adelantado
+    ("2026-09-09 17:00:00", "10/09/2026 09:00:00", 12, False),  # es 10 de septiembre, no 9 de octubre
+    # Sin saber cuándo se completó, desde que se solicitó, como antes.
+    ("2026-09-24 08:00:00", "", 12, True),
+    ("2026-09-22 17:00:00", "", 12, False),
+    ("2026-09-22 17:00:00", "pendiente", 12, False),
+    # Una fecha sin hora vale desde las 00:00, pero nunca antes de haberse solicitado.
+    ("2026-09-22 17:00:00", "2026-09-24", 11, True),
+    ("2026-09-22 17:00:00", "2026-09-24", 13, False),
+    ("2026-09-24 09:00:00", "2026-09-24", 18, True),
+])
+def test_notice_counts_from_the_moment_the_guide_was_completed(registro, completado, hora, avisa):
+    book = sources()
+    orders = book[guides.SHEET_PEDIDOS_OPERATIVOS]
+    orders.loc[orders["ID_Pedido"].eq("PED-A"), ["Hora_Registro", "Fecha_Completado"]] = [registro, completado]
+    dataset = guides.build_guides_dataset(book)
+    summary = guides.summarize_session_guides(dataset, now=datetime(2026, 9, 24, hora))
+    assert summary["clientes"] == (["JUAN MEJIA"] if avisa else [])
+    # Filtros, orden y textos siguen con la fecha en que se solicitó.
+    assert dataset.set_index("ID_Pedido").loc["PED-A", "Fecha_Filtro_Referencia"] == pd.Timestamp(registro)
+
+
 def test_loaded_tab_shows_last_month_of_jimena_and_schava_only():
     dataset = guides.build_guides_dataset(sources())
     visible = guides.visible_vendor_guides(guides.recent_guides(dataset, now=NOW))

@@ -104,7 +104,7 @@ PLACE_FIELDS = ("calle_numero", "colonia", "codigo_postal", "ciudad", "estado", 
 SOURCE_COLUMNS = [
     "ID_Pedido", "Cliente", "Vendedor_Registro", "Tipo_Envio", "Estado",
     "Fecha_Entrega", "Hora_Registro", "Folio_Factura", "id_vendedor",
-    "Completados_Limpiado", "Adjuntos_Guia",
+    "Completados_Limpiado", "Adjuntos_Guia", "Fecha_Completado",
     # Dirección DHL de solicitudes y ventas: de aquí sale el buscador de clientes anteriores.
     "Direccion_Guia_Retorno",
 ]
@@ -112,7 +112,7 @@ GUIDE_COLUMNS = [
     "ID_Pedido", "Cliente", "Vendedor_Registro", "Tipo_Envio", "Estado",
     "Fecha_Entrega", "Hora_Registro", "Folio_Factura", "Adjuntos_Guia",
     "URLs_Guia", "Ultima_Guia", "Fuente", "id_vendedor", "Completados_Limpiado",
-    "Hora_Registro_dt", "Fecha_Entrega_dt", "Fecha_Filtro_Referencia", "Folio_O_ID",
+    "Hora_Registro_dt", "Fecha_Entrega_dt", "Fecha_Filtro_Referencia", "Folio_O_ID", "Fecha_Completado_dt",
 ]
 # Nombre visible de cada hoja: en esta vista no se habla de pedidos.
 SOURCE_LABELS = {SHEET_PEDIDOS_OPERATIVOS: "En curso", SHEET_PEDIDOS_HISTORICOS: "Histórico"}
@@ -573,6 +573,18 @@ def split_guide_urls(cell: Any) -> list[str]:
     return list(dict.fromkeys(reversed(urls)))[::-1]
 
 
+def guide_ready_dates(df: pd.DataFrame) -> pd.Series:
+    """Cuándo quedó lista cada guía: Fecha_Completado o, si no se sabe, Hora_Registro.
+
+    Nunca antes de haberse solicitado: así una fecha sin hora, que se lee como las
+    00:00, no quita el aviso de una guía recién cargada ni lo hace durar de más.
+    """
+
+    # Con día/mes, el lector tomaría 05/12 por el 12 de mayo: se le da mes/día.
+    completed = df["Fecha_Completado"].str.replace(r"^\s*(\d{1,2})([/-])(\d{1,2})\2", r"\3/\1/", regex=True)
+    return pd.concat([parse_datetime_series(completed), df["Hora_Registro_dt"]], axis=1).max(axis=1)
+
+
 def build_guides_dataset(sources: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
     """Solicitudes de guía a las que almacén ya les subió la guía en Adjuntos_Guia."""
 
@@ -581,6 +593,7 @@ def build_guides_dataset(sources: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
         return pd.DataFrame(columns=GUIDE_COLUMNS)
     df["URLs_Guia"] = df["Adjuntos_Guia"]
     df["Ultima_Guia"] = df["URLs_Guia"].map(lambda text: (split_guide_urls(text) or [""])[-1])
+    df["Fecha_Completado_dt"] = guide_ready_dates(df)
     return df[GUIDE_COLUMNS].reset_index(drop=True)
 
 
@@ -629,7 +642,7 @@ def guide_key(row: pd.Series) -> str:
 
 def summarize_session_guides(df: pd.DataFrame, now: datetime | None = None,
                              id_vendedor: str = GUIDE_USER_ID) -> dict[str, Any]:
-    """Solicitudes con guía de las últimas 12 h del ID de vendedor, sin limpiar."""
+    """Solicitudes cuya guía quedó lista en las últimas 12 h, del ID de vendedor y sin limpiar."""
 
     now = now or app_now()
     if df.empty:
@@ -637,8 +650,8 @@ def summarize_session_guides(df: pd.DataFrame, now: datetime | None = None,
     mask = (
         df["id_vendedor"].map(normalize_vendor_id).eq(id_vendedor)
         & df["Completados_Limpiado"].astype(str).str.strip().eq("")
-        & df["Hora_Registro_dt"].notna()
-        & (df["Hora_Registro_dt"] >= now - timedelta(hours=GUIDES_NOTICE_HOURS))
+        & df["Fecha_Completado_dt"].notna()
+        & (df["Fecha_Completado_dt"] >= now - timedelta(hours=GUIDES_NOTICE_HOURS))
     )
     rows = df[mask]
     keys = sorted({guide_key(row) for _, row in rows.iterrows()})
