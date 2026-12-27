@@ -382,6 +382,18 @@ with (
 """
 
 
+def test_the_browser_question_knows_the_names_the_guides_form_draws():
+    """Todo lo que no trae la app empieza vacío: si algo más llegara lleno, la recarga preguntaría sin motivo."""
+    from streamlit.testing.v1 import AppTest
+    from test_cambios_sin_guardar import browser_asks_for
+
+    at = AppTest.from_string(GUIDES_SCRIPT, default_timeout=15).run()
+    given = ["guides_vendedor_", "guides_fecha_", "guides_pais_"]
+    assert not at.exception and browser_asks_for(at, "guides_quick_fill_", "guides_primary_tabs_", *given)
+    form = [item for item in [*at.text_input, *at.text_area] if item.proto.form_id]
+    assert len(form) > 12 and [item.key[:-1] for item in form if item.value] == given
+
+
 def fill_address(at, version=0):
     for key, value in ADDRESS.items():
         if key != "referencias":

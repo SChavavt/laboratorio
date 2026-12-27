@@ -12,7 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import alineadores_pg as align
 import lab_pg as app
-from grid_interactions import BEFORE_FIELD, TABLES_KEY, nothing_left, table_context
+from grid_interactions import (ASK_BEFORE_LEAVING, BEFORE_FIELD, TABLES_KEY, configure_selection, nothing_left,
+                               table_context)
 from test_dropdown_fields import COLLECT_AND_RESTORE, MOUNT, javascript, run_js
 from test_workbench import case
 
@@ -103,6 +104,23 @@ window.parent = {document: {}, labTables: Object.fromEntries(
 data.scripts.forEach(code => eval(code));
 console.log(JSON.stringify(Object.values(window.parent.labTables).map(item => item.table)));
 ''', tables=tables, scripts=scripts)
+
+
+def browser_asks_for(at, *names):
+    """Cada nombre está en ASK_BEFORE_LEAVING y en una clave que la página dibuja.
+
+    Si uno cambia sólo de un lado, el navegador deja de preguntar sin que nada falle.
+    """
+    nodes, keys = [at.main], []
+    while nodes:
+        node = nodes.pop()
+        nodes += getattr(node, "children", {}).values()
+        keys.append(str(getattr(getattr(node, "proto", None), "id", "")).split("-", 2)[-1])
+    for name in names:
+        prefix = "" if name.startswith("_") else "st-key-"  # Así pone Streamlit la clave en la clase.
+        assert f'[class*="{prefix}{name}"]' in ASK_BEFORE_LEAVING, name
+        assert any(key.startswith(name) if prefix else name in key for key in keys), name
+    return True
 
 
 def texts(at):
@@ -654,6 +672,8 @@ def test_the_browser_asks_before_reloading_only_if_something_would_be_lost(monke
     app.render_new_session_notice()
     first = app.pd.DataFrame()
     first.attrs["sequence"] = 1
+    options = configure_selection({"context": {}, "columnDefs": []}, first, "id", "mesa_1")
+    opened = f"({javascript(options['onCellEditingStarted'])})"
     assert run_js('''
 const page = window.parent, listeners = {beforeunload: [], focusin: []}, asked = {}, fields = [];
 const listen = (name, callback) => { (listeners[name] ||= []).push(callback); };
@@ -688,9 +708,12 @@ document.read = data.read; leave('la app la leyó y no le falta nada');
 table.edit(0, 'notes', 'Nota'); leave('se escribió algo más');
 mount('b').edit(1, 'notes', 'Nota');
 window.frameElement.isConnected = false; leave('otra vista');
-window.labTyping = () => true; leave('otra vista, celda abierta');
+let typed = 'Nota';  // La tabla de verdad define labTyping al abrir una celda.
+window.addEventListener = () => {};
+eval(data.opened)({value: 'Antes', api: {getCellEditorInstances: () => [{getValue: () => typed}]}});
+leave('otra vista, celda abierta');
 window.frameElement.isConnected = true; mount('c'); leave('celda abierta');
-window.labTyping = () => false; leave('celda sin tocar');
+typed = 'Antes'; leave('celda sin tocar');
 document.pending = true; leave('la app cuenta cambios');
 document.pending = false; leave('la app ya no cuenta');
 const field = (value, ...inside) => ({value, closest: selector => inside.find(name => selector.includes(name)) || null});
@@ -706,7 +729,7 @@ name.value = 'Dra. Hoja'; leave('la app llenó la guía');
 write(name, name.value); leave('la app llenó la guía y se pasó por el campo');
 name.value = ''; leave('guía vacía otra vez');
 console.log(JSON.stringify({asked, once: listeners.beforeunload.length === 1}));
-''', script=pages[0].split("<script>")[1].split("</script>")[0], read=nothing_left("repetido", first, []), codes=[javascript(code) for code in COLLECT_AND_RESTORE]) == {
+''', script=pages[0].split("<script>")[1].split("</script>")[0], read=nothing_left("repetido", first, []), opened=opened, codes=[javascript(code) for code in COLLECT_AND_RESTORE]) == {
         "once": True, "asked": {
             "nada": False, "celda editada": True, "celda como estaba": False, "guardada o descartada": False,
             "volvió la señal": True, "la app se reinició": True, "la app se reinició y la celda volvió a como estaba": False,
@@ -719,6 +742,15 @@ console.log(JSON.stringify({asked, once: listeners.beforeunload.length === 1}));
             "ficha a medio escribir": True, "se guardó: los campos son otros": False,
             "guía sin tocar": False, "la app llenó la guía": True, "la app llenó la guía y se pasó por el campo": True,
             "guía vacía otra vez": False}}
+
+
+def test_the_browser_question_knows_the_names_the_apparatus_page_draws():
+    at = apparatus()
+    open_card(at, "001")
+    doctor(at).input("Doctora corregida").run()
+    assert not at.exception and "is-pending" in texts(at) and "querySelector('.is-pending')" in ASK_BEFORE_LEAVING
+    new_order = next(item for item in at.expander if "Nuevo pedido" in item.label).proto.id
+    assert browser_asks_for(at, "order_field_", "_new_", "_expander") and "_new_" in new_order and "_expander" in new_order
 
 
 @pytest.mark.parametrize("identifier, value, before, left", [

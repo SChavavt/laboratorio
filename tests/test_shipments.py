@@ -11,6 +11,7 @@ from streamlit.testing.v1 import AppTest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import alineadores_pg as app
+from test_cambios_sin_guardar import browser_asks_for
 
 
 ROOT = str(Path(__file__).resolve().parents[1])
@@ -149,6 +150,7 @@ def test_first_shipment_is_the_only_one_offered_and_total_is_calculated():
     template.set_value(1).run()
     shipment_text(at, "🦷 Alineadores sup.").input("1-7").run()
     shipment_text(at, "🦷 Alineadores inf.").input("7").run()
+    assert browser_asks_for(at, "shipment_")
     at.radio[0].set_value("🎁 Cortesía").run()
     button(at, "💾 Guardar este pedido").click().run()
     assert not at.exception and not at.error

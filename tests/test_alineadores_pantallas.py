@@ -14,7 +14,7 @@ import test_alineadores_guardar
 from grid_interactions import BEFORE_FIELD
 from libro_falso import api_error
 from test_alineadores_guardar import FIRST, LOG, MAIN, PAGE_STATE, SECOND, open_stages, order_row
-from test_cambios_sin_guardar import cut_signal_once, left_in_page
+from test_cambios_sin_guardar import browser_asks_for, cut_signal_once, left_in_page
 from test_polanco import FORM_CATALOG
 
 GENERAL, TRACKING = app.GENERAL_TAB_LABEL, "📋 Seguimiento"
@@ -546,6 +546,18 @@ def test_the_notices_never_move_the_order_being_written(page, book, view):
     assert not at.exception and "002: Google no contestó." in at.error[0].value
     assert view != GENERAL or button(at, "🔄 Reintentar")
     assert before and place(at.main) == before
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_the_browser_question_knows_the_names_the_aligners_page_draws(page, book, view):
+    at = page(view)
+    browser(at, {"002": {"NOMBRE PACIENTE": "Ana"}}, ["001"])
+    at.run()
+    assert not at.exception and any('is-pending"' in item.value for item in at.markdown)
+    browser(at, selected=["001"])
+    at.run()
+    new_order = next(item for item in at.expander if "Nueva orden" in item.label).proto.id
+    assert browser_asks_for(at, "order_field_", "_new_", "_expander") and "_new_" in new_order and "_expander" in new_order
 
 
 @pytest.mark.parametrize("view", VIEWS)
