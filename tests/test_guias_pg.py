@@ -1017,7 +1017,42 @@ def test_data_left_from_the_previous_address_is_kept_and_named(monkeypatch, call
     guides.on_paste_fill(0)
     assert state["guides_calle_numero_0"] == calle and state["guides_colonia_0"] == "Sur"
     # La misma frase sirve para uno o varios datos, sean masculinos o femeninos.
-    assert state["guides_autofill_note_0"]["warnings"] == (
+    assert guides.previous_address_warning(0) == (
         [f"Quedaron datos de la dirección anterior: {quedaron}. Revísalos."] if quedaron else [])
     if quedaron:
         assert state["guides_referencias_0"] == ADDRESS["referencias"]
+
+
+def test_the_warning_stays_until_the_old_data_is_changed_or_replaced(book):
+    at = open_guides()
+    fill_address(at)
+    at.text_input(key="guides_interior_0").input("Consultorio 204")
+    fill = lambda text: (at.text_area(key="guides_paste_0").input(text),
+                         at.button(key="guides_paste_fill_0").click().run())
+    new = PEGADO.format(calle="Calle Nueva 55", cp="50000")
+    fill(new)
+    both = "Quedaron datos de la dirección anterior: Interior / Depto, Municipio / Alcaldía, Referencias de dirección."
+    assert both in autofill_note(at)
+    # Un segundo clic, otro botón sin nada que leer o la misma dirección escrita distinto no lo quitan.
+    fill(new)
+    assert both in autofill_note(at)
+    button(at, "🪄 Leer archivos").click().run()
+    assert "Sube primero la factura" in autofill_note(at) and both in autofill_note(at)
+    # Lo que ya trae la lectura deja de ser de la anterior.
+    fill(PEGADO.format(calle="CALLE NUEVA #55", cp="50000") + "\nMunicipio: Toluca")
+    assert "anterior: Interior / Depto, Referencias de dirección." in autofill_note(at)
+    # Lo corregido a mano tampoco se vuelve a nombrar, ni al leer otra vez.
+    at.text_input(key="guides_interior_0").input("3B")
+    at.text_input(key="guides_telefono_0").input("")
+    at.button(key="guides_submit_0").click().run()
+    assert "anterior: Referencias de dirección." in autofill_note(at)
+    at.text_area(key="guides_referencias_0").input("")
+    fill(new)
+    assert not at.exception and "dirección anterior" not in autofill_note(at)
+
+    # Con otro destinatario se reemplaza todo.
+    at.text_area(key="guides_referencias_0").input("Plaza Vieja")
+    fill(PEGADO.format(calle="Otra 1", cp="60000"))
+    assert "anterior: Interior / Depto, Municipio / Alcaldía, Referencias de dirección." in autofill_note(at)
+    fill(new.replace("JUAN MEJIA", "ANA LÓPEZ"))
+    assert "Llenado con" in autofill_note(at) and "dirección anterior" not in autofill_note(at)

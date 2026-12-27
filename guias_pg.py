@@ -459,6 +459,7 @@ def save_guide_request(request: Mapping[str, Any], version: int) -> None:
         )
         st.session_state["guides_request_celebrate"] = True
         st.session_state.pop(autofill_note_key(version), None)
+        st.session_state.pop(previous_place_key(version), None)
         st.session_state["guides_form_version"] = version + 1
         # Relee data_pedidos para que la nueva solicitud ya aparezca en En espera.
         st.session_state[GUIDES_REFRESH_TOKEN_KEY] = time.time()
@@ -932,6 +933,10 @@ def autofill_note_key(version: int) -> str:
     return f"guides_autofill_note_{version}"
 
 
+def previous_place_key(version: int) -> str:
+    return f"guides_previous_place_{version}"
+
+
 def saved_client_key(version: int) -> str:
     return f"guides_saved_client_{version}"
 
@@ -950,14 +955,19 @@ def autofill_form(address: Mapping[str, Any], version: int, *, replace: bool = F
     new_name = clean_cell(address.get("nombre"))
     if current_name and new_name and normalizar(current_name) != normalizar(new_name):
         replace = True
-    filled = []
+    # Leer otra vez la misma dirección (otro clic, o el texto y luego la factura) no quita el aviso.
+    old_place = PLACE_FIELDS if is_another_address(address, version) else previous_place(version)
+    filled, kept = [], {}
     for key, label in FORM_FIELD_LABELS.items():
-        value = clean_cell(address.get(key))
+        value, current = clean_cell(address.get(key)), clean_cell(state.get(form_key(key, version)))
         if value:
             state[form_key(key, version)] = value
             filled.append(label)
         elif replace:
             state[form_key(key, version)] = DEFAULT_COUNTRY if key == "pais" else ""
+        elif current and key in old_place:
+            kept[key] = current
+    state[previous_place_key(version)] = kept
     if folio:
         state[form_key("folio", version)] = folio
         filled.append("Folio de factura")
@@ -975,12 +985,16 @@ def is_another_address(address: Mapping[str, Any], version: int) -> bool:
     return False
 
 
-def previous_address_warning(filled: Sequence[str], version: int) -> list[str]:
-    """Aviso con los datos del lugar que siguen en el formulario y no llenó la dirección nueva."""
+def previous_place(version: int) -> list[str]:
+    """Datos del lugar que quedaron de la dirección anterior y nadie ha cambiado en el formulario."""
 
-    kept = [FORM_FIELD_LABELS[key] for key in PLACE_FIELDS if FORM_FIELD_LABELS[key] not in filled
-            and clean_cell(st.session_state.get(form_key(key, version)))]
-    return [f"Quedaron datos de la dirección anterior: {', '.join(kept)}. Revísalos."] if kept else []
+    kept = st.session_state.get(previous_place_key(version)) or {}
+    return [key for key, value in kept.items() if clean_cell(st.session_state.get(form_key(key, version))) == value]
+
+
+def previous_address_warning(version: int) -> list[str]:
+    kept = ", ".join(FORM_FIELD_LABELS[key] for key in previous_place(version))
+    return [f"Quedaron datos de la dirección anterior: {kept}. Revísalos."] if kept else []
 
 
 def missing_form_fields(version: int) -> list[str]:
@@ -1009,10 +1023,7 @@ def apply_reading(lectura: Lectura | None, warnings: Sequence[str], version: int
         return
     if lectura.aviso:
         warnings.append(lectura.aviso)
-    another_address = is_another_address(lectura.direccion, version)
     filled = autofill_form(lectura.direccion, version, folio=lectura.folio)
-    if another_address:
-        warnings += previous_address_warning(filled, version)
     set_autofill_note(version, source=lectura.fuente, filled=filled, warnings=list(dict.fromkeys(warnings)))
     # Otro origen de datos: el buscador de clientes anteriores ya no aplica.
     st.session_state[saved_client_key(version)] = None
@@ -1074,7 +1085,8 @@ def render_autofill_note(version: int) -> None:
                      + ", ".join(_markdown_text(label) for label in note["filled"]))
     if note.get("detail"):
         lines.append(_markdown_text(note["detail"]))
-    lines += [f":orange[⚠️ {_markdown_text(warning)}]" for warning in note.get("warnings") or []]
+    lines += [f":orange[⚠️ {_markdown_text(warning)}]"
+              for warning in [*(note.get("warnings") or []), *previous_address_warning(version)]]
     if note.get("missing"):
         lines.append("⬜ Falta: " + ", ".join(note["missing"]))
     if note.get("filled"):
