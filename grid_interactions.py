@@ -71,13 +71,25 @@ ASK_BEFORE_LEAVING = """(() => {
     const differs = edit => Object.entries(edit.__before).some(([cell, was]) => String(edit[cell] ?? '') !== String(was ?? ''));
     document.addEventListener('focusin', ({target}) => before.has(target) || before.set(target, text(target)));
     window.labUnsaved = () => !!document.querySelector('.is-pending')
-        || Object.values(window.labTables || {}).some(({frame, edits}) => !!frame && frame.isConnected
-            && (Object.values(edits).some(differs) || !!frame.contentWindow.labTyping && frame.contentWindow.labTyping()))
+        || Object.values(window.labTables || {}).some(({frame, edits, table, sequence}) => !!frame && frame.isConnected
+            && (Object.values(edits).some(differs) && !document.getElementsByClassName(`${table}-${sequence}`).length
+                || !!frame.contentWindow.labTyping && frame.contentWindow.labTyping()))
         || [...document.querySelectorAll(fields)].some(field => before.has(field) && before.get(field) !== text(field));
     window.addEventListener('beforeunload', event => {
         if (window.labUnsaved()) { event.preventDefault(); event.returnValue = true; }
     });
 })();"""
+
+
+def nothing_left(key, edited, changes):
+    """Marca para ASK_BEFORE_LEAVING: la app ya leyó la tabla hasta aquí y no queda nada por guardar.
+
+    El navegador aún recuerda la edición si ya estaba en la hoja (la app se reinició a medio guardar)
+    o si nunca se guarda (folio repetido).
+    """
+    if changes or edited.attrs.get("lost"):
+        return ""
+    return f'<span class="{key}-{edited.attrs.get("sequence")}"></span>'
 
 
 def forget_tables():
@@ -268,6 +280,7 @@ def response_frame(grid, response, id_column):
     if response.get("selectedIds") is not None and "SELECCIONAR" in edited:
         edited["SELECCIONAR"] = edited[id_column].astype(str).isin(response["selectedIds"])
     edited.attrs["lost"] = lost
+    edited.attrs["sequence"] = response.get("sequence")
     edited.attrs["activeId"] = response.get("activeId")
     edited.attrs["lastColumn"] = response.get("lastColumn")
     edited.attrs["manualStageTargets"] = manual_targets

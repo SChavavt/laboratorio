@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import alineadores_pg as align
 import lab_pg as app
-from grid_interactions import BEFORE_FIELD, TABLES_KEY, table_context
+from grid_interactions import BEFORE_FIELD, TABLES_KEY, nothing_left, table_context
 from test_dropdown_fields import COLLECT_AND_RESTORE, MOUNT, javascript, run_js
 from test_workbench import case
 
@@ -652,12 +652,15 @@ def test_the_browser_asks_before_reloading_only_if_something_would_be_lost(monke
     monkeypatch.setattr(app.components, "html", lambda html, height: pages.append(html))
     monkeypatch.setattr(app.st, "session_state", {})
     app.render_new_session_notice()
+    first = app.pd.DataFrame()
+    first.attrs["sequence"] = 1
     assert run_js('''
 const page = window.parent, listeners = {beforeunload: [], focusin: []}, asked = {}, fields = [];
 const listen = (name, callback) => { (listeners[name] ||= []).push(callback); };
 const write = (field, value) => { listeners.focusin.forEach(notify => notify({target: field})); field.value = value; };
-const document = page.document = {pending: false, addEventListener: listen, createElement: () => ({remove() {}}),
+const document = page.document = {pending: false, read: '', addEventListener: listen, createElement: () => ({remove() {}}),
     querySelector() { return this.pending ? {} : null; }, querySelectorAll: () => fields,
+    getElementsByClassName(name) { return this.read.includes(`"${name}"`) ? [{}] : []; },
     head: {appendChild(script) { new Function('window', 'document', script.textContent)(page, document); return script; }}};
 page.addEventListener = listen;
 window.frameElement = {isConnected: true, contentWindow: window};
@@ -679,6 +682,10 @@ for (const [name, was, now] of [['un número', 1500, 1600], ['un cero', '', 0], 
     const again = mount(name, 's3', true); leave(name);
     again.edit(0, 'notes', was === null ? '' : was); leave(name + ', como estaba'); mount('otra', 's2');
 }
+table = mount('repetido');
+table.edit(1, 'notes', 'Nota'); leave('la app aún no lee la edición');
+document.read = data.read; leave('la app la leyó y no le falta nada');
+table.edit(0, 'notes', 'Nota'); leave('se escribió algo más');
 mount('b').edit(1, 'notes', 'Nota');
 window.frameElement.isConnected = false; leave('otra vista');
 window.labTyping = () => true; leave('otra vista, celda abierta');
@@ -693,16 +700,35 @@ write(order, ' '); leave('alta borrada');
 write(card, 'Doctora Uno'); leave('ficha a medio escribir');
 fields.length = 0; leave('se guardó: los campos son otros');
 console.log(JSON.stringify({asked, once: listeners.beforeunload.length === 1}));
-''', script=pages[0].split("<script>")[1].split("</script>")[0], codes=[javascript(code) for code in COLLECT_AND_RESTORE]) == {
+''', script=pages[0].split("<script>")[1].split("</script>")[0], read=nothing_left("repetido", first, []), codes=[javascript(code) for code in COLLECT_AND_RESTORE]) == {
         "once": True, "asked": {
             "nada": False, "celda editada": True, "celda como estaba": False, "guardada o descartada": False,
             "volvió la señal": True, "la app se reinició": True, "la app se reinició y la celda volvió a como estaba": False,
             **{name + end: not end for name in ("un número", "un cero", "un falso", "vacía", "una fecha")
                for end in ("", ", como estaba")},
+            "la app aún no lee la edición": True, "la app la leyó y no le falta nada": False, "se escribió algo más": True,
             "otra vista": False, "otra vista, celda abierta": False, "celda abierta": True,
             "celda sin tocar": False, "la app cuenta cambios": True, "la app ya no cuenta": False,
             "alta y ficha abiertas": False, "alta escrita": True, "alta borrada": False,
             "ficha a medio escribir": True, "se guardó: los campos son otros": False}}
+
+
+@pytest.mark.parametrize("identifier, value, before, left", [
+    ("001", "Dra. Hoja", "Antes", False),  # La app se reinició cuando ya estaba en la hoja.
+    ("009", "Dra. Nueva", "Dra. Hoja", False),  # Folio repetido: no se guarda.
+    ("001", "Dra. Nueva", "Dra. Hoja", True),
+    ("001", "Dra. Nueva", "Antes", True),  # Otra persona la cambió: no se guarda, pero hay que capturarla otra vez.
+])
+def test_the_page_is_told_when_nothing_it_remembers_is_left_to_save(identifier, value, before, left):
+    at = apparatus(*({**case(folio), "NOMBRE DOCTOR": "Dra. Hoja"} for folio in ("009", "009")))
+    at.session_state["rows"][0]["NOMBRE DOCTOR"] = "Dra. Hoja"
+    button(at, "Actualizar datos").click().run()
+    key = at.session_state["workbench_editor_key"]
+    at.session_state[key] = {"born": "otra sesión", "sequence": 3, "editedRows": [
+        {app.ID_COLUMN: identifier, "NOMBRE DOCTOR": value, BEFORE_FIELD: {"NOMBRE DOCTOR": before}}]}
+    at.run()
+    assert not at.exception and key == at.session_state["workbench_editor_key"]
+    assert (f'class="{key}-3"' in texts(at)) is not left
 
 
 def test_edits_the_browser_brings_back_after_a_restart_lock_the_refresh_at_once():

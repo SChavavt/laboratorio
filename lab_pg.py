@@ -43,8 +43,8 @@ from order_activity import (UNCONFIRMED_ORDER_SECONDS, one_stage_at_a_time, unco
                             ACTIVITY_ORDER_VERSION, edit_timestamp, initialize_recent_order,
                             latest_history_activity, prepare_activity_column, recent_first, reserve_log_id,
                             serialized_order_write, with_history_activity)
-from grid_interactions import (ASK_BEFORE_LEAVING, forget_saved_tables, forget_tables, held, password_session,
-                               pressed_with_last_cell, response_frame)
+from grid_interactions import (ASK_BEFORE_LEAVING, forget_saved_tables, forget_tables, held, nothing_left,
+                               password_session, pressed_with_last_cell, response_frame)
 import dropdown_fields
 from copy import deepcopy
 from workbench_grid import BUSINESS_ORDER, STEFANO_COLUMN_HELP, build_grid_options, render_grid
@@ -7964,7 +7964,8 @@ def render_workbench(current_user: str) -> None:
         ):
             pause_workbench_cases(selected_ids, filtered, current_user)
             rerun_active_tab()
-        count_col.caption(f"{len(changes) + order_detail.pending_count('apparatus')} pedidos con cambios pendientes")
+        count_col.caption(f"{len(changes) + order_detail.pending_count('apparatus')} pedidos con cambios pendientes"
+                          + nothing_left(key, edited, changes), unsafe_allow_html=True)
         for error in st.session_state.get("workbench_save_errors", []):
             st.error(error)
         render_workbench_case_actions(selected, current_user, bool(changes))

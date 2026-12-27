@@ -549,6 +549,21 @@ def test_the_notices_never_move_the_order_being_written(page, book, view):
 
 
 @pytest.mark.parametrize("view", VIEWS)
+@pytest.mark.parametrize("value, before, left", [("Dr. Hoja", "Antes", False), ("Ana", "Dr. Hoja", True), ("Ana", "Antes", True)],
+                         ids=["ya está en la hoja", "falta guardar", "otra persona lo cambió"])
+def test_the_page_is_told_when_nothing_it_remembers_is_left_to_save(page, book, view, value, before, left):
+    headers = book.tabs[MAIN][1]
+    book.tabs[MAIN][2][headers.index("NOMBRE PACIENTE")] = "Dr. Hoja"
+    at = page(view)
+    key = editor_key(at)
+    at.session_state[key] = {"born": "otra sesión", "sequence": 3, "editedRows": [
+        {**row_key(at, "001"), "NOMBRE PACIENTE": value, BEFORE_FIELD: {"NOMBRE PACIENTE": before}}]}
+    at.run()
+    assert not at.exception and key == editor_key(at)
+    assert any(f'class="{key}-3"' in item.value for item in at.caption) is not left
+
+
+@pytest.mark.parametrize("view", VIEWS)
 def test_the_table_returns_to_the_column_being_captured(page, book, monkeypatch, view):
     columns, rows, tables, shown = [], [], [], []
     draw = aligners_grid.AgGrid

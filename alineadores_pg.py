@@ -40,8 +40,8 @@ import case_invoices
 import case_search
 from user_permissions import (APP_USERS, VIEW_AND_CREATE_USERS, can_change_status, can_create_orders,
                               can_edit_orders, status_only)
-from grid_interactions import (forget_saved_tables, forget_tables, held, pressed_with_last_cell, quoted,
-                               response_frame)
+from grid_interactions import (forget_saved_tables, forget_tables, held, nothing_left, pressed_with_last_cell,
+                               quoted, response_frame)
 import dropdown_fields
 from google_access import (REQUEST_TIMEOUT, RowChanged, TabMissing, UnconfirmedWrite, confirmed_request, forget_tabs,
                            google_error_kind, google_error_text, is_google_sheets_rate_limit_error, limit_client,
@@ -4913,7 +4913,8 @@ def render_active_orders(
         key=tracking_key("aligners_discard"),
         on_click=discard_active_changes,
     )
-    count_column.caption(f"{len(changes) + order_detail.pending_count(tracking_key('aligners'))} pedidos con cambios pendientes")
+    count_column.caption(f"{len(changes) + order_detail.pending_count(tracking_key('aligners'))} pedidos con cambios pendientes"
+                         + nothing_left(key, edited, changes), unsafe_allow_html=True)
 
     selected_ids = edited.loc[edited["SELECCIONAR"].eq(True), ID_COLUMN]
     st.session_state[tracking_key("aligners_selected_ids")] = selected_ids.tolist()
@@ -5779,7 +5780,8 @@ def render_general_orders(current_user: str, sources: list[dict[str, Any]], stor
         args=(sources,),
     )
     drafts = sum(order_detail.pending_count(namespace) for namespace in namespaces)
-    count_column.caption(f"{change_count + drafts} pedidos con cambios pendientes")
+    count_column.caption(f"{change_count + drafts} pedidos con cambios pendientes"
+                         + nothing_left(key, edited, change_count), unsafe_allow_html=True)
 
     checked = edited.loc[edited["SELECCIONAR"].eq(True), GENERAL_ROW_KEY_COLUMN].astype(str).tolist()
     visible_keys = set(grid[GENERAL_ROW_KEY_COLUMN])
