@@ -205,6 +205,8 @@ activa de Seguimiento.
   celda está vacía se usa el primer registro del pedido en la bitácora.
 - Se actualiza solo cada 60 s (las lecturas de Sheets se comparten 30 s entre
   todas las sesiones, y todas sus hojas se piden en una sola lectura). Si Sheets falla, conserva la última lectura y lo avisa.
+  Si falta la bitácora de una hoja, dice cuál arriba del tablero y sigue mostrando las
+  demás, también en modo pantalla.
   **Actualizar** fuerza una lectura nueva. El selector permite ver ambas hojas o
   una sola.
 - **Modo pantalla** oculta menús, encabezado y pestañas, pinta el tablero a

@@ -252,22 +252,41 @@ def test_the_board_skips_a_tab_that_does_not_exist(google):
     assert [kind for _, kind in google.calls].count("values:batchGet") == 1
 
 
-def test_the_board_names_a_missing_time_log_instead_of_skipping_its_orders(google):
-    del board_sheets(google)[align.SHEET_AERIS_TIMES]
-    with pytest.raises(gspread.WorksheetNotFound) as missing:
-        align.load_board_model(align.BOARD_ALL_SOURCES, screen=True)
-    assert "«TIEMPOS_AERIS»" in access.google_error_text(missing.value)
-
-
 def after_a_minute(now):
     for cache in (align.read_order_values, align.read_times_values):
         cache.clear()
     now[0] += 600
 
 
-@pytest.mark.parametrize("renamed", [align.SHEET_POLANCO, align.SHEET_TIMES])
-def test_the_board_never_counts_zero_for_a_renamed_tab(google, monkeypatch, renamed):
+@pytest.mark.parametrize("once_open", [True, False])
+@pytest.mark.parametrize("gone, shown", [([align.SHEET_AERIS_TIMES], ["Alineadores", "Polanco"]),
+                                         ([align.SHEET_TIMES, align.SHEET_POLANCO_TIMES], ["AERIS"])])
+def test_the_board_names_a_missing_time_log_and_keeps_showing_the_other_sheets(
+        google, monkeypatch, gone, shown, once_open):
+    """La borraron con el tablero abierto, o ya no estaba cuando arrancó."""
     now = [1000.0]
+    monkeypatch.setattr(access.time, "monotonic", lambda: now[0])
+    read = lambda: align.load_board_model(align.BOARD_ALL_SOURCES, screen=True)
+    tabs = board_sheets(google)
+    if once_open:
+        assert read()["total"] == 3 and not read()["stale"]
+        align.read_order_values.clear(), align.read_times_values.clear()
+    for log in gone:
+        del tabs[log]
+    for _ in range(3):
+        model = read()
+        assert model["sources"] == [(label, 1) for label in shown] and model["total"] == len(shown)
+        assert all(f"«{log}»" in model["stale"] for log in gone)
+        after_a_minute(now)
+    for log in align.ORDER_TIME_SHEETS.values():
+        tabs.pop(log, None)
+    with pytest.raises(gspread.WorksheetNotFound) as missing:  # Sin ninguna no hay nada que mostrar.
+        read()
+    assert f"«{align.SHEET_TIMES}»" in access.google_error_text(missing.value)
+
+
+def test_the_board_never_counts_zero_for_a_renamed_tab(google, monkeypatch):
+    now, renamed = [1000.0], align.SHEET_POLANCO
     monkeypatch.setattr(access.time, "monotonic", lambda: now[0])
     read = lambda: align.load_board_model(align.BOARD_ALL_SOURCES, screen=True)
     tabs = board_sheets(google)

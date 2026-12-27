@@ -45,7 +45,7 @@ from grid_interactions import (forget_saved_tables, forget_tables, held, pressed
 import dropdown_fields
 from google_access import (REQUEST_TIMEOUT, RowChanged, TabMissing, UnconfirmedWrite, confirmed_request, forget_tabs,
                            google_error_kind, google_error_text, is_google_sheets_rate_limit_error, limit_client,
-                           literal_text, open_workbook, run_gsheets_request, write_row)
+                           literal_text, missing_tab, open_workbook, run_gsheets_request, write_row)
 from page_errors import show_load_error
 from save_guard import one_press, uninterrupted, wait_out_quota
 from text_cache import clean_column, normalize_key
@@ -1257,25 +1257,31 @@ def read_tab_values(sheet_name: str) -> list[list[str]]:
         return run_gsheets_request(lambda: get_worksheet(sheet_name).get_all_values())
     if together["values"] is None:
         together["values"] = _read_tabs(together["names"])
-    if sheet_name not in together["values"]:
-        raise gspread.WorksheetNotFound(sheet_name)
-    return together["values"][sheet_name]
+    if isinstance(values := together["values"][sheet_name], gspread.WorksheetNotFound):
+        raise values
+    return values
 
 
-def _read_tabs(sheet_names: list[str]) -> dict[str, list[list[str]]]:
-    """Valores de varias pestañas en una lectura; las que no existen no vienen."""
-    ranges = {}
+def _read_tabs(sheet_names: list[str]) -> dict[str, list[list[str]] | gspread.WorksheetNotFound]:
+    """Valores de varias pestañas en una lectura; de la que falta viene su error, para quien la pida."""
+    ranges, missing = {}, {}
     for name in sheet_names:
         try:
             ranges[name] = absolute_range_name(get_worksheet(name).title)
-        except TabMissing:  # Existía y la renombraron: decirlo, no contar cero.
-            raise
-        except gspread.WorksheetNotFound:
-            continue
-    if not ranges:
-        return {}
-    answer = run_gsheets_request(lambda: get_spreadsheet().values_batch_get(list(ranges.values())))
-    return {name: fill_gaps(item.get("values", [])) for name, item in zip(ranges, answer["valueRanges"])}
+        except gspread.WorksheetNotFound as exc:
+            missing[name] = exc
+    while ranges:
+        try:
+            answer = run_gsheets_request(lambda: get_spreadsheet().values_batch_get(list(ranges.values())))
+        except gspread.exceptions.APIError as exc:
+            if (gone := missing_tab(exc)) not in ranges:
+                raise
+            missing[gone] = TabMissing(gone)  # La quitaron con la app abierta: se leen las demás.
+            del ranges[gone]
+        else:
+            return missing | {name: fill_gaps(item.get("values", []))
+                              for name, item in zip(ranges, answer["valueRanges"])}
+    return missing
 
 
 @st.cache_data(ttl=30)
@@ -6125,12 +6131,18 @@ def board_view_model(
     screen: bool = False,
     cards_per_stage: int = BOARD_CARDS_PER_STAGE,
     priority_rows: int = BOARD_PRIORITY_ROWS,
+    missing: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Traduce la tabla del tablero al modelo que dibuja ``aligners_board``."""
+    """Traduce la tabla del tablero al modelo que dibuja ``aligners_board``.
+
+    Las hojas de ``missing`` ({nombre: aviso}) no se cuentan: saldrían en cero.
+    """
 
     signal_keys = {label: key for key, label in BOARD_SIGNALS}
     source_labels = [label for label, _, _ in BOARD_SOURCES]
-    shown_sources = source_labels if source_filter == BOARD_ALL_SOURCES else [source_filter]
+    missing = missing or {}
+    shown_sources = ([label for label in source_labels if label not in missing]
+                     if source_filter == BOARD_ALL_SOURCES else [source_filter])
     cards = [
         board_card(
             row,
@@ -6210,7 +6222,7 @@ def board_view_model(
         "clock": f"{now:%H:%M}",
         "date_label": f"{SPANISH_WEEKDAYS[now.weekday()]} {now.day} de {SPANISH_MONTH_NAMES[now.month - 1]}",
         "updated": f"{now:%H:%M:%S}",
-        "stale": "",
+        "stale": " ".join(missing.values()),
         "total": len(cards),
         "sources": [
             (label, sum(card["source"] == label for card in cards)) for label in shown_sources
@@ -6236,9 +6248,15 @@ def board_source_options() -> list[str]:
     return [BOARD_ALL_SOURCES, *(label for label, _, _ in BOARD_SOURCES)]
 
 
-def read_board_sources(source_filter: str) -> list[tuple[str, pd.DataFrame, pd.DataFrame]]:
-    """Lee cada hoja por nombre; no toca la hoja activa de Seguimiento."""
-    sources = []
+def read_board_sources(
+    source_filter: str, missing: dict[str, str] | None = None
+) -> list[tuple[str, pd.DataFrame, pd.DataFrame]]:
+    """Lee cada hoja por nombre; no toca la hoja activa de Seguimiento.
+
+    Una hoja sin su bitácora queda fuera y su aviso, en ``missing``: con cero
+    parecería vacía. Si ninguna tiene la suya, se lanza el error.
+    """
+    sources, problem = [], None
     for label, orders_sheet, times_sheet in BOARD_SOURCES:
         if source_filter not in (BOARD_ALL_SOURCES, label):
             continue
@@ -6248,17 +6266,24 @@ def read_board_sources(source_filter: str) -> list[tuple[str, pd.DataFrame, pd.D
             raise
         except gspread.WorksheetNotFound:
             continue
-        # Con pedidos pero sin su bitácora se dice cuál falta: omitirlos contaría cero.
-        sources.append((label, orders, read_times_df(times_sheet)))
+        try:
+            sources.append((label, orders, read_times_df(times_sheet)))
+        except gspread.WorksheetNotFound as exc:
+            problem = problem or exc
+            if missing is not None:
+                missing[label] = f"{label}: no se muestran sus pedidos. {google_error_text(exc)}"
+    if problem and not sources:
+        raise problem
     return sources
 
 
 def load_board_model(source_filter: str, *, screen: bool) -> dict[str, Any]:
     now = app_now()
     tabs = [name for label, *sheets in BOARD_SOURCES if source_filter in (BOARD_ALL_SOURCES, label) for name in sheets]
+    missing: dict[str, str] = {}
     with read_tabs_together([SHEET_PROCESSES, *tabs]):
         definitions = read_process_definitions()
-        sources = read_board_sources(source_filter)
+        sources = read_board_sources(source_filter, missing)
     return board_view_model(
         build_board_table(sources, definitions, now=now),
         definitions,
@@ -6267,6 +6292,7 @@ def load_board_model(source_filter: str, *, screen: bool) -> dict[str, Any]:
         source_filter=source_filter,
         screen=screen,
         cards_per_stage=BOARD_SCREEN_CARDS_PER_STAGE if screen else BOARD_CARDS_PER_STAGE,
+        missing=missing,
     )
 
 
@@ -6368,7 +6394,7 @@ def render_board_live(source_filter: str, screen: bool) -> None:
             **previous,
             "screen": screen,
             "stale": f"{reason}; se muestra la lectura de las {previous['updated']}. "
-            f"Se reintentará en {BOARD_REFRESH_SECONDS} s.",
+            f"Se reintentará en {BOARD_REFRESH_SECONDS} s. {previous['stale']}".strip(),
         }
     st.html(render_board_html(model))
 

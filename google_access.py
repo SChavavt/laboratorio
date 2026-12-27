@@ -183,7 +183,7 @@ def _error_chain(exc: BaseException | None) -> Iterator[BaseException]:
         pending.extend([*current.args, current.__cause__, current.__context__])
 
 
-def _missing_tab(exc: BaseException) -> str:
+def missing_tab(exc: BaseException) -> str:
     """Nombre de la pestaña que falta; con la app abierta, Google sólo lo dice al rechazar el rango."""
     if isinstance(exc, gspread.exceptions.WorksheetNotFound):
         return str(exc)
@@ -196,7 +196,7 @@ def google_error_kind(exc: BaseException) -> str:
     for error in _error_chain(exc):
         if is_google_sheets_rate_limit_error(error):
             return "quota"
-        if _missing_tab(error):
+        if missing_tab(error):
             return "tab"
         if isinstance(error, gspread.exceptions.SpreadsheetNotFound) or (
                 isinstance(error, gspread.exceptions.APIError) and _status_code(error) in (401, 403, 404)):
@@ -210,7 +210,7 @@ def google_error_text(exc: BaseException) -> str:
     """Explicación sencilla de una falla de Google, o "" si es de otro tipo."""
     kind = google_error_kind(exc)
     if kind == "tab":
-        name = next(filter(None, map(_missing_tab, _error_chain(exc))), "")
+        name = next(filter(None, map(missing_tab, _error_chain(exc))), "")
         return f"No encontré la pestaña «{name}» en Google Sheets. Revisa que no la hayan renombrado o borrado."
     return {"quota": QUOTA_TEXT, "down": DOWN_TEXT,
             "access": "La app no tiene acceso al archivo de Google Sheets, o ya no existe."}.get(kind, "")
