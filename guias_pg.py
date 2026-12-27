@@ -54,6 +54,8 @@ ESTADO_INICIAL = "🟡 Pendiente"
 APP_TIMEZONE = ZoneInfo("America/Mexico_City")
 GUIDES_HISTORY_DAYS = 30
 GUIDES_NOTICE_HOURS = 12
+# El enlace se recuerda 30 min: al abrir la página le quedan entre 11.5 y 12 h.
+GUIDE_LINK_HOURS = 12
 GUIDES_REFRESH_COOLDOWN_SECONDS = 15
 
 GUIDES_TAB_REQUEST = "📋 Solicitar guía"
@@ -790,7 +792,7 @@ def guide_browser_url(url: str) -> str:
             aws_secret_access_key=config["aws_secret_access_key"],
             region_name=region,
         )
-        signed = client.generate_presigned_url("get_object", Params=params, ExpiresIn=3600)
+        signed = client.generate_presigned_url("get_object", Params=params, ExpiresIn=GUIDE_LINK_HOURS * 3600)
     except Exception:
         return normalized
     if extension in OFFICE_PREVIEW_EXTENSIONS:

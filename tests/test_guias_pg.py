@@ -2,8 +2,10 @@
 from datetime import date, datetime
 import sys
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import gspread
 import pandas as pd
@@ -247,6 +249,19 @@ def test_guide_cell_is_split_only_where_another_link_starts(cell, expected):
     row = guides.build_guides_dataset(book).set_index("ID_Pedido").loc["PED-A"]
     assert row["Ultima_Guia"] == (expected[-1] if expected else "")
     assert guides.split_guide_urls(row["URLs_Guia"]) == expected
+
+
+def test_guide_link_still_opens_after_a_working_day(monkeypatch):
+    # Firma real de boto3 (no usa la red) con credenciales inventadas.
+    monkeypatch.setattr(guides, "_aws_config", lambda: {
+        "aws_access_key_id": "demo", "aws_secret_access_key": "demo", "aws_region": "us-east-1", "s3_bucket_name": "b"})
+    guides.guide_browser_url.clear()
+    before = time.time()
+    signed = parse_qs(urlsplit(guides.guide_browser_url("https://b.s3.us-east-1.amazonaws.com/PED-A/g1.pdf")).query)
+    guides.guide_browser_url.clear()
+    # Según la versión de la firma trae la hora en que vence o los segundos que dura.
+    lasts = int(signed["X-Amz-Expires"][0]) if "X-Amz-Expires" in signed else int(signed["Expires"][0]) - before
+    assert lasts == pytest.approx(12 * 3600, abs=60)
 
 
 def test_notice_counts_recent_uncleared_guides_of_arttd_jimena():

@@ -447,7 +447,8 @@ Usa el mismo registro que ARTTD JIMENA en app_v, para que almacén las vea igual
   último mes, en `data_pedidos` (En curso) y `datos_pedidos` (Histórico). Tiene
   filtros por quién solicitó, últimos 7 días, fecha o rango, y el botón para
   abrir la guía. Si almacén subió varias, el botón abre la última y **Ver todas
-  las guías** las muestra una por una. Las solicitudes con el mismo folio,
+  las guías** las muestra una por una. El enlace dura 12 h; si la página lleva más
+  tiempo abierta, hay que recargarla. Las solicitudes con el mismo folio,
   destinatario y día se distinguen por la hora. Las que todavía no tienen guía
   quedan arriba, en **⏳ En espera de guía**; las canceladas se ven al final de esa
   lista con su estado, pero no cuentan como pendientes.
