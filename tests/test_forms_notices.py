@@ -243,6 +243,15 @@ def test_flash_leaves_free_the_view_selector_and_the_messages_at_the_bottom():
     assert desktop["box-sizing"] == "border-box"
     assert rem(desktop["right"]) + rem(desktop["width"]) <= (1366 - 620) / 2
     assert desktop["pointer-events"] == "none"
+    # Un renglón por respuesta, sin importar los nombres. En una laptop el navegador deja unos 650 px de alto
+    # y las pestañas de Alineadores llegan hasta 485 px.
+    row = dict(part.split(":", 1) for part in re.search(r"\.forms-notices-flash li \{([^}]*)\}", flash)[1].split("; "))
+    assert row["white-space"] == "nowrap" and row["text-overflow"].startswith("ellipsis")
+    title, items = re.search(r"<strong>(.*?)</strong>(.*?)</div>", flash, re.S).groups()
+    assert title == "🔔 1 respuesta nueva de Forms" and re.fullmatch(r"<ul>(<li>[^<]*</li>){1,3}</ul>", items)
+    line = rem(desktop["font-size"]) * float(desktop["line-height"])
+    height = 4 * line + 2 * rem(desktop["padding"].split()[0]) + rem(".2rem") + 2
+    assert ".forms-notices-flash ul {margin:.2rem 0 0;" in flash and 650 - rem(desktop["bottom"]) - height > 485
     # En el celular los mensajes de abajo ocupan todo el ancho: ahí sale arriba, sobre el título.
     assert "@media (max-width:640px)" in flash
     phone = rules[1]

@@ -416,20 +416,20 @@ def _render_flash(fresh: list[dict[str, Any]]) -> None:
 
     plural = "s" if len(fresh) != 1 else ""
     items = "".join(f"<li>{html.escape(notice_text(notice))}</li>" for notice in fresh[:3])
-    more = f"<div>Y {len(fresh) - 3} más.</div>" if len(fresh) > 3 else ""
     st.markdown(
         f"""<div class="forms-notices-flash" role="status">
-        <strong>🔔 Respuesta{plural} nueva{plural} de Forms</strong><ul>{items}</ul>{more}</div>
+        <strong>🔔 {len(fresh)} respuesta{plural} nueva{plural} de Forms</strong><ul>{items}</ul></div>
         <style>
         /* Abajo a la derecha: arriba tapaba CAMBIAR VISTA. Deja libres la esquina, que usa Streamlit Cloud,
-           y el centro, donde salen «La app se reinició…» y la guía registrada. */
+           y el centro, donde salen «La app se reinició…» y la guía registrada. Un renglón por respuesta: con
+           nombres largos crecía y, en una laptop, tapaba las pestañas; completas están en la campana. */
         .forms-notices-flash {{position:fixed; bottom:4rem; right:1rem; z-index:999990; --from:6px;
             box-sizing:border-box; width:22rem; max-width:calc(100vw - 2.5rem); background:#FFFFFF; color:#1B4B36;
             border:1px solid #BFE3CC; border-left:5px solid #12875E; border-radius:14px;
-            padding:.75rem 1rem; box-shadow:0 12px 30px rgba(15,63,42,.18); font-size:.85rem; line-height:1.35;
+            padding:.5rem 1rem; box-shadow:0 12px 30px rgba(15,63,42,.18); font-size:.85rem; line-height:1.35;
             pointer-events:none; animation:forms-notices-flash {FLASH_SECONDS}s ease forwards;}}
-        .forms-notices-flash ul {{margin:.35rem 0 0; padding-left:1.1rem;}}
-        .forms-notices-flash li {{margin-left:0;}}
+        .forms-notices-flash ul {{margin:.2rem 0 0; padding:0; list-style:none;}}
+        .forms-notices-flash li {{margin:0; padding:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}}
         @media (max-width:640px) {{  /* En el celular abajo no cabe; arriba sólo queda sobre el título. */
             .forms-notices-flash {{top:4.25rem; right:1.25rem; bottom:auto; --from:-6px;}}
         }}
