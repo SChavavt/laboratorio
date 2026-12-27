@@ -693,12 +693,18 @@ window.frameElement.isConnected = true; mount('c'); leave('celda abierta');
 window.labTyping = () => false; leave('celda sin tocar');
 document.pending = true; leave('la app cuenta cambios');
 document.pending = false; leave('la app ya no cuenta');
-const order = {value: ''}, card = {value: 'Doctora'};
+const field = (value, ...inside) => ({value, closest: selector => inside.find(name => selector.includes(name)) || null});
+const guide = ['primary_tabs_', 'stForm'], order = field(''), card = field('Doctora');
 fields.push(order, card); leave('alta y ficha abiertas');
 write(order, 'Paciente'); leave('alta escrita');
 write(order, ' '); leave('alta borrada');
 write(card, 'Doctora Uno'); leave('ficha a medio escribir');
 fields.length = 0; leave('se guardó: los campos son otros');
+const name = field('', ...guide), country = field('México', 'guides_pais_', ...guide);
+fields.push(name, country); leave('guía sin tocar');
+name.value = 'Dra. Hoja'; leave('la app llenó la guía');
+write(name, name.value); leave('la app llenó la guía y se pasó por el campo');
+name.value = ''; leave('guía vacía otra vez');
 console.log(JSON.stringify({asked, once: listeners.beforeunload.length === 1}));
 ''', script=pages[0].split("<script>")[1].split("</script>")[0], read=nothing_left("repetido", first, []), codes=[javascript(code) for code in COLLECT_AND_RESTORE]) == {
         "once": True, "asked": {
@@ -710,7 +716,9 @@ console.log(JSON.stringify({asked, once: listeners.beforeunload.length === 1}));
             "otra vista": False, "otra vista, celda abierta": False, "celda abierta": True,
             "celda sin tocar": False, "la app cuenta cambios": True, "la app ya no cuenta": False,
             "alta y ficha abiertas": False, "alta escrita": True, "alta borrada": False,
-            "ficha a medio escribir": True, "se guardó: los campos son otros": False}}
+            "ficha a medio escribir": True, "se guardó: los campos son otros": False,
+            "guía sin tocar": False, "la app llenó la guía": True, "la app llenó la guía y se pasó por el campo": True,
+            "guía vacía otra vez": False}}
 
 
 @pytest.mark.parametrize("identifier, value, before, left", [

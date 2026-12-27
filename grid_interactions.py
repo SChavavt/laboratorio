@@ -63,10 +63,13 @@ TABLES_KEY = "lab_tables"
 # Corre en la página y una sola vez: lo que crea un iframe deja de responder cuando Streamlit lo quita.
 ASK_BEFORE_LEAVING = """(() => {
     if (window.labUnsaved) return;
+    const guide = '[class*="st-key-guides_primary_tabs_"] [data-testid="stForm"]';
     const fields = ':is([class*="st-key-order_field_"], [class*="st-key-shipment_"], [class*="_new_"][class*="_expander"], '
-        + '[class*="st-key-guides_quick_fill_"], [class*="st-key-guides_primary_tabs_"] [data-testid="stForm"]) '
-        + ':is(input, textarea)';
+        + '[class*="st-key-guides_quick_fill_"], ' + guide + ') :is(input, textarea)';
     const before = new WeakMap(), text = field => String(field.value ?? '').trim();
+    // Solicitar guía empieza vacía, menos lo que la app da puesto, y la app puede llenarla sin que nadie toque sus campos.
+    const given = ':is([class*="st-key-guides_vendedor_"], [class*="st-key-guides_fecha_"], [class*="st-key-guides_pais_"])';
+    const start = field => field.closest(guide) && !field.closest(given) ? '' : before.get(field) ?? text(field);
     // Lo que volvió de otra sesión se queda en edits aunque la celda ya diga otra vez lo de antes.
     const differs = edit => Object.entries(edit.__before).some(([cell, was]) => String(edit[cell] ?? '') !== String(was ?? ''));
     document.addEventListener('focusin', ({target}) => before.has(target) || before.set(target, text(target)));
@@ -74,7 +77,7 @@ ASK_BEFORE_LEAVING = """(() => {
         || Object.values(window.labTables || {}).some(({frame, edits, table, sequence}) => !!frame && frame.isConnected
             && (Object.values(edits).some(differs) && !document.getElementsByClassName(`${table}-${sequence}`).length
                 || !!frame.contentWindow.labTyping && frame.contentWindow.labTyping()))
-        || [...document.querySelectorAll(fields)].some(field => before.has(field) && before.get(field) !== text(field));
+        || [...document.querySelectorAll(fields)].some(field => start(field) !== text(field));
     window.addEventListener('beforeunload', event => {
         if (window.labUnsaved()) { event.preventDefault(); event.returnValue = true; }
     });
