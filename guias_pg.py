@@ -579,16 +579,20 @@ def split_guide_urls(cell: Any) -> list[str]:
 def guide_ready_dates(df: pd.DataFrame) -> pd.Series:
     """Cuándo quedó lista cada guía: Fecha_Completado o, si no se sabe, Hora_Registro.
 
-    Nunca antes de haberse solicitado: así una fecha sin hora, que se lee como las
-    00:00, no quita el aviso de una guía recién cargada ni lo hace durar de más.
+    Una fecha sin hora se lee como las 00:00; sólo ésa no cuenta desde antes de haberse
+    solicitado: así no quita el aviso de una guía recién cargada ni lo hace durar de más.
     """
 
+    requested = df["Hora_Registro_dt"]
     # Con día/mes, el lector tomaría 05/12 por el 12 de mayo: se le da mes/día.
     text = df["Fecha_Completado"].str.replace(r"^\s*(\d{1,2})([/-])(\d{1,2})\2", r"\3/\1/", regex=True)
     completed = parse_datetime_series(text)
-    # Una hora sola ("09:30") no dice el día: se leería como de hoy, y avisaría todos los días.
+    # Una hora sola ("09:30") no dice el día: se leería como de hoy, y avisaría todos los
+    # días. Si la columna es de fecha y hora, Google la muestra como del 30/12/1899.
     has_day = text.str.replace(r"\d{1,2}(:\d{2})+\S*", "", regex=True).str.contains(r"\d")
-    return pd.concat([completed.where(has_day), df["Hora_Registro_dt"]], axis=1).max(axis=1)
+    completed = completed.where(has_day & completed.dt.year.gt(1900))
+    too_early = completed.eq(completed.dt.normalize()) & completed.lt(requested)
+    return completed.mask(too_early, requested).fillna(requested)
 
 
 def build_guides_dataset(sources: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
