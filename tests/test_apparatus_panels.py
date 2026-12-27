@@ -239,6 +239,44 @@ def test_the_payment_date_moves_only_with_the_payment(book, panel, storage, paid
             book.find("002")["FECHA PAGO CONFECCION"]) == saved
 
 
+@pytest.mark.parametrize("timed", ["PAGO PLANEACIÓN", "REVISIÓN DE ARCHIVOS"])
+def test_what_another_stage_authorised_does_not_authorise_this_payment(book, panel, storage, timed):
+    """El registro de tiempo se quedó en otra etapa: cambiaron STATUS a mano en la hoja."""
+    book.rows[ESTATUS][1].append("FECHA PAGO CONFECCION")
+    book.rows[ESTATUS][3] = [*order("002", "PAGO CONFECCIÓN", PAGO="ANTICIPO"), ""]
+    book.rows[TIEMPOS][2] = log(2, "002", timed, PAGO_REQUERIDO="Sí", PAGO_ESTADO="Anticipo autorizado", PUEDE_AVANZAR="Sí")
+    at = panel("render_pagos_tab", "002")
+    assert not at.checkbox[0].value
+    at.file_uploader[0].set_value(RECEIPT).run()
+    press(at, "Guardar estado del pago")
+    saved = book.find("002", TIEMPOS)
+    assert (saved["PAGO_ESTADO"], saved["PUEDE_AVANZAR"]) == ("Anticipo registrado", "No")
+    assert not errors(at) and not book.find("002")["FECHA PAGO CONFECCION"]
+
+
+@pytest.mark.parametrize("mine, theirs, saved", [
+    (True, {"PAGO_ESTADO": "Anticipo registrado", "PUEDE_AVANZAR": "No", "PAGO_COMPROBANTE": "https://example.invalid/r"}, "Jime"),
+    (False, {"PAGO_ESTADO": "Anticipo autorizado", "PUEDE_AVANZAR": "Sí"}, "Lesly")])
+def test_a_payment_saved_meanwhile_is_told_and_what_was_captured_stays(book, payment, storage, mine, theirs, saved):
+    at = payment()
+    at.selectbox[0].select("ANTICIPO").run()
+    if mine:
+        at.checkbox[0].check().run()
+    at.file_uploader[0].set_value(RECEIPT).run()
+    theirs = {**theirs, "PAGO_VALIDADO_POR": "Lesly", "PAGO_FECHA": "2026-12-23"}
+    book.rows[TIEMPOS][2] = log(2, "002", "PAGO CONFECCIÓN", **{**app.get_payment_defaults("PAGO CONFECCIÓN"), **theirs})
+    press(at, "Guardar estado del pago")
+    assert any("Este pago cambió" in warning.value for warning in at.warning)
+    assert not storage.objects and not book.count("write") and "workbench_feedback" not in at.session_state
+    # Lo que marcó sigue marcado; lo que no tocó ya es lo de Lesly.
+    assert at.checkbox[0].value and at.text_input[0].value == theirs.get("PAGO_COMPROBANTE", "")
+    press(at, "Guardar estado del pago")
+    timed, [key] = book.find("002", TIEMPOS), storage.objects
+    assert not errors(at) and not any("Este pago cambió" in warning.value for warning in at.warning)
+    assert (timed["PAGO_ESTADO"], timed["PUEDE_AVANZAR"], timed["PAGO_VALIDADO_POR"], timed["PAGO_COMPROBANTE"]) == (
+        "Anticipo autorizado", "Sí", saved, key)
+
+
 def test_payment_panel_says_the_order_was_moved(book, payment):
     at = payment()
     book.rows[TIEMPOS][2] = log(2, "002", "EN PLANEACIÓN", PAGO_REQUERIDO="No")

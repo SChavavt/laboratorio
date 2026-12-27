@@ -162,6 +162,8 @@ USER_VISIBLE_TABS = {
     "Paula": ["nuevo", "estefano"],
 }
 PAYMENT_STATUSES = {"PAGO PLANEACIÓN", "PAGO CONFECCIÓN"}
+PAYMENT_CHANGED = ("Este pago cambió mientras lo tenías abierto y lo tuyo todavía no se guarda. Arriba ves cómo quedó; "
+                   "el archivo, el link y la casilla que cambiaste siguen aquí. Revisa y pulsa Guardar estado del pago.")
 PAYMENT_LOG_COLUMNS = ("PAGO_ESTADO", "PAGO_FECHA", "PAGO_COMPROBANTE", "PAGO_VALIDADO_POR", "PUEDE_AVANZAR",
                        "MOTIVO_BLOQUEO")
 # Los perfiles globales conservan acceso a todas las áreas y excepción de pagos.
@@ -5696,9 +5698,22 @@ def save_planning_change(
     return problem
 
 
+def saved_payment_choices(row: pd.Series, active_payment: dict[str, Any]) -> tuple[str, bool]:
+    """Comprobante y autorización del anticipo ya guardados, que son los que el panel enseña puestos.
+
+    Lo autorizado en un registro de otra etapa no autoriza el pago de ésta.
+    """
+
+    paid = clean_display_value(clean_cell(get_row_value_by_column(row, "PAGO", "")).strip()).upper()
+    same_stage = (normalize_status_alias(active_payment.get(STATUS_COLUMN, ""))
+                  == normalize_status_alias(get_row_value_by_column(row, STATUS_COLUMN, "")))
+    return (clean_cell(active_payment.get("PAGO_COMPROBANTE", "")).strip(),
+            paid == "ANTICIPO" and same_stage and clean_cell(active_payment.get("PUEDE_AVANZAR", "")).strip() == "Sí")
+
+
 @uninterrupted
 def save_payment(
-    identifier: str, row: pd.Series, *, payment_status: str, authorized_advance: bool, receipt_value: str,
+    *, identifier: str, row: pd.Series, payment_status: str, authorized_advance: bool, receipt_value: str,
     receipt_file: Any, tiempos_values: list[list[str]], current_user: str,
 ) -> str:
     """Guarda el pago en el pedido y después en su registro de tiempo.
@@ -5709,6 +5724,7 @@ def save_payment(
     lo validó.
     """
 
+    registered = next((log for _, log in open_tiempo_rows(tiempos_values, identifier)), {})
     expected = {column: get_row_value_by_column(row, column, "") for column in (STATUS_COLUMN, "PAGO")}
     current_status = normalize_status_alias(expected[STATUS_COLUMN])
     tiempo_changes = build_payment_authorization_changes(
@@ -5717,7 +5733,6 @@ def save_payment(
     estatus_changes = build_payment_estatus_changes(
         current_status=current_status, payment_status=payment_status,
         can_advance=tiempo_changes["PUEDE_AVANZAR"] == "Sí", today=app_today())
-    registered = next((values for _, values in open_tiempo_rows(tiempos_values, identifier)), {})
     if (clean_display_value(clean_cell(expected["PAGO"]).strip()).upper() == payment_status
             and normalize_status_alias(registered.get(STATUS_COLUMN, "")) == current_status
             and all(clean_cell(registered.get(column, "")).strip() == tiempo_changes[column]
@@ -5748,6 +5763,7 @@ def save_payment(
                         f"{reason} Vuelve a pulsar Guardar estado del pago.")
     clear_sheet_data_cache()
     reset_workbench()
+    st.session_state.pop(f"pago_en_pantalla_{identifier}", None)  # El panel empieza de nuevo con lo guardado.
     st.session_state["workbench_feedback"] = ([] if reason else [identifier], problems)
     return ""
 
@@ -6205,19 +6221,29 @@ def render_pagos_tab(current_user: str, selected_row: pd.Series | None = None) -
     )
     payment_kind = clean_cell(active_payment.get("TIPO_PAGO_REQUERIDO", "")).strip() or describe_payment_to_validate(row)
     st.info(f"Pago a validar: {payment_kind}.")
-    saved_receipt = clean_cell(active_payment.get("PAGO_COMPROBANTE", "")).strip()
+    saved = saved_receipt, authorized = saved_payment_choices(row, active_payment)
+    # Con el folio y la etapa, lo capturado no pasa a otro pago; con lo guardado se ve el comprobante recién
+    # subido. Duran mientras el panel siga abierto: si otra persona guarda, lo capturado aquí no se pierde.
+    screen_key, stage_part = f"pago_en_pantalla_{selected_id}", f"{selected_id}_{current_status}_"
+    part, on_screen = st.session_state.get(screen_key, ("", saved))
+    if not part.startswith(stage_part) or f"pago_link_{part}" not in st.session_state:
+        part, on_screen = f"{stage_part}{saved_receipt}", saved
+    link_key, receipt_key, box_key = f"pago_link_{part}", f"pago_comprobante_{part}", f"autoriza_anticipo_{part}"
+    for key, before, now in zip((link_key, box_key), on_screen, saved):
+        if before != now and st.session_state.get(key) == before:
+            st.session_state[key] = now  # No lo había cambiado: se ve lo recién guardado.
+    st.session_state[screen_key] = (part, saved)
     comprobante_url = st.text_input(
         "Link del comprobante (opcional)",
         value=saved_receipt,
         disabled=not can_edit or not active_payment_required,
-        # Con el folio no pasa a otro pedido; con lo guardado se ve el comprobante recién subido.
-        key=f"pago_link_{selected_id}_{saved_receipt}",
+        key=link_key,
     )
     comprobante_file = st.file_uploader(
         "Subir comprobante (opcional)",
         disabled=not can_edit or not active_payment_required,
         # Al guardar cambia lo guardado y la caja queda vacía: otro clic no sube otra copia.
-        key=(receipt_key := f"pago_comprobante_{selected_id}_{saved_receipt}"),
+        key=receipt_key,
     )
     authorize_advance = False
     if selected_payment_status == "TOTAL":
@@ -6227,11 +6253,9 @@ def render_pagos_tab(current_user: str, selected_row: pd.Series | None = None) -
         authorize_advance = st.checkbox(
             "Autorizar cambios de STATUS con anticipo",
             # Un anticipo ya autorizado sigue autorizado aunque sólo se agregue el comprobante.
-            value=current_payment_status == "ANTICIPO"
-            and clean_cell(active_payment.get("PUEDE_AVANZAR", "")).strip() == "Sí",
+            value=authorized,
             disabled=not can_edit or not active_payment_required,
-            # Con el registro y lo guardado en la clave, lo marcado antes no pasa a otro pago.
-            key=f"autoriza_anticipo_{selected_id}_{active_payment.get('ID_LOG', '')}_{active_payment.get('PAGO_ESTADO', '')}",
+            key=box_key,
         )
         if authorize_advance:
             st.warning("El anticipo quedará autorizado para avanzar de STATUS.")
@@ -6240,13 +6264,15 @@ def render_pagos_tab(current_user: str, selected_row: pd.Series | None = None) -
     else:
         st.warning(f"{selected_payment_status} no autoriza el pago ni el avance de STATUS.")
 
-    if st.button("💾 Guardar estado del pago", disabled=not can_edit or not active_payment_required,
-                 key=f"pago_guardar_{selected_id}") and not upload_was_lost(
-                     receipt_key, comprobante_file):
+    pressed = st.button("💾 Guardar estado del pago", disabled=not can_edit or not active_payment_required,
+                        key=f"pago_guardar_{selected_id}")
+    if on_screen != saved:
+        st.warning(PAYMENT_CHANGED)
+    elif pressed and not upload_was_lost(receipt_key, comprobante_file):
         problem = save_payment(
-            selected_id, row, payment_status=selected_payment_status, authorized_advance=authorize_advance,
-            receipt_value=comprobante_url.strip(), receipt_file=comprobante_file,
-            tiempos_values=tiempos_values, current_user=current_user)
+            identifier=selected_id, row=row, payment_status=selected_payment_status,
+            authorized_advance=authorize_advance, receipt_value=comprobante_url.strip(),
+            receipt_file=comprobante_file, tiempos_values=tiempos_values, current_user=current_user)
         if problem:
             st.error(problem)
         else:
