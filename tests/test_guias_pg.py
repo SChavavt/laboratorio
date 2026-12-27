@@ -609,7 +609,8 @@ def test_retry_of_same_request_reuses_the_order_id(monkeypatch):
 # La vista completa contra un libro en memoria
 # ---------------------------------------------------------------------------
 GUIA = "📋 Solicitudes de Guía"
-BOOK_HEADERS = [*ORDER_HEADERS, *(name for name in guides.REQUIRED_ORDER_HEADERS if name not in ORDER_HEADERS)]
+BOOK_HEADERS = [*ORDER_HEADERS, *(name for name in guides.REQUIRED_ORDER_HEADERS if name not in ORDER_HEADERS),
+                "Fecha_Completado"]
 
 
 class BookSheet:
@@ -881,6 +882,34 @@ def test_filters_without_requests_say_so(book):
     book.current.add("PED-A", "2026-09-10 09:00:00", Adjuntos_Guia="https://b/g1.pdf")
     at = open_guides(guides.GUIDES_TAB_LOADED)  # sólo se ven los últimos 7 días
     assert not at.exception and "No hay solicitudes con los filtros seleccionados." in screen_texts(at)
+
+
+def test_every_announced_guide_is_in_the_list(book):
+    def add(pedido, hora, completado):
+        book.current.add(pedido, hora, Cliente=pedido, Adjuntos_Guia="https://b/g.pdf", Fecha_Completado=completado)
+
+    add("PEDIDA HACE 40 DIAS", "2026-08-15 09:00:00", "2026-09-24 11:00:00")  # la página sólo llega a un mes
+    at = open_guides(guides.GUIDES_TAB_LOADED)
+    assert not at.exception and "guía cargada. Destinatarios" not in screen_texts(at)
+    assert "Todavía no hay solicitudes de guía con la guía cargada." in screen_texts(at)
+
+    add("PEDIDA HACE 9 DIAS", "2026-09-15 09:00:00", "2026-09-24 11:00:00")
+    add("LISTA HACE 2 DIAS", "2026-09-15 10:00:00", "2026-09-22 11:00:00")
+    add("DE AYER", "2026-09-23 09:00:00", "2026-09-23 10:00:00")
+    guides.st.cache_data.clear()
+    on_tab(at, guides.GUIDES_TAB_LOADED).run()
+    # Los dos avisos cuentan lo mismo y la guía se encuentra sin mover los filtros.
+    assert "tienes 1 solicitud(es) con guía cargada. Destinatarios: PEDIDA HACE 9 DIAS." in screen_texts(at)
+    assert "Tienes 1 solicitud(es) con guía cargada en las últimas 12 h." in screen_texts(at)
+    listed = lambda: at.dataframe[-1].value["Destinatario"].tolist()
+    assert not at.exception and listed() == ["DE AYER", "PEDIDA HACE 9 DIAS"]
+
+    # Un rango o una fecha muestran sólo lo solicitado esos días.
+    on_tab(at, guides.GUIDES_TAB_LOADED).checkbox(key="guides_filter_range").check().run()
+    assert listed() == ["DE AYER"]
+    on_tab(at, guides.GUIDES_TAB_LOADED).checkbox(key="guides_filter_range").uncheck().run()
+    on_tab(at, guides.GUIDES_TAB_LOADED).date_input(key="guides_filter_day").set_value(date(2026, 9, 23)).run()
+    assert not at.exception and listed() == ["DE AYER"]
 
 
 def test_two_saved_addresses_that_only_change_in_the_postal_code_can_be_chosen(book):

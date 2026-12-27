@@ -657,20 +657,25 @@ def guide_key(row: pd.Series) -> str:
     return f"{row.get('Fuente', '')}::{reference}::{str(row.get('Adjuntos_Guia', '')).strip()}"
 
 
-def summarize_session_guides(df: pd.DataFrame, now: datetime | None = None,
-                             id_vendedor: str = GUIDE_USER_ID) -> dict[str, Any]:
-    """Solicitudes cuya guía quedó lista en las últimas 12 h, del ID de vendedor y sin limpiar."""
+def is_new_guide(df: pd.DataFrame, now: datetime | None = None, id_vendedor: str = GUIDE_USER_ID) -> pd.Series:
+    """Cuáles anuncia el aviso: guía lista en las últimas 12 h, del ID de vendedor y sin limpiar."""
 
     now = now or app_now()
-    if df.empty:
-        return {"total": 0, "clientes": [], "keys": []}
-    mask = (
+    return (
         df["id_vendedor"].map(normalize_vendor_id).eq(id_vendedor)
         & df["Completados_Limpiado"].astype(str).str.strip().eq("")
         & df["Fecha_Completado_dt"].notna()
         & (df["Fecha_Completado_dt"] >= now - timedelta(hours=GUIDES_NOTICE_HOURS))
     )
-    rows = df[mask]
+
+
+def summarize_session_guides(df: pd.DataFrame, now: datetime | None = None,
+                             id_vendedor: str = GUIDE_USER_ID) -> dict[str, Any]:
+    """Cuántas guías nuevas hay, para quién son y cuáles."""
+
+    if df.empty:
+        return {"total": 0, "clientes": [], "keys": []}
+    rows = df[is_new_guide(df, now, id_vendedor)]
     keys = sorted({guide_key(row) for _, row in rows.iterrows()})
     clients = [client for client in rows["Cliente"].astype(str).str.strip() if client]
     return {"total": len(keys), "clientes": list(dict.fromkeys(clients)), "keys": keys}
@@ -701,7 +706,7 @@ def visible_vendor_guides(df: pd.DataFrame) -> pd.DataFrame:
 def apply_guides_filters(df: pd.DataFrame, *, vendor: str = "Todos", date_mode: str = "7d",
                          start: date | None = None, end: date | None = None,
                          day: date | None = None, today: date | None = None) -> pd.DataFrame:
-    """date_mode: "range" (start-end), "7d" (últimos 7 días) o "day" (una fecha)."""
+    """date_mode: "range" (start-end), "7d" (últimos 7 días y las guías nuevas) o "day" (una fecha)."""
 
     today = today or app_today()
     dates = df["Fecha_Filtro_Referencia"].dt.date
@@ -709,7 +714,8 @@ def apply_guides_filters(df: pd.DataFrame, *, vendor: str = "Todos", date_mode: 
         if start and end and start <= end:
             df = df[dates.between(start, end)]
     elif date_mode == "7d":
-        df = df[dates.between(today - timedelta(days=6), today)]
+        # Lo que anuncia el aviso se tiene que encontrar, aunque se haya pedido hace más días.
+        df = df[dates.between(today - timedelta(days=6), today) | is_new_guide(df)]
     elif day:
         df = df[dates == day]
     if vendor != "Todos":
@@ -879,10 +885,14 @@ def current_refresh_tokens() -> tuple[float | None, float | None]:
 
 
 def load_guides_datasets() -> tuple[pd.DataFrame, pd.DataFrame]:
-    """(solicitudes con guía cargada, solicitudes en espera del último mes) de una sola lectura."""
+    """(solicitudes con guía cargada, solicitudes en espera) del último mes, de una sola lectura.
+
+    Los dos avisos salen de lo mismo que se lista: no se anuncia una guía que no se puede ver.
+    """
 
     sources = read_guides_sources(current_refresh_tokens())
-    return build_guides_dataset(sources), recent_guides(build_pending_dataset(sources))
+    return (visible_vendor_guides(recent_guides(build_guides_dataset(sources))),
+            recent_guides(build_pending_dataset(sources)))
 
 
 def own_pending(pending: pd.DataFrame) -> pd.DataFrame:
@@ -1359,12 +1369,11 @@ def render_pending_expander(pending: pd.DataFrame) -> None:
                      key="guides_pending_table")
 
 
-def render_loaded_tab(dataset: pd.DataFrame, pending: pd.DataFrame) -> None:
+def render_loaded_tab(guides: pd.DataFrame, pending: pd.DataFrame) -> None:
     st.subheader("📦 Solicitudes con guía cargada por almacén")
     render_refresh_toolbar()
     render_pending_expander(pending)
 
-    guides = visible_vendor_guides(recent_guides(dataset))
     if guides.empty:
         st.info("Todavía no hay solicitudes de guía con la guía cargada.")
         return
