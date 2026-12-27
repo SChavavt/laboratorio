@@ -76,7 +76,8 @@ def forget_saved_tables():
     sesión lo ya guardado volvería como pendiente.
     """
     drawn = (st.session_state.get(TABLES_KEY) or {}).get("drawn", {}).values()
-    current = {value for key, value in st.session_state.items() if str(key).endswith("_editor_key")}
+    # Sólo esas claves: Streamlit puede nombrar una sección que ya no se dibuja y no tener su valor (KeyError).
+    current = {st.session_state[key] for key in st.session_state if str(key).endswith("_editor_key")}
     if saved := [key for key in drawn if key not in current]:
         components.html("""<script>
             const tables = window.parent.labTables || {}, saved = SAVED;

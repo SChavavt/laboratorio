@@ -36,6 +36,8 @@ def serialized_order_write(function):
 # Aquí y no en lab_pg.py: Streamlit vuelve a crear las variables de lab_pg en cada
 # recarga y no las comparte entre personas.
 _stage_locks: dict[str, Lock] = {}
+# Guardados terminados de cada pedido con ese candado.
+_stage_saves: Counter[str] = Counter()
 # Altas sin confirmar que Google aún podría aplicar: {renglón: (folio, hasta cuándo se aparta)}.
 unconfirmed_orders: dict[int, tuple[str, float]] = {}
 UNCONFIRMED_ORDER_SECONDS = 600
@@ -48,9 +50,18 @@ def one_stage_at_a_time(function):
     """
     @wraps(function)
     def run(*, identifier, **kwargs):
-        with _stage_locks.setdefault(str(identifier).strip(), Lock()):
-            return function(identifier=identifier, **kwargs)
+        key = str(identifier).strip()
+        with _stage_locks.setdefault(key, Lock()):
+            try:
+                return function(identifier=identifier, **kwargs)
+            finally:
+                _stage_saves[key] += 1
     return run
+
+
+def stage_saves(identifier) -> int:
+    """Cuántos guardados de ese pedido han terminado: si cambia, lo leído antes de tomar el candado ya es viejo."""
+    return _stage_saves[str(identifier).strip()]
 
 
 def reserve_log_id(history: str, last_id: int) -> int:
