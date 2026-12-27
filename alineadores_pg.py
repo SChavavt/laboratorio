@@ -4707,7 +4707,8 @@ def render_workbench(current_user: str) -> None:
             refresh_general_sources([{"sheet": current_order_sheet()}])
             rerun_active_tab()
 
-    notices = take_feedback(stored_pending)
+    with st.container():  # Fijo: al aparecer o quitarse, los avisos no vuelven a montar lo escrito en Nueva orden.
+        notices = take_feedback(stored_pending)
     if status_only_here(current_user):
         st.caption(STATUS_ONLY_CAPTION)
     elif not can_edit_orders(current_user):
@@ -5833,14 +5834,15 @@ def render_general_workbench(current_user: str) -> None:
              "Desactívalo aquí para mostrarlas otra vez.",
     )
     sources, problems = load_general_sources(current_user)
-    notices = show_general_feedback(general_pending_count(sources))
-    notice = st.warning if sources else st.error
-    for problem in problems:
-        notice(problem)
-    if problems:
-        blocked = general_pending_count(sources) > 0
-        st.button("🔄 Reintentar", key=f"{GENERAL_KEY_PREFIX}retry", disabled=blocked, on_click=forget_failed_sheets,
-                  help="Primero guarda o descarta los cambios de la tabla." if blocked else None)
+    with st.container():  # Fijo: al aparecer o quitarse, los avisos no vuelven a montar lo escrito en Nueva orden.
+        notices = show_general_feedback(general_pending_count(sources))
+        notice = st.warning if sources else st.error
+        for problem in problems:
+            notice(problem)
+        if problems:
+            blocked = general_pending_count(sources) > 0
+            st.button("🔄 Reintentar", key=f"{GENERAL_KEY_PREFIX}retry", disabled=blocked, on_click=forget_failed_sheets,
+                      help="Primero guarda o descarta los cambios de la tabla." if blocked else None)
     if not sources:
         if notices:
             show_untouched_save(notices)

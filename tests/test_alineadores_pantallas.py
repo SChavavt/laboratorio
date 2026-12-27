@@ -526,6 +526,29 @@ def test_a_new_order_google_did_not_confirm_gets_one_instruction(page, book, mon
 
 
 @pytest.mark.parametrize("view", VIEWS)
+def test_the_notices_never_move_the_order_being_written(page, book, view):
+    """Un aviso arriba de Nueva orden volvía a montar sus campos: el navegador dejaba de preguntar y lo escrito se perdía."""
+    def place(block):
+        for index, child in getattr(block, "children", {}).items():
+            if "Nueva orden" in str(getattr(child, "label", "")):
+                return [index]
+            if path := place(child):
+                return [index, *path]
+
+    at = page(view)
+    before = place(at.main)
+    at.session_state["aligners_feedback"] = (["001"], ["002: Google no contestó."], "")
+    if view == GENERAL:  # Además, al volver a leer después de guardar, una hoja no contestó.
+        book.on("read", app.SHEET_POLANCO, error=api_error(503), times=99)
+        app.read_order_values.clear(app.SHEET_POLANCO)
+        del at.session_state["polanco_aligners_snapshot"]
+    at.run()
+    assert not at.exception and "002: Google no contestó." in at.error[0].value
+    assert view != GENERAL or button(at, "🔄 Reintentar")
+    assert before and place(at.main) == before
+
+
+@pytest.mark.parametrize("view", VIEWS)
 def test_the_table_returns_to_the_column_being_captured(page, book, monkeypatch, view):
     columns, rows, tables, shown = [], [], [], []
     draw = aligners_grid.AgGrid
