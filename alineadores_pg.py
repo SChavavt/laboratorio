@@ -40,8 +40,8 @@ import case_invoices
 import case_search
 from user_permissions import (APP_USERS, VIEW_AND_CREATE_USERS, can_change_status, can_create_orders,
                               can_edit_orders, status_only)
-from grid_interactions import (forget_saved_tables, forget_tables, held, pressed_with_last_cell, quoted,
-                               response_frame)
+from grid_interactions import (forget_saved_tables, forget_tables, held, nothing_left, pressed_with_last_cell,
+                               quoted, response_frame)
 import dropdown_fields
 from google_access import (REQUEST_TIMEOUT, RowChanged, TabMissing, UnconfirmedWrite, confirmed_request, forget_tabs,
                            google_error_kind, google_error_text, is_google_sheets_rate_limit_error, limit_client,
@@ -4708,7 +4708,8 @@ def render_workbench(current_user: str) -> None:
             refresh_general_sources([{"sheet": current_order_sheet()}])
             rerun_active_tab()
 
-    notices = take_feedback(stored_pending)
+    with st.container():  # Fijo: al aparecer o quitarse, los avisos no vuelven a montar lo escrito en Nueva orden.
+        notices = take_feedback(stored_pending)
     if status_only_here(current_user):
         st.caption(STATUS_ONLY_CAPTION)
     elif not can_edit_orders(current_user):
@@ -4913,7 +4914,8 @@ def render_active_orders(
         key=tracking_key("aligners_discard"),
         on_click=discard_active_changes,
     )
-    count_column.caption(f"{len(changes) + order_detail.pending_count(tracking_key('aligners'))} pedidos con cambios pendientes")
+    count_column.caption(f"{len(changes) + order_detail.pending_count(tracking_key('aligners'))} pedidos con cambios pendientes"
+                         + nothing_left(key, edited, changes), unsafe_allow_html=True)
 
     selected_ids = edited.loc[edited["SELECCIONAR"].eq(True), ID_COLUMN]
     st.session_state[tracking_key("aligners_selected_ids")] = selected_ids.tolist()
@@ -5788,7 +5790,8 @@ def render_general_orders(current_user: str, sources: list[dict[str, Any]], stor
         args=(sources,),
     )
     drafts = sum(order_detail.pending_count(namespace) for namespace in namespaces)
-    count_column.caption(f"{change_count + drafts} pedidos con cambios pendientes")
+    count_column.caption(f"{change_count + drafts} pedidos con cambios pendientes"
+                         + nothing_left(key, edited, change_count), unsafe_allow_html=True)
 
     checked = edited.loc[edited["SELECCIONAR"].eq(True), GENERAL_ROW_KEY_COLUMN].astype(str).tolist()
     visible_keys = set(grid[GENERAL_ROW_KEY_COLUMN])
@@ -5843,14 +5846,15 @@ def render_general_workbench(current_user: str) -> None:
              "Desactívalo aquí para mostrarlas otra vez.",
     )
     sources, problems = load_general_sources(current_user)
-    notices = show_general_feedback(general_pending_count(sources))
-    notice = st.warning if sources else st.error
-    for problem in problems:
-        notice(problem)
-    if problems:
-        blocked = general_pending_count(sources) > 0
-        st.button("🔄 Reintentar", key=f"{GENERAL_KEY_PREFIX}retry", disabled=blocked, on_click=forget_failed_sheets,
-                  help="Primero guarda o descarta los cambios de la tabla." if blocked else None)
+    with st.container():  # Fijo: al aparecer o quitarse, los avisos no vuelven a montar lo escrito en Nueva orden.
+        notices = show_general_feedback(general_pending_count(sources))
+        notice = st.warning if sources else st.error
+        for problem in problems:
+            notice(problem)
+        if problems:
+            blocked = general_pending_count(sources) > 0
+            st.button("🔄 Reintentar", key=f"{GENERAL_KEY_PREFIX}retry", disabled=blocked, on_click=forget_failed_sheets,
+                      help="Primero guarda o descarta los cambios de la tabla." if blocked else None)
     if not sources:
         if notices:
             show_untouched_save(notices)

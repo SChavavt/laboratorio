@@ -13,8 +13,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import alineadores_pg as align
 import lab_pg as app
-from grid_interactions import BEFORE_FIELD, TABLES_KEY, table_context
-from test_dropdown_fields import run_js
+from grid_interactions import (ASK_BEFORE_LEAVING, BEFORE_FIELD, TABLES_KEY, configure_selection, nothing_left,
+                               table_context)
+from test_dropdown_fields import COLLECT_AND_RESTORE, MOUNT, javascript, run_js
 from test_workbench import case
 
 PENDING = "sin guardar"
@@ -104,6 +105,23 @@ window.parent = {document: {}, labTables: Object.fromEntries(
 data.scripts.forEach(code => eval(code));
 console.log(JSON.stringify(Object.values(window.parent.labTables).map(item => item.table)));
 ''', tables=tables, scripts=scripts)
+
+
+def browser_asks_for(at, *names):
+    """Cada nombre está en ASK_BEFORE_LEAVING y en una clave que la página dibuja.
+
+    Si uno cambia sólo de un lado, el navegador deja de preguntar sin que nada falle.
+    """
+    nodes, keys = [at.main], []
+    while nodes:
+        node = nodes.pop()
+        nodes += getattr(node, "children", {}).values()
+        keys.append(str(getattr(getattr(node, "proto", None), "id", "")).split("-", 2)[-1])
+    for name in names:
+        prefix = "" if name.startswith("_") else "st-key-"  # Así pone Streamlit la clave en la clase.
+        assert f'[class*="{prefix}{name}"]' in ASK_BEFORE_LEAVING, name
+        assert any(key.startswith(name) if prefix else name in key for key in keys), name
+    return True
 
 
 def texts(at):
@@ -665,6 +683,113 @@ def test_page_is_told_when_it_comes_back_with_another_session(monkeypatch):
     same, again, other, screen = pages
     assert same == again != other
     assert "|| !true)" in other and "|| !false)" in screen
+
+
+def test_the_browser_asks_before_reloading_only_if_something_would_be_lost(monkeypatch):
+    """Recargar con cambios sin guardar los borraba sin decir nada; preguntar de más cansa y se deja de leer."""
+    pages = []
+    monkeypatch.setattr(app.components, "html", lambda html, height: pages.append(html))
+    monkeypatch.setattr(app.st, "session_state", {})
+    app.render_new_session_notice()
+    first = app.pd.DataFrame()
+    first.attrs["sequence"] = 1
+    options = configure_selection({"context": {}, "columnDefs": []}, first, "id", "mesa_1")
+    opened = f"({javascript(options['onCellEditingStarted'])})"
+    assert run_js('''
+const page = window.parent, listeners = {beforeunload: [], focusin: []}, asked = {}, fields = [];
+const listen = (name, callback) => { (listeners[name] ||= []).push(callback); };
+const write = (field, value) => { listeners.focusin.forEach(notify => notify({target: field})); field.value = value; };
+const document = page.document = {pending: false, read: '', addEventListener: listen, createElement: () => ({remove() {}}),
+    querySelector() { return this.pending ? {} : null; }, querySelectorAll: () => fields,
+    getElementsByClassName(name) { return this.read.includes(`"${name}"`) ? [{}] : []; },
+    head: {appendChild(script) { new Function('window', 'document', script.textContent)(page, document); return script; }}};
+page.addEventListener = listen;
+window.frameElement = {isConnected: true, contentWindow: window};
+const leave = name => { let stopped = false;
+    listeners.beforeunload.forEach(ask => ask({preventDefault() { stopped = true; }})); asked[name] = stopped; };
+[1, 2].forEach(() => eval(data.script));  // Cada corrida de la página lo manda otra vez.
+''' + MOUNT + '''
+leave('nada');
+let table = mount('a');
+table.edit(0, 'notes', 'Nota'); leave('celda editada');
+table.edit(0, 'notes', 'Antes'); leave('celda como estaba');
+table.edit(0, 'notes', 'Nota'); mount('b'); leave('guardada o descartada');
+mount('b').edit(1, 'notes', 'Nota'); mount('b'); leave('volvió la señal');
+const back = mount('k0', 's2', true); leave('la app se reinició');
+back.edit(1, 'notes', 'Antes'); leave('la app se reinició y la celda volvió a como estaba');
+for (const [name, was, now] of [['un número', 1500, 1600], ['un cero', '', 0], ['un falso', true, false], ['vacía', 'Nota', null],
+                                ['una fecha', null, '29/12/2026']]) {
+    const old = mount('antes de ' + name, 's2'); old.rows[0].notes = was; old.edit(0, 'notes', now);
+    const again = mount(name, 's3', true); leave(name);
+    again.edit(0, 'notes', was === null ? '' : was); leave(name + ', como estaba'); mount('otra', 's2');
+}
+table = mount('repetido');
+table.edit(1, 'notes', 'Nota'); leave('la app aún no lee la edición');
+document.read = data.read; leave('la app la leyó y no le falta nada');
+table.edit(0, 'notes', 'Nota'); leave('se escribió algo más');
+mount('b').edit(1, 'notes', 'Nota');
+window.frameElement.isConnected = false; leave('otra vista');
+let typed = 'Nota';  // La tabla de verdad define labTyping al abrir una celda.
+window.addEventListener = () => {};
+eval(data.opened)({value: 'Antes', api: {getCellEditorInstances: () => [{getValue: () => typed}]}});
+leave('otra vista, celda abierta');
+window.frameElement.isConnected = true; mount('c'); leave('celda abierta');
+typed = 'Antes'; leave('celda sin tocar');
+document.pending = true; leave('la app cuenta cambios');
+document.pending = false; leave('la app ya no cuenta');
+const field = (value, ...inside) => ({value, closest: selector => inside.find(name => selector.includes(name)) || null});
+const guide = ['primary_tabs_', 'stForm'], order = field(''), card = field('Doctora');
+fields.push(order, card); leave('alta y ficha abiertas');
+write(order, 'Paciente'); leave('alta escrita');
+write(order, ' '); leave('alta borrada');
+write(card, 'Doctora Uno'); leave('ficha a medio escribir');
+fields.length = 0; leave('se guardó: los campos son otros');
+const name = field('', ...guide), country = field('México', 'guides_pais_', ...guide);
+fields.push(name, country); leave('guía sin tocar');
+name.value = 'Dra. Hoja'; leave('la app llenó la guía');
+write(name, name.value); leave('la app llenó la guía y se pasó por el campo');
+name.value = ''; leave('guía vacía otra vez');
+console.log(JSON.stringify({asked, once: listeners.beforeunload.length === 1}));
+''', script=pages[0].split("<script>")[1].split("</script>")[0], read=nothing_left("repetido", first, []), opened=opened, codes=[javascript(code) for code in COLLECT_AND_RESTORE]) == {
+        "once": True, "asked": {
+            "nada": False, "celda editada": True, "celda como estaba": False, "guardada o descartada": False,
+            "volvió la señal": True, "la app se reinició": True, "la app se reinició y la celda volvió a como estaba": False,
+            **{name + end: not end for name in ("un número", "un cero", "un falso", "vacía", "una fecha")
+               for end in ("", ", como estaba")},
+            "la app aún no lee la edición": True, "la app la leyó y no le falta nada": False, "se escribió algo más": True,
+            "otra vista": False, "otra vista, celda abierta": False, "celda abierta": True,
+            "celda sin tocar": False, "la app cuenta cambios": True, "la app ya no cuenta": False,
+            "alta y ficha abiertas": False, "alta escrita": True, "alta borrada": False,
+            "ficha a medio escribir": True, "se guardó: los campos son otros": False,
+            "guía sin tocar": False, "la app llenó la guía": True, "la app llenó la guía y se pasó por el campo": True,
+            "guía vacía otra vez": False}}
+
+
+def test_the_browser_question_knows_the_names_the_apparatus_page_draws():
+    at = apparatus()
+    open_card(at, "001")
+    doctor(at).input("Doctora corregida").run()
+    assert not at.exception and "is-pending" in texts(at) and "querySelector('.is-pending')" in ASK_BEFORE_LEAVING
+    new_order = next(item for item in at.expander if "Nuevo pedido" in item.label).proto.id
+    assert browser_asks_for(at, "order_field_", "_new_", "_expander") and "_new_" in new_order and "_expander" in new_order
+
+
+@pytest.mark.parametrize("identifier, value, before, left", [
+    ("001", "Dra. Hoja", "Antes", False),  # La app se reinició cuando ya estaba en la hoja.
+    ("009", "Dra. Nueva", "Dra. Hoja", False),  # Folio repetido: no se guarda.
+    ("001", "Dra. Nueva", "Dra. Hoja", True),
+    ("001", "Dra. Nueva", "Antes", True),  # Otra persona la cambió: no se guarda, pero hay que capturarla otra vez.
+])
+def test_the_page_is_told_when_nothing_it_remembers_is_left_to_save(identifier, value, before, left):
+    at = apparatus(*({**case(folio), "NOMBRE DOCTOR": "Dra. Hoja"} for folio in ("009", "009")))
+    at.session_state["rows"][0]["NOMBRE DOCTOR"] = "Dra. Hoja"
+    button(at, "Actualizar datos").click().run()
+    key = at.session_state["workbench_editor_key"]
+    at.session_state[key] = {"born": "otra sesión", "sequence": 3, "editedRows": [
+        {app.ID_COLUMN: identifier, "NOMBRE DOCTOR": value, BEFORE_FIELD: {"NOMBRE DOCTOR": before}}]}
+    at.run()
+    assert not at.exception and key == at.session_state["workbench_editor_key"]
+    assert (f'class="{key}-3"' in texts(at)) is not left
 
 
 def test_edits_the_browser_brings_back_after_a_restart_lock_the_refresh_at_once():

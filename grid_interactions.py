@@ -53,9 +53,46 @@ TABLE_MEMORY = """(api => {
     const {kind, table, session, first} = api.getGridOption('context'), last = tables[kind];
     const same = last && (last.session === session ? last.table === table : first);
     const state = api.__orderEvents || (same ? last : {edits: {}, sequence: 0, born: session});
-    return tables[kind] = api.__orderEvents = Object.assign(state, {table, session});
+    return tables[kind] = api.__orderEvents = Object.assign(state, {table, session, frame: window.frameElement});
 })"""
 TABLES_KEY = "lab_tables"
+
+# El navegador pregunta antes de recargar o cerrar la página, sólo si algo se perdería: lo que la app ya
+# marca «con cambios» (tablas y fichas), lo editado en una tabla a la vista (sin señal no llega al servidor)
+# y lo escrito en las altas, que el servidor no conoce hasta guardarlas, o en una ficha que no ha contestado.
+# Corre en la página y una sola vez: lo que crea un iframe deja de responder cuando Streamlit lo quita.
+ASK_BEFORE_LEAVING = """(() => {
+    if (window.labUnsaved) return;
+    const guide = '[class*="st-key-guides_primary_tabs_"] [data-testid="stForm"]';
+    const fields = ':is([class*="st-key-order_field_"], [class*="st-key-shipment_"], [class*="_new_"][class*="_expander"], '
+        + '[class*="st-key-guides_quick_fill_"], ' + guide + ') :is(input, textarea)';
+    const before = new WeakMap(), text = field => String(field.value ?? '').trim();
+    // Solicitar guía empieza vacía, menos lo que la app da puesto, y la app puede llenarla sin que nadie toque sus campos.
+    const given = ':is([class*="st-key-guides_vendedor_"], [class*="st-key-guides_fecha_"], [class*="st-key-guides_pais_"])';
+    const start = field => field.closest(guide) && !field.closest(given) ? '' : before.get(field) ?? text(field);
+    // Lo que volvió de otra sesión se queda en edits aunque la celda ya diga otra vez lo de antes.
+    const differs = edit => Object.entries(edit.__before).some(([cell, was]) => String(edit[cell] ?? '') !== String(was ?? ''));
+    document.addEventListener('focusin', ({target}) => before.has(target) || before.set(target, text(target)));
+    window.labUnsaved = () => !!document.querySelector('.is-pending')
+        || Object.values(window.labTables || {}).some(({frame, edits, table, sequence}) => !!frame && frame.isConnected
+            && (Object.values(edits).some(differs) && !document.getElementsByClassName(`${table}-${sequence}`).length
+                || !!frame.contentWindow.labTyping && frame.contentWindow.labTyping()))
+        || [...document.querySelectorAll(fields)].some(field => start(field) !== text(field));
+    window.addEventListener('beforeunload', event => {
+        if (window.labUnsaved()) { event.preventDefault(); event.returnValue = true; }
+    });
+})();"""
+
+
+def nothing_left(key, edited, changes):
+    """Marca para ASK_BEFORE_LEAVING: la app ya leyó la tabla hasta aquí y no queda nada por guardar.
+
+    El navegador aún recuerda la edición si ya estaba en la hoja (la app se reinició a medio guardar)
+    o si nunca se guarda (folio repetido).
+    """
+    if changes or edited.attrs.get("lost"):
+        return ""
+    return f'<span class="{key}-{edited.attrs.get("sequence")}"></span>'
 
 
 def forget_tables():
@@ -252,6 +289,7 @@ def response_frame(grid, response, id_column):
     if response.get("selectedIds") is not None and "SELECCIONAR" in edited:
         edited["SELECCIONAR"] = edited[id_column].astype(str).isin(response["selectedIds"])
     edited.attrs["lost"] = lost
+    edited.attrs["sequence"] = response.get("sequence")
     edited.attrs["activeId"] = response.get("activeId")
     edited.attrs["lastColumn"] = response.get("lastColumn")
     edited.attrs["manualStageTargets"] = manual_targets
@@ -268,6 +306,10 @@ def configure_selection(options, grid, id_column, key=""):
     # de ella, como en Guardar cambios, seguían abiertos y lo elegido no contaba como cambio.
     options["onCellEditingStarted"] = JsCode("""function(params) {
         const cell = {rowNodes: [params.node], columns: [params.column]};
+        window.labTyping = () => {  // Para ASK_BEFORE_LEAVING: lo escrito en una celda que sigue abierta.
+            const editor = params.api.getCellEditorInstances(cell)[0];
+            return !!editor && String(editor.getValue() ?? '') !== String(params.value ?? '');
+        };
         const leave = event => {
             const editor = params.api.getCellEditorInstances(cell)[0];
             if (!editor) window.removeEventListener('blur', leave);

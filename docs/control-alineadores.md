@@ -246,7 +246,11 @@ nueva a un formulario que puede abrir: Admin, Jime, Lesly, Juan y Paula los 5
   su propio caché de 55 s que no se vacía al guardar). Cada respuesta nueva sale
   en un aviso flotante que se desvanece solo y en el botón **🔔 N respuestas
   nuevas de Forms** debajo del encabezado. La pestaña del navegador muestra
-  `(N)` para notarlo aunque la app esté en segundo plano.
+  `(N)` para notarlo aunque la app esté en segundo plano. El aviso flotante sale
+  abajo a la derecha (en el celular, arriba, sobre el título) para no tapar
+  **CAMBIAR VISTA** ni las pestañas: dice cuántas llegaron y nombra las tres
+  más nuevas, un renglón cada una. En una ventana baja puede tapar unos segundos
+  Actualizar datos; los clics lo atraviesan.
 - La campana es un extra: espera 10 s como máximo y no reintenta. Si Google no
   contesta, nadie vuelve a preguntar en 50 s y se conserva la última lectura.
 - **Ver** abre la vista, la pestaña 📥 Recibidos de Forms, la subpestaña del

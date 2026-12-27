@@ -17,6 +17,8 @@ Lo editado vive en la página (`window.labTables`, ver `TABLE_MEMORY` en `grid_i
 
 Lo escrito en una ficha suele regresar, pero se pierde si alguien cambió ese pedido; lo de los formularios también puede perderse. Al recargar la página, o al entrar otra vez con contraseña, no se recupera nada. Por eso `render_new_session_notice()` (en `lab_pg.py`) recuerda en la página la clave de su sesión y, si cambia, muestra abajo "La app se reinició o estuvo varios minutos sin conexión…" hasta pulsar **Entendido**. No sale al recargar la página ni en el modo pantalla del Tablero.
 
+Como recargar no recupera nada, el navegador pregunta antes de recargar (F5) o cerrar la página, con su propio texto, y sólo si algo se perdería: celdas editadas, fichas con cambios, o algo escrito en Nuevo pedido, Nueva orden o Solicitar guía (ahí cuenta también lo que llenó la app desde un texto, un archivo o un cliente anterior). No pregunta por lo que la tabla aún recuerda si la app ya vio que no falta guardarlo: quedó en la hoja justo antes de un reinicio, o el folio está repetido. También pregunta con el botón "🔄 Recargar página": si se cancela, lo editado sigue ahí por si la conexión vuelve sola. Lo decide `ASK_BEFORE_LEAVING` (en `grid_interactions.py`); en la consola del navegador, `labUnsaved()` dice qué contestaría. En iPhone y iPad el navegador no hace esta pregunta.
+
 ## El vigilante
 
 El vigilante se instala una sola vez por página, no dibuja nada mientras todo está bien y su iframe no deja hueco. En la consola del navegador, `__tdConnWatchdog.status()` muestra su estado.
