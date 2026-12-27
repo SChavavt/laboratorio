@@ -353,8 +353,9 @@ python -m pytest -q tests/test_workbench.py tests/test_alineadores_pg.py tests/t
   título de una de sus columnas obligatorias (ORDEN, STATUS, inicio o fin), o lo
   repitió, la app dice cuál y no cambia la etapa; los demás campos sí se pueden
   guardar. Si alguien borró la pestaña de tiempos o le cambió el nombre, la app dice
-  cuál falta, no guarda la etapa ni órdenes nuevas y no crea otra vacía; en
-  Seguimiento General las otras hojas sí se guardan.
+  cuál falta y no crea otra vacía. No guarda órdenes nuevas ni la etapa, y tampoco lo
+  que seguía en el lote de esa hoja, que nombra; en Seguimiento General las otras
+  hojas sí se guardan.
 - Mientras guarda, la página se bloquea y dice «Guardando… Espera a que termine».
 - No muevas, insertes ni borres columnas en Google Sheets mientras otros guardan: la
   app reconoce los renglones movidos por su número de orden, pero no las columnas.
