@@ -671,6 +671,15 @@ table.edit(0, 'notes', 'Nota'); leave('celda editada');
 table.edit(0, 'notes', 'Antes'); leave('celda como estaba');
 table.edit(0, 'notes', 'Nota'); mount('b'); leave('guardada o descartada');
 mount('b').edit(1, 'notes', 'Nota'); mount('b'); leave('volvió la señal');
+const back = mount('k0', 's2', true); leave('la app se reinició');
+back.edit(1, 'notes', 'Antes'); leave('la app se reinició y la celda volvió a como estaba');
+for (const [name, was, now] of [['un número', 1500, 1600], ['un cero', '', 0], ['un falso', true, false], ['vacía', 'Nota', null],
+                                ['una fecha', null, '29/12/2026']]) {
+    const old = mount('antes de ' + name, 's2'); old.rows[0].notes = was; old.edit(0, 'notes', now);
+    const again = mount(name, 's3', true); leave(name);
+    again.edit(0, 'notes', was === null ? '' : was); leave(name + ', como estaba'); mount('otra', 's2');
+}
+mount('b').edit(1, 'notes', 'Nota');
 window.frameElement.isConnected = false; leave('otra vista');
 window.labTyping = () => true; leave('otra vista, celda abierta');
 window.frameElement.isConnected = true; mount('c'); leave('celda abierta');
@@ -687,7 +696,10 @@ console.log(JSON.stringify({asked, once: listeners.beforeunload.length === 1}));
 ''', script=pages[0].split("<script>")[1].split("</script>")[0], codes=[javascript(code) for code in COLLECT_AND_RESTORE]) == {
         "once": True, "asked": {
             "nada": False, "celda editada": True, "celda como estaba": False, "guardada o descartada": False,
-            "volvió la señal": True, "otra vista": False, "otra vista, celda abierta": False, "celda abierta": True,
+            "volvió la señal": True, "la app se reinició": True, "la app se reinició y la celda volvió a como estaba": False,
+            **{name + end: not end for name in ("un número", "un cero", "un falso", "vacía", "una fecha")
+               for end in ("", ", como estaba")},
+            "otra vista": False, "otra vista, celda abierta": False, "celda abierta": True,
             "celda sin tocar": False, "la app cuenta cambios": True, "la app ya no cuenta": False,
             "alta y ficha abiertas": False, "alta escrita": True, "alta borrada": False,
             "ficha a medio escribir": True, "se guardó: los campos son otros": False}}

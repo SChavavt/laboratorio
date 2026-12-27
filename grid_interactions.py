@@ -67,10 +67,12 @@ ASK_BEFORE_LEAVING = """(() => {
         + '[class*="st-key-guides_quick_fill_"], [class*="st-key-guides_primary_tabs_"] [data-testid="stForm"]) '
         + ':is(input, textarea)';
     const before = new WeakMap(), text = field => String(field.value ?? '').trim();
+    // Lo que volvió de otra sesión se queda en edits aunque la celda ya diga otra vez lo de antes.
+    const differs = edit => Object.entries(edit.__before).some(([cell, was]) => String(edit[cell] ?? '') !== String(was ?? ''));
     document.addEventListener('focusin', ({target}) => before.has(target) || before.set(target, text(target)));
     window.labUnsaved = () => !!document.querySelector('.is-pending')
         || Object.values(window.labTables || {}).some(({frame, edits}) => !!frame && frame.isConnected
-            && (Object.keys(edits).length > 0 || !!frame.contentWindow.labTyping && frame.contentWindow.labTyping()))
+            && (Object.values(edits).some(differs) || !!frame.contentWindow.labTyping && frame.contentWindow.labTyping()))
         || [...document.querySelectorAll(fields)].some(field => before.has(field) && before.get(field) !== text(field));
     window.addEventListener('beforeunload', event => {
         if (window.labUnsaved()) { event.preventDefault(); event.returnValue = true; }
