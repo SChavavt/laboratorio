@@ -3841,7 +3841,11 @@ def render_new_order(current_user: str, snapshot: dict[str, Any], *, blocked: bo
         try:
             save_new_order(row, current_user, definitions, version, catalog=catalog)
         except Exception as exc:
-            if google_error_kind(exc):
+            kind = google_error_kind(exc)
+            # Las pestañas se abren antes de escribir; de un intento anterior sin respuesta no se sabe.
+            if kind == "tab" and not st.session_state.get(tracking_key("aligners_unconfirmed_order")):
+                st.error(f"No se guardó la orden. {exc}")
+            elif kind:
                 st.error(f"No se pudo confirmar el guardado: {exc}")
             else:  # Falta un dato o no es válido: no se intentó guardar.
                 st.error(str(exc))
