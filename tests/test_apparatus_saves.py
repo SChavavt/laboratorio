@@ -495,6 +495,23 @@ def test_survey_from_sent_orders_is_logged_without_opening_a_time(book, has_open
     assert len(book.all("002", TIEMPOS)) == (1 if has_open_time else 2)
 
 
+@pytest.mark.parametrize("stage, has_open_time", [
+    ("PAGO CONFECCIÓN", True), (app.PAUSED_STATUS, True), ("PAGO CONFECCIÓN", False)])
+def test_cancelling_leaves_who_and_when_without_opening_a_time(book, stage, has_open_time):
+    kept = {"PAGO_COMPROBANTE": "pagos/002/r.pdf", "PUEDE_AVANZAR": "Sí", "ARCHIVOS_ESTEFANO_URL": "estefano/002/p.stl"}
+    book.rows[ESTATUS][3][2] = stage
+    book.rows[TIEMPOS][2] = log(2, "002", stage, COMENTARIOS_CAMBIO="Antes", **kept,
+                                **({} if has_open_time else {"FECHA_FIN": "2026-12-23"}))
+    assert advance(book, "002", "CANCELO", comment="El doctor ya no lo quiere.")
+    records = book.all("002", TIEMPOS)
+    assert len(records) == (1 if has_open_time else 2) and not open_stages(book, "002")
+    assert all(text in records[-1]["COMENTARIOS_CAMBIO"] for text in (
+        f"{stage} → CANCELO", "El doctor ya no lo quiere.", "Registró Jime, 2026-12-24 10:00:00"))
+    assert records[0]["COMENTARIOS_CAMBIO"].startswith("Antes") and all(
+        records[0][column] == value for column, value in kept.items())
+    assert advance(book, "002", "ORDEN RECIBIDA") and open_stages(book, "002") == ["ORDEN RECIBIDA"]
+
+
 def test_time_log_writes_only_the_open_row_of_the_order(book):
     assert app.update_active_tiempo_row("002", {"PAGO_ESTADO": "Aprobado"})
     book.calls.clear()

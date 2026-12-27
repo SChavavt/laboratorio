@@ -3870,14 +3870,13 @@ def register_status_change(
     )
     try:
         is_terminal = normalize_text(new_status) in {normalize_text(status) for status in TERMINAL_STATUSES}
-        # La encuesta no abre tiempo, pero sí queda registrado quién y cuándo.
-        is_survey = new_status == "ENVÍO DE ENCUESTA"
+        # La encuesta y CANCELO no abren tiempo, pero sí queda registrado quién y cuándo.
         closed = close_previous_active_time(
             previous_identifier or identifier, values,
-            next_status=new_status if is_survey else "",
+            next_status=new_status if is_terminal else "",
             comment=f"{combined_comment}\nRegistró {current_user}, {now:%Y-%m-%d %H:%M:%S}",
             files_url=files_url)
-        if is_terminal and (closed or not is_survey):
+        if is_terminal and closed:
             return
 
         tiempo_configurado = get_time_limit(apparatus, new_status)
