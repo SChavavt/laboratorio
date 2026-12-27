@@ -277,6 +277,34 @@ def test_a_payment_saved_meanwhile_is_told_and_what_was_captured_stays(book, pay
         "Anticipo autorizado", "Sí", saved, key)
 
 
+@pytest.mark.parametrize("first", ["timer", "payment"])
+def test_a_payment_and_the_timer_of_the_same_order_wait_for_each_other(book, panel, first):
+    """Se guardaba en el registro que «Iniciar conteo» estaba cerrando, y la persona leía «Guardado»."""
+    book.rows[ESTATUS][3] = order("002", "PAGO CONFECCIÓN", PAGO="ANTICIPO")
+    book.rows[TIEMPOS][2:3] = [log(20 + number, "002", "PAGO CONFECCIÓN", **app.get_payment_defaults("PAGO CONFECCIÓN"))
+                               for number in range(2)]
+    at = panel("render_pagos_tab", "002")
+    at.checkbox[0].check().run()
+    at.text_input[0].input("https://example.invalid/r").run()
+    row = app.canonical_workbench_df(app.read_sheet_df(ESTATUS)).iloc[1]
+    replies, arrived, go = [], threading.Event(), threading.Event()
+    timer = threading.Thread(target=lambda: replies.append(
+        app.initialize_stage_timer(identifier="002", row=row, current_user="Jime")))
+    if first == "timer":  # Ya leyó los tiempos; el pago llega antes de que termine.
+        book.plan["append", TIEMPOS] = [lambda _: arrived.set() or go.wait(5)]
+        timer.start()
+        assert arrived.wait(5)
+        threading.Timer(.5, go.set).start()
+    else:
+        book.plan["write", ESTATUS] = [lambda _: timer.start() or timer.join(.5)]
+    press(at, "Guardar estado del pago")
+    timer.join(5)
+    assert replies == [""] and not errors(at)
+    [opened] = [entry for entry in book.all("002", TIEMPOS) if not entry["FECHA_FIN"]]
+    assert (opened["PAGO_ESTADO"], opened["PUEDE_AVANZAR"], opened["PAGO_COMPROBANTE"]) == (
+        "Anticipo autorizado", "Sí", "https://example.invalid/r")
+
+
 def test_payment_panel_says_the_order_was_moved(book, payment):
     at = payment()
     book.rows[TIEMPOS][2] = log(2, "002", "EN PLANEACIÓN", PAGO_REQUERIDO="No")

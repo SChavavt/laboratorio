@@ -437,7 +437,8 @@ la próxima fecha y la entrega estimada junto al semáforo.
   cambia cuando cambia el pago (de anticipo a total o al autorizarlo). Lo que se
   autorizó en otra etapa no aparece marcado en ésta. Si el comprobante o la
   autorización cambian mientras el panel está abierto, no se guarda: el panel lo
-  dice, enseña cómo quedó y conserva lo capturado para volver a guardar.
+  dice, enseña cómo quedó y conserva lo capturado para volver a guardar. Un pago
+  y un **Iniciar conteo** del mismo pedido se esperan uno al otro.
   Pago, planeación, impresión y la pestaña de Vero sólo guardan si el pedido
   sigue en la etapa que se ve (el pago, también con el mismo `PAGO`); si alguien
   lo cambió, no se guarda ni se sube nada y se pide **Actualizar datos**.

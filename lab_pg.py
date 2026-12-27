@@ -39,7 +39,7 @@ import alineadores_pg
 import forms_notices
 import guias_pg
 import order_detail
-from order_activity import (UNCONFIRMED_ORDER_SECONDS, one_stage_at_a_time, unconfirmed_orders, LAST_EDIT_COLUMN, ORDER_MODES, RECENT_FIRST, URGENT_FIRST,
+from order_activity import (UNCONFIRMED_ORDER_SECONDS, one_stage_at_a_time, stage_saves, unconfirmed_orders, LAST_EDIT_COLUMN, ORDER_MODES, RECENT_FIRST, URGENT_FIRST,
                             ACTIVITY_ORDER_VERSION, edit_timestamp, initialize_recent_order,
                             latest_history_activity, prepare_activity_column, recent_first, reserve_log_id,
                             serialized_order_write, with_history_activity)
@@ -5712,19 +5712,30 @@ def saved_payment_choices(row: pd.Series, active_payment: dict[str, Any]) -> tup
 
 
 @uninterrupted
+@one_stage_at_a_time
 def save_payment(
     *, identifier: str, row: pd.Series, payment_status: str, authorized_advance: bool, receipt_value: str,
-    receipt_file: Any, tiempos_values: list[list[str]], current_user: str,
+    receipt_file: Any, tiempos_values: list[list[str]], read_at: int, current_user: str,
 ) -> str:
     """Guarda el pago en el pedido y después en su registro de tiempo.
 
     Devuelve por qué no se guardó, o "" si ya quedó en el pedido. En ese orden
     un pago que alguien cambió se rechaza antes de autorizar el avance. Si es el
     pago ya registrado (sólo se agregó el comprobante) conserva la fecha y quién
-    lo validó.
+    lo validó. ``read_at`` es ``stage_saves`` al leer ``tiempos_values``: sólo se
+    relee si otro guardado de este pedido (un pago, «Iniciar conteo») terminó después.
     """
 
     registered = next((log for _, log in open_tiempo_rows(tiempos_values, identifier)), {})
+    if stage_saves(identifier) != read_at:
+        shown = saved_payment_choices(row, registered)
+        try:
+            tiempos_values = read_tiempos_values()
+        except Exception as exc:
+            return f"No se guardó nada. {save_error_text(exc)}"
+        registered = next((log for _, log in open_tiempo_rows(tiempos_values, identifier)), {})
+        if saved_payment_choices(row, registered) != shown:
+            return PAYMENT_CHANGED
     expected = {column: get_row_value_by_column(row, column, "") for column in (STATUS_COLUMN, "PAGO")}
     current_status = normalize_status_alias(expected[STATUS_COLUMN])
     tiempo_changes = build_payment_authorization_changes(
@@ -6183,6 +6194,7 @@ def render_pagos_tab(current_user: str, selected_row: pd.Series | None = None) -
         selected_id = clean_cell(row[ID_COLUMN]).strip()
     if row is None:
         return
+    read_at = stage_saves(selected_id)
     try:
         tiempos_values = read_tiempos_values(retries=3)
     except Exception as exc:
@@ -6272,10 +6284,10 @@ def render_pagos_tab(current_user: str, selected_row: pd.Series | None = None) -
         problem = save_payment(
             identifier=selected_id, row=row, payment_status=selected_payment_status,
             authorized_advance=authorize_advance, receipt_value=comprobante_url.strip(),
-            receipt_file=comprobante_file, tiempos_values=tiempos_values, current_user=current_user)
-        if problem:
+            receipt_file=comprobante_file, tiempos_values=tiempos_values, read_at=read_at, current_user=current_user)
+        if problem and problem != PAYMENT_CHANGED:
             st.error(problem)
-        else:
+        else:  # Si el pago cambió, el panel se dibuja otra vez con lo que quedó y lo dice.
             rerun_active_tab()
     if current_status in PAYMENT_STATUSES:
         can_advance, _ = can_advance_from_payment(selected_id, current_status, current_user)
