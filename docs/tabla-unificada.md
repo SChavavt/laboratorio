@@ -451,7 +451,8 @@ la próxima fecha y la entrega estimada junto al semáforo.
 - `TIEMPOS_APARATOS` se lee antes de cambiar la etapa. Si no se puede leer, o le
   falta (o está repetido) el título del folio, `STATUS`, inicio o fin, no se guarda
   nada y se dice cuál título corregir. Si alguien borró la pestaña o le cambió el
-  nombre, la app lo dice, no guarda etapas ni pedidos nuevos y no crea otra vacía.
+  nombre, la app lo dice, no guarda etapas ni pedidos nuevos y no crea otra vacía;
+  Buscar casos y Recibidos de Forms siguen abriendo, porque no la usan.
   Al cambiar de etapa se cierran todos los tiempos abiertos de ese pedido. `ENVÍO DE
   ENCUESTA` no abre otro tiempo: queda anotado con quién y cuándo en el registro que
   se cierra.

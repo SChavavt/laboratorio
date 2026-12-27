@@ -8087,7 +8087,9 @@ def render_workbench_tabs(current_user: str) -> None:
             st.session_state["workbench_active_tab"] = label
             # Aquí y no sólo en main(): los clics de una pestaña no pasan por ahí.
             try:
-                if "workbench_snapshot" not in st.session_state:  # Con la tabla abierta, un error la cerraría.
+                # Con la tabla abierta un error la cerraría; el buscador y los Forms no usan los tiempos.
+                if "workbench_snapshot" not in st.session_state and label not in (
+                        case_search.TAB_LABEL, APP_TAB_OPTIONS["estefano"]):
                     ensure_tiempos_headers()
                 if label == "📋 Seguimiento":
                     render_workbench(current_user)

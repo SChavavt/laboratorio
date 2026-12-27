@@ -1093,6 +1093,30 @@ def page(book, monkeypatch):
                                        default_timeout=20).run()
 
 
+@pytest.mark.parametrize("label, works", [
+    ("📋 Seguimiento", False), (app.case_search.TAB_LABEL, True), (app.APP_TAB_OPTIONS["estefano"], True)])
+def test_without_the_time_log_only_the_tabs_that_use_it_stop(book, page, monkeypatch, label, works):
+    app.ensure_tiempos_headers.clear()
+    tabs = app.get_worksheet
+
+    def without_log(name):
+        if name == TIEMPOS:
+            raise gspread.WorksheetNotFound(name)
+        return tabs(name)
+
+    monkeypatch.setattr(app, "get_worksheet", without_log)
+    monkeypatch.setattr(app, "render_estefano_forms_review", lambda _: app.st.markdown("respuestas"))
+    at = AppTest.from_string(f"import sys\nsys.path.insert(0, {ROOT!r})\nimport lab_pg as app\n"
+                             "app.render_workbench_tabs('Jime')", default_timeout=20)
+    at.session_state["lab_primary_tabs_Jime"] = label
+    at.run()
+    if label == app.case_search.TAB_LABEL:
+        at.text_input[0].set_value("Paciente 002").run()
+    shown = [item.value for item in [*at.caption, *at.markdown]]
+    assert not at.exception and ("1 caso(s) encontrado(s)" in shown or "respuestas" in shown) is works
+    assert any("«TIEMPOS_APARATOS»" in item.value for item in at.error) is not works
+
+
 def test_table_reads_each_sheet_once_and_a_save_does_not_reload_the_processes(book, page, monkeypatch):
     monkeypatch.setattr(app, "forget_worksheets", lambda: None)  # Aquí las pestañas no salen de la caché.
     at = page()
