@@ -3384,7 +3384,7 @@ def save_error_text(exc: Exception) -> str:
 @serialized_order_write
 def update_row_by_columna_1(
     identifier: str, changes: dict[str, Any], *, expected_values: dict[str, Any] | None = None,
-    styles: dict[str, Any] | None = None,
+    styles: dict[str, Any] | None = None, fill_only: tuple[str, ...] = (), edited: bool = False,
 ) -> dict[str, Any]:
     """Actualiza solo las celdas modificadas de ESTATUS APARATOS por Columna 1.
 
@@ -3396,6 +3396,8 @@ def update_row_by_columna_1(
     ``quota``, que Google sólo pidió esperar y no se escribió nada, y
     ``warning`` avisa si hubo que corregir un renglón que alguien movió. Un lote
     pasa ``styles`` para juntar los colores y pintarlos con ``paint_order_batch``.
+    ``fill_only`` son columnas que se dejan como están si ya tienen algo, y
+    ``edited`` anota la última edición aunque lo que cambió esté en otra hoja.
     """
 
     result = {"success": False, "updated_columns": [], "skipped_columns": [],
@@ -3462,6 +3464,8 @@ def update_row_by_columna_1(
         if column_position in protected_positions:
             result["protected_columns"].append(column)
             continue
+        if column in fill_only and row_cell(current_row, column_position):
+            continue
         cells[column_position] = sheet_cell_value(column, value)
         result["updated_columns"].append(column)
         canonical_changes[canonical_column_name(column)] = value
@@ -3478,7 +3482,7 @@ def update_row_by_columna_1(
         # Guardar una corrección real registra su fecha en el mismo write que
         # los datos; una lectura, un fallo o un guardado sin cambios no la mueve.
         stamp, stamp_position, header_cells = "", 0, []
-        if any(not values_equivalent_for_column(
+        if edited or any(not values_equivalent_for_column(
                 column, row_cell(current_row, get_header_position(headers, column)), value)
                 for column, value in canonical_changes.items()):
             headers, stamp_position, header_cells = prepare_activity_column(worksheet, values)
@@ -5744,6 +5748,7 @@ def save_payment(
     estatus_changes = build_payment_estatus_changes(
         current_status=current_status, payment_status=payment_status,
         can_advance=tiempo_changes["PUEDE_AVANZAR"] == "Sí", today=app_today())
+    fill_only: tuple[str, ...] = ()
     if (clean_display_value(clean_cell(expected["PAGO"]).strip()).upper() == payment_status
             and normalize_status_alias(registered.get(STATUS_COLUMN, "")) == current_status
             and all(clean_cell(registered.get(column, "")).strip() == tiempo_changes[column]
@@ -5751,16 +5756,17 @@ def save_payment(
         tiempo_changes = {column: value for column, value in tiempo_changes.items()
                           if column not in ("PAGO_FECHA", "PAGO_VALIDADO_POR")
                           or not clean_cell(registered.get(column, "")).strip()}
-        estatus_changes = {column: value for column, value in estatus_changes.items()
-                           if column == "PAGO" or not clean_cell(get_row_value_by_column(row, column, "")).strip()}
-        # Sólo se llena si sigue vacía: con una pantalla vieja taparía la fecha que puso otra persona.
-        expected.update({column: "" for column in estatus_changes if column != "PAGO"})
+        # Su fecha sólo se llena si en la hoja sigue vacía; en esta pantalla puede faltar la que puso otra persona.
+        fill_only = tuple(column for column in estatus_changes if column != "PAGO")
     if receipt_file is not None:
         receipt_value, problem = upload_if_unchanged("pagos", identifier, [receipt_file], expected)
         if problem:
             return problem
         tiempo_changes["PAGO_COMPROBANTE"] = receipt_value
-    result = update_row_by_columna_1(identifier, estatus_changes, expected_values=expected)
+    result = update_row_by_columna_1(
+        identifier, estatus_changes, expected_values=expected, fill_only=fill_only,
+        # El comprobante va en su registro de tiempo, pero también es una edición del pedido.
+        edited=tiempo_changes["PAGO_COMPROBANTE"] != clean_cell(registered.get("PAGO_COMPROBANTE", "")).strip())
     if not result["success"]:
         return result["error"] or "No se pudo guardar el pago."
     problems = [f"{identifier}: {result['warning']}"] if result.get("warning") else []

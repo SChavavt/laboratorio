@@ -432,7 +432,8 @@ la próxima fecha y la entrega estimada junto al semáforo.
 - Los pagos y la impresión se capturan con sus acciones, no editando sus fechas
   directamente en la cuadrícula. Se conservan autorización de anticipo,
   comprobantes, fechas automáticas, archivos S3 y bitácora de transiciones.
-  Agregar sólo el comprobante a un pago ya registrado conserva la fecha del
+  Agregar sólo el comprobante a un pago ya registrado cuenta como última edición
+  del pedido, pero conserva la fecha del
   primer guardado, quién lo validó y la autorización del anticipo; la fecha
   cambia cuando cambia el pago (de anticipo a total o al autorizarlo). Lo que se
   autorizó en otra etapa no aparece marcado en ésta. Si el comprobante o la

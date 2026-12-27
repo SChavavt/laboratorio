@@ -15,6 +15,7 @@ import google_access
 import lab_pg as app
 import save_guard
 import test_apparatus_saves
+from order_activity import LAST_EDIT_COLUMN
 from test_apparatus_saves import ESTATUS, HEADERS, PAGE_STATE, ROOT, TIEMPOS, api_error, log, open_stages, order
 
 book, page = test_apparatus_saves.book, test_apparatus_saves.page  # El libro en memoria y Seguimiento (fixtures).
@@ -237,6 +238,23 @@ def test_the_payment_date_moves_only_with_the_payment(book, panel, storage, paid
     assert not errors(at) and timed["PAGO_COMPROBANTE"] == key
     assert (timed["PAGO_ESTADO"], timed["PUEDE_AVANZAR"], timed["PAGO_VALIDADO_POR"], timed["PAGO_FECHA"][:10],
             book.find("002")["FECHA PAGO CONFECCION"]) == saved
+    assert book.find("002")[LAST_EDIT_COLUMN]  # Lo recién guardado sube al principio de la tabla.
+    book.rows[ESTATUS][3][HEADERS.index(LAST_EDIT_COLUMN)] = ""
+    press(at, "Guardar estado del pago")
+    assert not book.find("002")[LAST_EDIT_COLUMN]  # Guardar sin cambios no lo mueve.
+
+
+def test_the_receipt_is_added_although_someone_else_filled_the_payment_date(book, panel, storage):
+    book.rows[ESTATUS][1].append("FECHA PAGO CONFECCION")
+    book.rows[ESTATUS][3] = [*order("002", "PAGO CONFECCIÓN", PAGO="TOTAL"), ""]
+    book.rows[TIEMPOS][2] = log(2, "002", "PAGO CONFECCIÓN", PAGO_REQUERIDO="Sí", PAGO_ESTADO="Aprobado",
+                                PUEDE_AVANZAR="Sí", PAGO_FECHA="2026-12-10", PAGO_VALIDADO_POR="Vero")
+    at = panel("render_pagos_tab", "002")
+    book.rows[ESTATUS][3][-1] = "2026/12/11"
+    at.file_uploader[0].set_value(RECEIPT).run()
+    press(at, "Guardar estado del pago")
+    assert not errors(at) and book.find("002")["FECHA PAGO CONFECCION"] == "2026/12/11"
+    assert [book.find("002", TIEMPOS)["PAGO_COMPROBANTE"]] == list(storage.objects)
 
 
 @pytest.mark.parametrize("timed", ["PAGO PLANEACIÓN", "REVISIÓN DE ARCHIVOS"])
