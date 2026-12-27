@@ -194,16 +194,14 @@ def test_catalog_fetch_excludes_missing_sheet_ranges(monkeypatch):
     app.read_order_form_catalogs.clear()
 
 
-def test_missing_timing_sheet_is_created_but_order_sheet_is_not(monkeypatch):
+def test_missing_timing_or_order_sheet_is_never_created(monkeypatch):
     spreadsheet = Mock()
     spreadsheet.worksheet.side_effect = gspread.WorksheetNotFound("missing")
     monkeypatch.setattr(app, "get_spreadsheet", lambda: spreadsheet)
     app.get_worksheet.clear()
-    app.get_worksheet(app.SHEET_AERIS_TIMES)
-    assert spreadsheet.add_worksheet.call_args.kwargs["title"] == app.SHEET_AERIS_TIMES
-    spreadsheet.add_worksheet.reset_mock()
-    with pytest.raises(gspread.WorksheetNotFound):
-        app.get_worksheet(app.SHEET_AERIS)
+    for name in (app.SHEET_AERIS_TIMES, app.SHEET_AERIS):
+        with pytest.raises(gspread.WorksheetNotFound):
+            app.get_worksheet(name)
     spreadsheet.add_worksheet.assert_not_called()
     app.get_worksheet.clear()
 

@@ -287,6 +287,27 @@ def test_missing_optional_log_title_is_added_once(book):
     assert save(book, stage("002")) == (["002"], [])
 
 
+@pytest.mark.parametrize("sheet, log", app.ORDER_TIME_SHEETS.items())
+def test_without_the_time_log_nothing_is_written_and_the_tab_is_named(book, monkeypatch, sheet, log):
+    """Ni la etapa ni una orden nueva; antes se creaba la pestaña vacía y se perdía de vista lo medido."""
+    source = table(sheet)
+    edited, before = source.assign(**{app.STATUS_COLUMN: SECOND}), [list(row) for row in book.tabs[sheet]]
+    missing = {log: book.tabs.pop(log)}
+    monkeypatch.setattr(Book, "add_worksheet", lambda self, title, **_: (
+        self.tabs.update({title: []}) or self.worksheet(title)), raising=False)
+    app.get_worksheet.clear()
+    book.calls.clear()
+    saved, errors = app.save_workbench_changes(source, source, edited, "Jime", definitions())
+    assert not saved and f"«{log}»" in errors[0]
+    product, (flow,) = "AERIS" if sheet == app.SHEET_AERIS else "Graphy", definitions().values()
+    with pytest.raises(ValueError, match=f"«{log}»"):
+        app.create_order({app.PRODUCT_COLUMN: product, "NOMBRE DOCTOR": "Dra.", "NOMBRE PACIENTE": "Ana"}, "Jime",
+                         {app.product_key(product): flow})
+    assert book.tabs[sheet] == before and log not in book.tabs and {kind for kind, _ in book.calls} <= {"read"}
+    book.tabs.update(missing)  # Al devolverla se sigue como siempre.
+    assert app.save_workbench_changes(source, source, edited, "Jime", definitions()) == (ORDERS, [])
+
+
 def test_batch_continues_after_a_conflict_and_names_every_order(book):
     source = table()
     edited = source.copy()
@@ -481,6 +502,26 @@ def save_general(book):
                         "baseline": source, "edited": edited, "changes": app.grid_changes(source, edited, definitions())})
     app.st.session_state["aligners_form_catalogs"] = {}
     app.save_general_changes(batches, "Jime")
+
+
+def test_general_saves_the_other_sheets_when_one_time_log_is_missing(book):
+    batches = []
+    for origin, sheet in app.GENERAL_ORIGINS:
+        source = table(sheet)
+        edited = source.copy()
+        edited.loc[edited[app.ID_COLUMN] == "001", app.STATUS_COLUMN] = SECOND
+        batches.append({"source": {"origin": origin, "sheet": sheet, "snapshot": {"definitions": definitions()}},
+                        "rows": source, "baseline": source, "edited": edited,
+                        "changes": app.grid_changes(source, edited, definitions())})
+    assert [batch["source"]["sheet"] for batch in batches] == [MAIN, app.SHEET_POLANCO, app.SHEET_AERIS]
+    app.st.session_state["aligners_form_catalogs"] = {}
+    del book.tabs[app.SHEET_POLANCO_TIMES]
+    app.get_worksheet.clear()
+    app.save_general_changes(batches, "Jime")
+    assert [book.column(sheet, app.STATUS_COLUMN, "001") for _, sheet in app.GENERAL_ORIGINS] == [SECOND, FIRST, SECOND]
+    with app.order_sheet_scope(app.SHEET_POLANCO):
+        saved, errors, _ = app.st.session_state[app.tracking_key("aligners_feedback")]
+    assert not saved and "«TIEMPOS_POLANCO»" in errors[0] and "001. Vuelve a capturar" in errors[-1]
 
 
 @pytest.mark.parametrize("action", ["tab", "general", "new", "timer"])

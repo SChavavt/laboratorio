@@ -162,24 +162,24 @@ def test_renamed_tab_is_named_in_the_message_instead_of_an_internal_error(google
     assert "«ESTATUS APARATOS»" in access.google_error_text(missing.value)
 
 
-@pytest.mark.parametrize("module, book, log", [(lab, "lab", lab.SHEET_TIEMPOS), (align, "ali", align.SHEET_TIMES)])
-def test_renamed_time_log_is_named_and_never_replaced_by_an_empty_one(google, monkeypatch, module, book, log):
+@pytest.mark.parametrize("once_open", [True, False])
+@pytest.mark.parametrize("module, book, log", [
+    (lab, "lab", lab.SHEET_TIEMPOS), *((align, "ali", log) for log in align.ORDER_TIME_SHEETS.values())])
+def test_missing_time_log_is_named_and_never_replaced_by_an_empty_one(google, monkeypatch, module, book, log, once_open):
+    """La renombraron con la app abierta, o ya no estaba cuando arrancó."""
     now = [1000.0]
     monkeypatch.setattr(access.time, "monotonic", lambda: now[0])
     created = []
     monkeypatch.setattr(access.Workbook, "add_worksheet", lambda self, title, **_: created.append(title))
     google.books[book].setdefault(log, (8, []))
-    module.get_worksheet(log)
+    if once_open:
+        module.get_worksheet(log)
     google.books[book]["RESPALDO"] = google.books[book].pop(log)
     module.get_worksheet.clear()
     now[0] += 600
     with pytest.raises(gspread.WorksheetNotFound) as missing:
         module.get_worksheet(log)
     assert f"«{log}»" in access.google_error_text(missing.value) and not created
-    # La que nunca existió sí se crea.
-    lab.st.cache_resource.clear()
-    module.get_worksheet(log)
-    assert created == [log]
 
 
 def test_column_order_is_read_once_for_everybody_and_again_after_saving(google, monkeypatch):
@@ -250,6 +250,13 @@ def test_the_board_skips_a_tab_that_does_not_exist(google):
     with align.read_tabs_together([align.SHEET_PROCESSES, *align.ORDER_TIME_SHEETS, *align.ORDER_TIME_SHEETS.values()]):
         assert [label for label, _, _ in align.read_board_sources(align.BOARD_ALL_SOURCES)] == ["Alineadores", "Polanco"]
     assert [kind for _, kind in google.calls].count("values:batchGet") == 1
+
+
+def test_the_board_names_a_missing_time_log_instead_of_skipping_its_orders(google):
+    del board_sheets(google)[align.SHEET_AERIS_TIMES]
+    with pytest.raises(gspread.WorksheetNotFound) as missing:
+        align.load_board_model(align.BOARD_ALL_SOURCES, screen=True)
+    assert "«TIEMPOS_AERIS»" in access.google_error_text(missing.value)
 
 
 def after_a_minute(now):

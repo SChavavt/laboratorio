@@ -19,7 +19,7 @@ from urllib.parse import quote
 
 import gspread
 import pandas as pd
-from google_access import (EXTRA_TIMEOUT, RowChanged, TabMissing, UnconfirmedWrite, confirmed_request,
+from google_access import (EXTRA_TIMEOUT, RowChanged, UnconfirmedWrite, confirmed_request,
                            drop_apostrophes, extra_request, forget_tabs, give_back, google_error_text,
                            is_google_sheets_rate_limit_error, limit_client, open_workbook, run_gsheets_request,
                            send_cells, write_row)
@@ -2775,20 +2775,9 @@ def get_notices_spreadsheet(sheet_id: str):
 
 @st.cache_resource
 def get_worksheet(sheet_name: str):
+    """Abre una pestaña y no la crea si falta: otra vacía ocuparía su nombre y separaría los tiempos."""
     spreadsheet = get_spreadsheet()
-    try:
-        return run_gsheets_request(lambda: spreadsheet.worksheet(sheet_name))
-    except gspread.WorksheetNotFound as exc:
-        # Si ya existía, la renombraron: otra vacía ocuparía su nombre y separaría los tiempos.
-        if sheet_name != SHEET_TIEMPOS or isinstance(exc, TabMissing):
-            raise
-        return run_gsheets_request(
-            lambda: spreadsheet.add_worksheet(
-                title=SHEET_TIEMPOS,
-                rows="1000",
-                cols=str(len(TIEMPOS_HEADERS)),
-            )
-        )
+    return run_gsheets_request(lambda: spreadsheet.worksheet(sheet_name))
 
 
 def get_user_preferences_worksheet():

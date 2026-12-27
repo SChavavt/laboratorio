@@ -1134,20 +1134,9 @@ def get_spreadsheet_by_id(sheet_id: str):
 
 @st.cache_resource
 def get_worksheet(sheet_name: str):
+    """Abre una pestaña y no la crea si falta: otra vacía ocuparía su nombre y separaría los tiempos."""
     spreadsheet = get_spreadsheet()
-    try:
-        return run_gsheets_request(lambda: spreadsheet.worksheet(sheet_name))
-    except gspread.WorksheetNotFound as exc:
-        # Si ya existía, la renombraron: otra vacía ocuparía su nombre y separaría los tiempos.
-        if sheet_name not in ORDER_TIME_SHEETS.values() or isinstance(exc, TabMissing):
-            raise
-        return run_gsheets_request(
-            lambda: spreadsheet.add_worksheet(
-                title=sheet_name,
-                rows="2000",
-                cols=str(len(TIMES_HEADERS)),
-            )
-        )
+    return run_gsheets_request(lambda: spreadsheet.worksheet(sheet_name))
 
 
 # Hoja del seguimiento que se dibuja o se guarda. Viaja con el hilo del guardado: si la
@@ -3137,8 +3126,9 @@ def save_workbench_changes(
 
     El conflicto de un pedido no detiene a los demás; una falla de Google sí, y
     se nombran los que no se intentaron. En ``outcome`` quedan ``stopped`` (falló
-    Google), ``untouched`` (y fue antes de escribir: la tabla no se limpia) y
-    ``conflicts`` (folios que cambió otra persona). El resultado queda
+    Google), ``log_missing`` (sólo falta la bitácora de esta hoja), ``untouched`` (fue
+    antes de escribir: la tabla no se limpia) y ``conflicts`` (folios que cambió otra
+    persona). El resultado queda
     también como aviso pendiente: si la persona cambió de vista a medio guardado,
     lo ve al volver a la tabla.
     """
@@ -3220,7 +3210,8 @@ def _save_workbench_changes(
                     log_values = wait_out_quota(read_times_log)
                 except Exception as exc:
                     log_problem = save_error_text(exc)
-                    outcome["stopped"] = bool(google_error_kind(exc))
+                    kind = google_error_kind(exc)
+                    outcome.update(stopped=bool(kind), log_missing=kind == "tab")
             if log_problem:
                 errors.append(f"{identifier}: {log_problem}")
                 if outcome["stopped"]:
@@ -5564,7 +5555,8 @@ def _save_general_changes(batches: list[dict[str, Any]], current_user: str) -> l
                     batch["rows"], batch["baseline"], batch["edited"], current_user,
                     source["snapshot"]["definitions"], select_catalog=tracking_form_catalog(), outcome=outcome,
                 )
-                stopped = outcome.get("stopped", False)
+                # Si sólo falta la bitácora de esta hoja, las demás sí se pueden guardar.
+                stopped = outcome.get("stopped", False) and not outcome.get("log_missing")
                 if outcome.get("untouched"):
                     if batch is batches[0]:
                         origin = source["origin"].split(" ", 1)[1]  # st.error separa el emoji del principio.
@@ -6243,11 +6235,13 @@ def read_board_sources(source_filter: str) -> list[tuple[str, pd.DataFrame, pd.D
         if source_filter not in (BOARD_ALL_SOURCES, label):
             continue
         try:
-            sources.append((label, read_orders_df(orders_sheet), read_times_df(times_sheet)))
+            orders = read_orders_df(orders_sheet)
         except TabMissing:
             raise
         except gspread.WorksheetNotFound:
             continue
+        # Con pedidos pero sin su bitácora se dice cuál falta: omitirlos contaría cero.
+        sources.append((label, orders, read_times_df(times_sheet)))
     return sources
 
 

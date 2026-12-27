@@ -450,10 +450,11 @@ la próxima fecha y la entrega estimada junto al semáforo.
   otros guardan.
 - `TIEMPOS_APARATOS` se lee antes de cambiar la etapa. Si no se puede leer, o le
   falta (o está repetido) el título del folio, `STATUS`, inicio o fin, no se guarda
-  nada y se dice cuál título corregir. Si alguien le cambió el nombre a la pestaña,
-  la app lo dice en vez de crear otra vacía. Al cambiar de etapa se cierran todos los tiempos abiertos
-  de ese pedido. `ENVÍO DE ENCUESTA` no abre otro tiempo: queda anotado con quién
-  y cuándo en el registro que se cierra.
+  nada y se dice cuál título corregir. Si alguien borró la pestaña o le cambió el
+  nombre, la app lo dice, no guarda etapas ni pedidos nuevos y no crea otra vacía.
+  Al cambiar de etapa se cierran todos los tiempos abiertos de ese pedido. `ENVÍO DE
+  ENCUESTA` no abre otro tiempo: queda anotado con quién y cuándo en el registro que
+  se cierra.
 - Sheets no ofrece una transacción entre las dos hojas. Si después de guardar la
   etapa falla su registro de tiempo, la app lo dice: no captures otra vez la
   etapa, el tiempo vuelve a contarse en la siguiente.

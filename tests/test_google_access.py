@@ -8,16 +8,16 @@ from google_access import RowChanged, UnconfirmedWrite, write_row
 
 
 class Reply:
-    def __init__(self, status):
+    def __init__(self, status, text=""):
         self.status_code = status
-        self.text = f"error {status}"
+        self.text = text or f"error {status}"
 
     def json(self):
         return {"error": {"code": self.status_code, "message": self.text, "status": "X"}}
 
 
-def api_error(status):
-    return gspread.exceptions.APIError(Reply(status))
+def api_error(status, text=""):
+    return gspread.exceptions.APIError(Reply(status, text))
 
 
 class Book:
@@ -270,6 +270,8 @@ def test_error_text_survives_streamlit_wrapping():
     assert access.google_error_text(requests.exceptions.ReadTimeout("x")) == access.DOWN_TEXT
     assert "acceso" in access.google_error_text(api_error(403))
     assert "«TIEMPOS»" in access.google_error_text(gspread.exceptions.WorksheetNotFound("TIEMPOS"))
+    for wanted in ("TIEMPOS", "'TIEMPOS'", "'TIEMPOS'!A1:B2"):  # La quitaron con la app abierta.
+        assert "«TIEMPOS»" in access.google_error_text(api_error(400, f"Unable to parse range: {wanted}"))
     assert access.google_error_text(ValueError("El folio está duplicado")) == ""
 
 

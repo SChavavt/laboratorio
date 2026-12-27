@@ -644,6 +644,24 @@ def test_new_order_that_fails_saves_nothing_and_says_why(book, new_order, where)
     assert not book.count("append")
 
 
+def test_without_the_time_log_nothing_is_written_and_the_tab_is_named(book, new_order, monkeypatch):
+    """Ni la etapa ni un pedido nuevo."""
+    original = pd.DataFrame([book.find("001")])
+    before, tabs = [list(row) for row in book.rows[ESTATUS]], app.get_worksheet
+
+    def without_log(name):
+        if name == TIEMPOS:
+            raise gspread.WorksheetNotFound(name)
+        return tabs(name)
+
+    monkeypatch.setattr(app, "get_worksheet", without_log)
+    assert "«TIEMPOS_APARATOS»" in new_order().error[0].value
+    monkeypatch.setattr(app.st, "session_state", {})
+    saved, [error] = app.save_workbench_changes(original, original.assign(STATUS="EN PLANEACIÓN"), "Jime")
+    assert not saved and "«TIEMPOS_APARATOS»" in error
+    assert book.rows[ESTATUS] == before and not book.count("write", "append")
+
+
 def test_new_order_without_its_time_says_so(book, new_order):
     book.plan["append", TIEMPOS] = [api_error(503)]
     at = new_order()
