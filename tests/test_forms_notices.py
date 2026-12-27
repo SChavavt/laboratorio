@@ -1,5 +1,6 @@
 """Pruebas de los avisos de respuestas nuevas de Forms (estado, campana y saltos)."""
 
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -223,6 +224,29 @@ def test_bell_announces_new_response_and_opens_it_in_forms_tab():
     assert at.query_params["vista"] == ["alineadores"]
     assert at.session_state["test_store"]["td"] == {"base": "2026-10-02T12:52:50", "vistas": []}
     assert bell_label(at) == []
+
+
+def test_flash_leaves_free_the_view_selector_and_the_messages_at_the_bottom():
+    at = lab_app().run()
+    at.session_state["test_new_response"] = True
+    at.run()
+    (flash,) = flashes(at)
+    rules = [
+        dict(part.split(":", 1) for part in re.sub(r"\s*\n\s*", " ", rule).replace("; ", ";").split(";") if ":" in part)
+        for rule in re.findall(r"\.forms-notices-flash \{([^}]*)\}", flash)
+    ]
+    rem = lambda value: float(value.removesuffix("rem")) * 16
+    desktop = rules[0]
+    # Abajo, sin tocar arriba (CAMBIAR VISTA); el botón de Streamlit Cloud ocupa unos 50 px de la esquina.
+    assert "top" not in desktop and rem(desktop["bottom"]) >= 60
+    # En 1366 px cabe a la derecha del mensaje centrado más ancho (la guía registrada, 620 px).
+    assert desktop["box-sizing"] == "border-box"
+    assert rem(desktop["right"]) + rem(desktop["width"]) <= (1366 - 620) / 2
+    assert desktop["pointer-events"] == "none"
+    # En el celular los mensajes de abajo ocupan todo el ancho: ahí sale arriba, sobre el título.
+    assert "@media (max-width:640px)" in flash
+    phone = rules[1]
+    assert phone["bottom"] == "auto" and rem(phone["top"]) >= 60
 
 
 def test_bell_does_not_jump_with_unsaved_changes_and_marks_all_seen():
