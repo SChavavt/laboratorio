@@ -71,8 +71,8 @@ Los detalles de persistencia y el alcance de los guardados se describen en
 
 - `ALINEADORES (nuevo)` contiene los pedidos.
 - `PROCESOS POR PRODUCTO` es la fuente de verdad para etapas y plazos.
-- `TIEMPOS_ALINEADORES` registra cada cambio y se crea al primer arranque si
-  todavía no existe.
+- `TIEMPOS_ALINEADORES` registra cada cambio. La app no crea las pestañas de
+  tiempos: si falta una, dice cuál y no guarda etapas ni órdenes nuevas.
 - Las pausas opcionales son `BORRADOR TITAN`, `SOLICITUD DE CAMBIOS`,
   `IMPRESIÓN EN PAUSA`, `FALTA DE PAGO DE PLANEACIÓN` y
   `FALTA DE PAGO DE IMPRESIÓN`. Sólo se ofrecen cuando están incluidas en
@@ -205,6 +205,8 @@ activa de Seguimiento.
   celda está vacía se usa el primer registro del pedido en la bitácora.
 - Se actualiza solo cada 60 s (las lecturas de Sheets se comparten 30 s entre
   todas las sesiones, y todas sus hojas se piden en una sola lectura). Si Sheets falla, conserva la última lectura y lo avisa.
+  Si falta la bitácora de una hoja, dice cuál arriba del tablero y sigue mostrando las
+  demás, también en modo pantalla.
   **Actualizar** fuerza una lectura nueva. El selector permite ver ambas hojas o
   una sola.
 - **Modo pantalla** oculta menús, encabezado y pestañas, pinta el tablero a
@@ -288,9 +290,9 @@ python -m pytest -q tests/test_workbench.py tests/test_alineadores_pg.py tests/t
   El producto AERIS puede seguir usándose en Polanco: las órdenes de cada hoja
   son independientes y no se copian ni se sincronizan automáticamente.
 - Los procesos de las tres pestañas provienen de `PROCESOS POR PRODUCTO`. Los tiempos
-  de Polanco se registran en `TIEMPOS_POLANCO`, creada automáticamente al entrar
-  por primera vez. No necesita secrets nuevos ni mezcla órdenes con igual folio.
-- AERIS tiene su propia bitácora `TIEMPOS_AERIS`, creada automáticamente al entrar.
+  de Polanco se registran en `TIEMPOS_POLANCO`. No necesita secrets nuevos ni
+  mezcla órdenes con igual folio.
+- AERIS tiene su propia bitácora `TIEMPOS_AERIS`.
   Su flujo empieza en `LISTO STLs PARA IMPRESIÓN`, continúa por
   `EN IMPRESIÓN Y CONFECCIÓN` y `LISTO P/ENVÍO`, y termina en `ENVIADO`.
   `IMPRESIÓN EN PAUSA` y `CANCELADO` conservan su tratamiento opcional.
@@ -346,8 +348,9 @@ python -m pytest -q tests/test_workbench.py tests/test_alineadores_pg.py tests/t
 - La bitácora se lee antes de cambiar una etapa. Si alguien quitó o cambió el
   título de una de sus columnas obligatorias (ORDEN, STATUS, inicio o fin), o lo
   repitió, la app dice cuál y no cambia la etapa; los demás campos sí se pueden
-  guardar. Si alguien le cambió el nombre a la pestaña de tiempos, la app lo dice en
-  vez de crear otra vacía.
+  guardar. Si alguien borró la pestaña de tiempos o le cambió el nombre, la app dice
+  cuál falta, no guarda la etapa ni órdenes nuevas y no crea otra vacía; en
+  Seguimiento General las otras hojas sí se guardan.
 - Mientras guarda, la página se bloquea y dice «Guardando… Espera a que termine».
 - No muevas, insertes ni borres columnas en Google Sheets mientras otros guardan: la
   app reconoce los renglones movidos por su número de orden, pero no las columnas.

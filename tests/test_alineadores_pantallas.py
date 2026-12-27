@@ -525,6 +525,39 @@ def test_a_new_order_google_did_not_confirm_gets_one_instruction(page, book, mon
     assert not any("verifica la orden" in item.value for item in at.info)
 
 
+@pytest.mark.parametrize("label, product", [
+    (TRACKING, "GRAPHY"), (app.POLANCO_TAB_LABEL, "GRAPHY"), (app.AERIS_TAB_LABEL, "AERIS")])
+def test_a_new_order_without_its_time_log_says_it_was_not_saved(page, book, monkeypatch, label, product):
+    flow, = app.read_process_definitions().values()
+    monkeypatch.setattr(app, "read_process_definitions", lambda: {app.product_key(product): flow})
+    monkeypatch.setattr(app, "get_order_form_catalog", lambda: {**FORM_CATALOG, "PRODUCTO": [product]})
+    sheet = app.TRACKING_TAB_SHEETS[label]
+    with app.order_sheet_scope(sheet):
+        expander, unconfirmed = map(app.tracking_key, ("aligners_new_expander", "aligners_unconfirmed_order"))
+    at = page(label)
+    at.session_state[expander] = True
+    at.run()
+    next(item for item in at.selectbox if "PRODUCTO" in item.label).select(product)
+    for name in ("NOMBRE DOCTOR", "NOMBRE PACIENTE"):
+        next(item for item in at.text_input if name in item.label).input("Ana")
+    before = [list(row) for row in book.tabs[sheet]]
+    del book.tabs[app.ORDER_TIME_SHEETS[sheet]]  # La borran con el formulario abierto.
+    app.get_worksheet.clear()
+    button(at, "💾 Guardar nueva orden").click()
+    at.session_state[expander] = True
+    at.run()
+    assert not at.exception and book.tabs[sheet] == before
+    missing = (f"No encontré la pestaña «{app.ORDER_TIME_SHEETS[sheet]}» en Google Sheets. "
+               "Revisa que no la hayan renombrado o borrado.")
+    assert [item.value for item in at.error] == [f"No se guardó la orden. {missing}"]
+    # Un intento anterior sin respuesta pudo dejarla escrita: no se afirma que no.
+    at.session_state[unconfirmed] = {app.ID_COLUMN: "001"}
+    button(at, "💾 Guardar nueva orden").click()
+    at.session_state[expander] = True
+    at.run()
+    assert [item.value for item in at.error] == [f"No se pudo confirmar el guardado: {missing}"]
+
+
 @pytest.mark.parametrize("view", VIEWS)
 def test_the_table_returns_to_the_column_being_captured(page, book, monkeypatch, view):
     columns, rows, tables, shown = [], [], [], []

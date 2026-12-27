@@ -38,6 +38,10 @@ class RowChanged(RuntimeError):
     """El renglón ya no es el mismo que se leyó: no se escribió el cambio."""
 
 
+class ChangeRejected(RowChanged):
+    """Alguien cambió, movió o borró el pedido a media escritura y de lo nuevo no quedó nada en la hoja."""
+
+
 class UnconfirmedWrite(RuntimeError):
     """Google no contestó y no se pudo comprobar si el cambio quedó guardado."""
 
@@ -179,12 +183,20 @@ def _error_chain(exc: BaseException | None) -> Iterator[BaseException]:
         pending.extend([*current.args, current.__cause__, current.__context__])
 
 
+def missing_tab(exc: BaseException) -> str:
+    """Nombre de la pestaña que falta; con la app abierta, Google sólo lo dice al rechazar el rango."""
+    if isinstance(exc, gspread.exceptions.WorksheetNotFound):
+        return str(exc)
+    found = _tab_is_gone(exc) and re.search(r"Unable to parse range: '?([^'!]+)", str(exc))
+    return found[1] if found else ""
+
+
 def google_error_kind(exc: BaseException) -> str:
     """"quota", "down", "tab", "access" o "" si la falla no viene de Google Sheets."""
     for error in _error_chain(exc):
         if is_google_sheets_rate_limit_error(error):
             return "quota"
-        if isinstance(error, gspread.exceptions.WorksheetNotFound):
+        if missing_tab(error):
             return "tab"
         if isinstance(error, gspread.exceptions.SpreadsheetNotFound) or (
                 isinstance(error, gspread.exceptions.APIError) and _status_code(error) in (401, 403, 404)):
@@ -198,9 +210,8 @@ def google_error_text(exc: BaseException) -> str:
     """Explicación sencilla de una falla de Google, o "" si es de otro tipo."""
     kind = google_error_kind(exc)
     if kind == "tab":
-        name = next((str(error) for error in _error_chain(exc)
-                     if isinstance(error, gspread.exceptions.WorksheetNotFound)), "")
-        return f"No encontré la pestaña «{name}» en Google Sheets. Revisa que no la hayan renombrado."
+        name = next(filter(None, map(missing_tab, _error_chain(exc))), "")
+        return f"No encontré la pestaña «{name}» en Google Sheets. Revisa que no la hayan renombrado o borrado."
     return {"quota": QUOTA_TEXT, "down": DOWN_TEXT,
             "access": "La app no tiene acceso al archivo de Google Sheets, o ya no existe."}.get(kind, "")
 
@@ -352,10 +363,10 @@ def write_row(
         values = worksheet.get_all_values()
         rows = _rows_with_key(values, key, first_row)
         if len(rows) != 1:
-            raise RowChanged(f"{name} ya no está una sola vez en la hoja. Actualiza los datos antes de guardar.")
+            raise ChangeRejected(f"{name} ya no está una sola vez en la hoja. Actualiza los datos antes de guardar.")
         current = values[rows[0] - 1]
         if any(_cell_text(current, position) != _cell_text(original, position) for position in cells):
-            raise RowChanged(f"Otra persona cambió {name} mientras se guardaba. Actualiza los datos antes de guardar.")
+            raise ChangeRejected(f"Otra persona cambió {name} mientras se guardaba. Actualiza los datos antes de guardar.")
         return rows[0]
 
     def saved_after_all() -> bool:
@@ -395,7 +406,7 @@ def write_row(
         warning = (f"Alguien movió renglones en la hoja mientras se guardaba {name}. "
                    f"El cambio cayó un momento en {other or 'un renglón vacío'} y se le devolvió lo que tenía "
                    "antes; revisa los dos.")
-    raise RowChanged(f"Los renglones de la hoja se están moviendo y {name} no se guardó. Vuelve a intentar.")
+    raise ChangeRejected(f"Los renglones de la hoja se están moviendo y {name} no se guardó. Vuelve a intentar.")
 
 
 def give_back(worksheet, row_number: int, cells: dict[int, Any], landed: dict[int, str],

@@ -19,7 +19,7 @@ from urllib.parse import quote
 
 import gspread
 import pandas as pd
-from google_access import (EXTRA_TIMEOUT, RowChanged, TabMissing, UnconfirmedWrite, confirmed_request,
+from google_access import (EXTRA_TIMEOUT, ChangeRejected, RowChanged, UnconfirmedWrite, confirmed_request,
                            drop_apostrophes, extra_request, forget_tabs, give_back, google_error_text,
                            is_google_sheets_rate_limit_error, limit_client, open_workbook, run_gsheets_request,
                            send_cells, write_row)
@@ -43,8 +43,8 @@ from order_activity import (UNCONFIRMED_ORDER_SECONDS, one_stage_at_a_time, stag
                             ACTIVITY_ORDER_VERSION, edit_timestamp, initialize_recent_order,
                             latest_history_activity, prepare_activity_column, recent_first, reserve_log_id,
                             serialized_order_write, with_history_activity)
-from grid_interactions import (forget_saved_tables, forget_tables, held, password_session, pressed_with_last_cell,
-                               response_frame)
+from grid_interactions import (captured, forget_saved_tables, forget_tables, held, password_session,
+                               pressed_with_last_cell, response_frame)
 import dropdown_fields
 from copy import deepcopy
 from workbench_grid import BUSINESS_ORDER, STEFANO_COLUMN_HELP, build_grid_options, render_grid
@@ -2116,6 +2116,7 @@ def logout_user() -> None:
         "workbench_feedback",
         "workbench_sent_feedback",
         "workbench_save_errors",
+        "workbench_sent_save_errors",
         WORKBENCH_SIGNAL_FILTER_KEY,
         "aligners_signal_filter",
     ]:
@@ -2791,20 +2792,9 @@ def get_notices_spreadsheet(sheet_id: str):
 
 @st.cache_resource
 def get_worksheet(sheet_name: str):
+    """Abre una pestaña y no la crea si falta: otra vacía ocuparía su nombre y separaría los tiempos."""
     spreadsheet = get_spreadsheet()
-    try:
-        return run_gsheets_request(lambda: spreadsheet.worksheet(sheet_name))
-    except gspread.WorksheetNotFound as exc:
-        # Si ya existía, la renombraron: otra vacía ocuparía su nombre y separaría los tiempos.
-        if sheet_name != SHEET_TIEMPOS or isinstance(exc, TabMissing):
-            raise
-        return run_gsheets_request(
-            lambda: spreadsheet.add_worksheet(
-                title=SHEET_TIEMPOS,
-                rows="1000",
-                cols=str(len(TIEMPOS_HEADERS)),
-            )
-        )
+    return run_gsheets_request(lambda: spreadsheet.worksheet(sheet_name))
 
 
 def get_user_preferences_worksheet():
@@ -3393,15 +3383,17 @@ def update_row_by_columna_1(
 
     ``error`` explica por qué no se guardó; ``service_error`` dice que el
     problema es de Google y no de este pedido (un lote debe detenerse);
-    ``quota``, que Google sólo pidió esperar y no se escribió nada, y
-    ``warning`` avisa si hubo que corregir un renglón que alguien movió. Un lote
+    ``quota``, que Google sólo pidió esperar y no se escribió nada;
+    ``rejected``, el motivo corto si alguien cambió el pedido y no se escribió
+    nada, y ``warning`` avisa si hubo que corregir un renglón que alguien movió. Un lote
     pasa ``styles`` para juntar los colores y pintarlos con ``paint_order_batch``.
     ``fill_only`` son columnas que se dejan como están si ya tienen algo, y
     ``edited`` anota la última edición aunque lo que cambió esté en otra hoja.
     """
 
     result = {"success": False, "updated_columns": [], "skipped_columns": [],
-              "protected_columns": [], "error": "", "service_error": False, "quota": False, "warning": ""}
+              "protected_columns": [], "error": "", "service_error": False, "quota": False, "rejected": "",
+              "warning": ""}
     if not changes:
         return result
 
@@ -3439,6 +3431,7 @@ def update_row_by_columna_1(
             f"El folio {folio} está duplicado en ESTATUS APARATOS (renglones "
             f"{', '.join(map(str, target_rows))}). Corrígelo en Google Sheets antes de editar."
             if target_rows else f"No encontré el registro con {ID_COLUMN} {identifier}.")
+        result["rejected"] = VANISHED_ORDER
         return result
 
     target_row_number = target_rows[0]
@@ -3448,6 +3441,7 @@ def update_row_by_columna_1(
         if not values_equivalent_for_column(column, expected, actual):
             result["error"] = (f"Otro usuario cambió {column}. Pulsa Actualizar datos, "
                                "revisa el pedido y vuelve a capturarlo.")
+            result["rejected"] = f"otro usuario cambió {column}"
             return result
 
     cells: dict[int, str] = {}
@@ -3496,7 +3490,9 @@ def update_row_by_columna_1(
         result["skipped_columns"] = [*result["updated_columns"], *result["skipped_columns"]]
         result["updated_columns"] = []
         result.update(error=save_error_text(exc), service_error=not isinstance(exc, RowChanged),
-                      quota=is_google_sheets_rate_limit_error(exc))
+                      quota=is_google_sheets_rate_limit_error(exc), rejected=(
+                          "otro usuario lo cambió, lo movió o lo borró mientras se guardaba"
+                          if isinstance(exc, ChangeRejected) else ""))
         return result
 
     if styles is None:
@@ -5379,16 +5375,16 @@ def advance_case_status(
 
     Si no se guarda muestra el motivo en pantalla; quien guarda varios pedidos
     pasa ``outcome`` y lo recibe ahí (``error``, ``service_error`` si es una
-    falla de Google, ``quota`` si además no se escribió nada y basta esperar, y
-    ``warning``) para decirlo junto con los demás. ``styles`` junta los colores
+    falla de Google, ``quota`` si además no se escribió nada y basta esperar,
+    ``rejected`` y ``warning``) para decirlo junto con los demás. ``styles`` junta los colores
     de un lote (ver update_row_by_columna_1).
     """
 
-    def not_saved(message: str, *, service_error: bool = False, quota: bool = False) -> bool:
+    def not_saved(message: str, *, service_error: bool = False, quota: bool = False, rejected: str = "") -> bool:
         if outcome is None:
             st.error(message)
         else:
-            outcome.update(error=message, service_error=service_error, quota=quota)
+            outcome.update(error=message, service_error=service_error, quota=quota, rejected=rejected)
         return False
 
     extra_changes = dict(extra_changes or {})
@@ -5448,7 +5444,8 @@ def advance_case_status(
     result = update_row_by_columna_1(identifier, estatus_changes, expected_values=expected_values, styles=styles)
     if not result["success"]:
         return not_saved(result["error"] or "No se pudo actualizar STATUS.",
-                         service_error=result.get("service_error", False), quota=result.get("quota", False))
+                         service_error=result.get("service_error", False), quota=result.get("quota", False),
+                         rejected=result.get("rejected", ""))
     not_found = [column for column in result.get("skipped_columns", []) if column in extra_changes]
     warning = " ".join(filter(None, (result.get("warning"), not_found and (
         f"No se guardó {', '.join(not_found)}: no encontré esa columna en la hoja; lo demás sí quedó."))))
@@ -6993,6 +6990,7 @@ def workbench_changes(original: pd.DataFrame, edited: pd.DataFrame) -> list[tupl
 
 # «Actualizar datos» está apagado mientras hay cambios sin guardar.
 RECAPTURE_HINT = "Pulsa Descartar cambios, revisa el pedido y vuelve a capturarlo."
+VANISHED_ORDER = "el folio desapareció o está duplicado en la hoja"
 
 
 def validate_workbench_changes(
@@ -7019,7 +7017,7 @@ def validate_workbench_changes(
         before = original[original[ID_COLUMN] == identifier]
         current = fresh[fresh[ID_COLUMN] == identifier]
         if len(before) != 1 or len(current) != 1:
-            errors.append(f"{identifier}: el folio desapareció o está duplicado en la hoja. {RECAPTURE_HINT}")
+            errors.append(f"{identifier}: {VANISHED_ORDER}. {RECAPTURE_HINT}")
             continue
         row, old = current.iloc[0], before.iloc[0]
         if set(delta) - allowed_columns:
@@ -7110,8 +7108,20 @@ def validate_workbench_changes(
     return errors
 
 
+def rejected_order_text(identifier: str, reasons: list[str], delta: dict[str, Any]) -> str:
+    """Aviso de un pedido rechazado, antes de empezar o a medio lote, cuando los demás sí se guardaron.
+
+    La tabla se vuelve a leer y lo que se escribió en él ya no está en pantalla: se dice qué era.
+    """
+    why = "; ".join(reason.removeprefix(f"{identifier}: ").removesuffix(f" {RECAPTURE_HINT}").rstrip(".")
+                    for reason in reasons)
+    typed = captured({column: value or "vacío" for column, value in delta.items()}, delta)
+    return f"{identifier} no se guardó: {why}. {typed}. Revisa el pedido y, si hace falta, vuelve a capturarlo."
+
+
 def save_order_batch(
-    identifiers: list[str], save_one, *, styles: dict[str, Any] | None = None
+    identifiers: list[str], save_one, *, styles: dict[str, Any] | None = None,
+    deltas: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Guarda pedido por pedido y devuelve (folios guardados, avisos).
 
@@ -7120,7 +7130,8 @@ def save_order_batch(
     Google sí, salvo la cuota por minuto: se espera y se sigue con el mismo
     pedido (ver wait_out_quota). Los avisos nombran lo que falló y lo que no se
     intentó, porque la tabla se vuelve a leer y esos cambios ya no están en
-    pantalla. Lo que ``save_one`` deje en ``styles`` se pinta al final.
+    pantalla; con ``deltas`` ({folio: lo capturado}), el del pedido que alguien
+    cambió también dice qué era. Lo que ``save_one`` deje en ``styles`` se pinta al final.
     """
 
     saved, errors = [], []
@@ -7135,7 +7146,8 @@ def save_order_batch(
             if not outcome.get("error"):
                 saved.append(identifier)
                 continue
-            errors.append(f"{identifier}: {outcome['error']}")
+            errors.append(rejected_order_text(identifier, [outcome["rejected"]], deltas[identifier])
+                          if deltas and outcome.get("rejected") else f"{identifier}: {outcome['error']}")
             if outcome.get("service_error"):
                 if pending := identifiers[position:]:
                     errors.append(f"No se intentó guardar: {', '.join(pending)}. Repite el cambio en esos pedidos.")
@@ -7169,6 +7181,7 @@ def save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, current
 def _save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, changes: list[tuple[str, dict[str, Any]]],
                             current_user: str, select_catalog: dict | None, reactivate: bool,
                             manual_stage: bool) -> tuple[list[str], list[str]]:
+    """El problema de un pedido no detiene a los demás; si ninguno pasa, la tabla se queda como está."""
     if not can_edit_orders(current_user):
         return [], ["Tu usuario no tiene permiso para editar pedidos."]
     manual_targets = edited.attrs.get("manualStageTargets", {})
@@ -7182,14 +7195,20 @@ def _save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, change
         fresh = canonical_workbench_df(wait_out_quota(lambda: read_sheet_df(SHEET_ESTATUS)))
     except Exception as exc:
         return [], [f"No se guardó nada; tus cambios siguen en la tabla. {save_error_text(exc)}"]
+
+    def problems(orders: list[tuple[str, dict[str, Any]]]) -> list[str]:
+        return validate_workbench_changes(
+            original, fresh, orders, current_user, select_catalog=select_catalog,
+            reactivate=reactivate, manual_stage=manual_stage, manual_stage_ids=manual_ids)
+
     try:
-        errors = wait_out_quota(lambda: validate_workbench_changes(
-            original, fresh, changes, current_user, select_catalog=select_catalog,
-            reactivate=reactivate, manual_stage=manual_stage, manual_stage_ids=manual_ids))
+        # Sin pedidos sólo revisa lo que vale para todo el lote.
+        general, rejected = wait_out_quota(lambda: (problems([]), {
+            identifier: reasons for identifier, delta in changes if (reasons := problems([(identifier, delta)]))}))
     except Exception as exc:  # El pago se revisa en TIEMPOS_APARATOS.
-        errors = [f"No se guardó nada; tus cambios siguen en la tabla. {save_error_text(exc)}"]
-    if errors:
-        return [], errors
+        return [], [f"No se guardó nada; tus cambios siguen en la tabla. {save_error_text(exc)}"]
+    if general or len(rejected) == len(changes):
+        return [], general or [reason for reasons in rejected.values() for reason in reasons]
     deltas = dict(changes)
     styles: dict[str, Any] = {}
 
@@ -7239,7 +7258,10 @@ def _save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, change
                         f"el aparato sí quedó guardado, pero faltó ajustar su plazo. {save_error_text(exc)}"}
         return result
 
-    return save_order_batch([identifier for identifier, _ in changes], save_one, styles=styles)
+    saved, errors = save_order_batch([identifier for identifier, _ in changes if identifier not in rejected],
+                                     save_one, styles=styles, deltas=deltas)
+    return saved, [*(rejected_order_text(identifier, reasons, deltas[identifier])
+                     for identifier, reasons in rejected.items()), *errors]
 
 
 @uninterrupted
@@ -7297,6 +7319,7 @@ def reset_workbench() -> None:
     """Invalida la fotografía y la clave de las tres tablas después de una operación explícita."""
     st.session_state.pop("workbench_snapshot", None)
     st.session_state.pop("workbench_save_errors", None)
+    st.session_state.pop("workbench_sent_save_errors", None)
     for prefix in ("workbench", "workbench_sent", "workbench_paused"):
         forget_workbench_edits(prefix)
 
@@ -7316,6 +7339,8 @@ def discard_workbench_table(prefix: str) -> None:
     if prefix == "workbench":
         order_detail.clear_drafts("apparatus")
         st.session_state.pop("workbench_save_errors", None)
+    elif prefix == "workbench_sent":
+        st.session_state.pop("workbench_sent_save_errors", None)
     forget_workbench_edits(prefix)
     if not workbench_pending_count():
         # Nada más depende de esta fotografía: se muestra lo último de la hoja.
@@ -7795,8 +7820,9 @@ def render_sent_workbench(table: pd.DataFrame, current_user: str) -> None:
         saved, errors = st.session_state.pop("workbench_sent_feedback")
         if saved:
             st.toast(f"Etapa guardada: {', '.join(saved)}.", icon="✅")
-        for error in errors:
-            st.error(error)
+        st.session_state["workbench_sent_save_errors"] = errors
+    for error in st.session_state.get("workbench_sent_save_errors", []):
+        st.error(error)
     expander_key = "workbench_sent_expanded"
     if sent_pending and not st.session_state.get(expander_key):
         # Cerrar el expander desmontaría la grilla y las etapas elegidas se
@@ -8113,7 +8139,7 @@ def render_workbench(current_user: str) -> None:
                 # La tabla se reconstruye por completo al guardar (nueva clave
                 # de grilla); sin esto el scroll siempre vuelve al principio.
                 if changed_ids:
-                    st.session_state["workbench_scroll_to_id"] = changed_ids[0]
+                    st.session_state["workbench_scroll_to_id"] = (saved or changed_ids)[0]
                     st.session_state["workbench_scroll_to_column"] = edited.attrs.get("lastColumn")
                 rerun_active_tab()
         discard_col.button("Descartar cambios", disabled=not workbench_active_pending_count(),
@@ -8144,6 +8170,8 @@ def render_workbench(current_user: str) -> None:
         render_workbench_case_actions(selected, current_user, bool(changes))
     else:
         st.info("No hay pedidos que coincidan con los filtros.")
+        for error in st.session_state.get("workbench_save_errors", []):
+            st.error(error)
     # Si el pedido salió del filtro no hubo ficha donde decirlo: más tarde, en otra etapa, ya no sería cierto.
     st.session_state.pop("stage_timer_note", None)
 
@@ -8235,7 +8263,9 @@ def render_workbench_tabs(current_user: str) -> None:
             st.session_state["workbench_active_tab"] = label
             # Aquí y no sólo en main(): los clics de una pestaña no pasan por ahí.
             try:
-                if "workbench_snapshot" not in st.session_state:  # Con la tabla abierta, un error la cerraría.
+                # Con la tabla abierta un error la cerraría; el buscador y los Forms no usan los tiempos.
+                if "workbench_snapshot" not in st.session_state and label not in (
+                        case_search.TAB_LABEL, APP_TAB_OPTIONS["estefano"]):
                     ensure_tiempos_headers()
                 if label == "📋 Seguimiento":
                     render_workbench(current_user)
