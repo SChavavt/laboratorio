@@ -173,7 +173,7 @@ def test_next_shipment_shows_previous_values_copies_and_saves_only_its_block():
     assert not at.exception
     assert shipment_text(at, "🦷 Alineadores sup.").value == ""
     captions = [item.value for item in at.caption]
-    assert "↳ Envío 1: **1-7**" in captions and "↳ Envío 1: **29/09/2026**" in captions
+    assert "↳ Envío 1: **1-7**" in captions and f"↳ Envío 1: **29/09/{app.app_today().year}**" in captions
     button(at, "📋 Usar las mismas cantidades").click().run()
     assert shipment_text(at, "🦷 Alineadores sup.").value == "1-7"
     shipment_text(at, "🦷 Alineadores sup.").input("8-14").run()

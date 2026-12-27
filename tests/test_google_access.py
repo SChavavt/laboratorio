@@ -4,7 +4,7 @@ import pytest
 import requests
 
 import google_access as access
-from google_access import RowChanged, UnconfirmedWrite, write_row
+from google_access import ChangeRejected, RowChanged, UnconfirmedWrite, write_row
 
 
 class Reply:
@@ -117,6 +117,15 @@ def test_rows_moved_twice_never_leave_a_third_order_unnamed():
     with pytest.raises(RowChanged, match="002 quedó en 003.*Revisa también 004"):
         save(book)
     assert ["004", "D", "Cuatro"] in book.rows
+
+
+def test_rows_that_never_stop_moving_leave_the_sheet_as_it_was():
+    book = Book(ROWS)
+    # Alguien mueve renglones antes de cada intento; la devolución de cada uno sí llega a su lugar.
+    book.before = [lambda rows: rows.insert(2, ["", ""]), lambda rows: None] * 3
+    with pytest.raises(ChangeRejected, match="se están moviendo y 002 no se guardó"):
+        save(book)
+    assert [row for row in book.rows[2:] if any(row)] == ROWS[2:]
 
 
 def test_lost_reply_when_rows_moved_corrects_the_other_order():
