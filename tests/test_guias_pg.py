@@ -998,27 +998,26 @@ def test_reading_files_fills_folio_and_address(monkeypatch):
 PEGADO = "Nombre: JUAN MEJIA\nCalle: {calle}\nColonia: Sur\nC.P.: {cp}\nCiudad: Toluca\nEstado: Edo. Mex.\nTel: 5512345678"
 
 
-@pytest.mark.parametrize("calle, cp, anterior, aviso", [
-    ("Calle Nueva 55", "50000", {}, "Municipio / Alcaldía y Referencias de dirección quedaron de la dirección "
-                                    "anterior: revísalos."),
-    ("Calle Nueva 55", "50000", {"municipio": ""}, "Referencias de dirección quedó de la dirección anterior: revísalo."),
+@pytest.mark.parametrize("calle, cp, anterior, quedaron", [
+    ("Calle Nueva 55", "50000", {}, "Municipio / Alcaldía, Referencias de dirección"),
+    ("Calle Nueva 55", "50000", {"municipio": ""}, "Referencias de dirección"),
     # La misma calle con otro C.P. también es otra dirección.
-    ("Av. Reforma 10", "50000", {"interior": "3B"}, "Interior / Depto, Municipio / Alcaldía y Referencias de dirección "
-                                                    "quedaron de la dirección anterior: revísalos."),
+    ("Av. Reforma 10", "50000", {"interior": "3B"}, "Interior / Depto, Municipio / Alcaldía, Referencias de dirección"),
     # Si el mensaje nuevo no trae C.P., el que quedó es de la otra dirección.
-    ("Calle Nueva 55", "", {}, "Código Postal, Municipio / Alcaldía y Referencias de dirección quedaron de la "
-                               "dirección anterior: revísalos."),
+    ("Calle Nueva 55", "", {}, "Código Postal, Municipio / Alcaldía, Referencias de dirección"),
     ("AVENIDA REFÓRMA No. 10", "06000", {}, None),  # sólo está escrita de otra forma
     ("Calle Nueva 55", "50000", {"municipio": "", "referencias": ""}, None),  # no quedó nada
     ("Calle Nueva 55", "50000", {"calle_numero": "", "codigo_postal": ""}, None),  # no había dirección
     ("Calle Nueva 55", "50000", {"nombre": "OTRA PERSONA"}, None),  # se reemplaza todo
 ])
-def test_data_left_from_the_previous_address_is_kept_and_named(monkeypatch, calle, cp, anterior, aviso):
+def test_data_left_from_the_previous_address_is_kept_and_named(monkeypatch, calle, cp, anterior, quedaron):
     state = {f"guides_{key}_0": value for key, value in {**ADDRESS, **anterior}.items()}
     state["guides_paste_0"] = PEGADO.format(calle=calle, cp=cp)
     monkeypatch.setattr(guides.st, "session_state", state)
     guides.on_paste_fill(0)
     assert state["guides_calle_numero_0"] == calle and state["guides_colonia_0"] == "Sur"
-    assert state["guides_autofill_note_0"]["warnings"] == ([aviso] if aviso else [])
-    if aviso:
+    # La misma frase sirve para uno o varios datos, sean masculinos o femeninos.
+    assert state["guides_autofill_note_0"]["warnings"] == (
+        [f"Quedaron datos de la dirección anterior: {quedaron}. Revísalos."] if quedaron else [])
+    if quedaron:
         assert state["guides_referencias_0"] == ADDRESS["referencias"]

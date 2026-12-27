@@ -980,11 +980,7 @@ def previous_address_warning(filled: Sequence[str], version: int) -> list[str]:
 
     kept = [FORM_FIELD_LABELS[key] for key in PLACE_FIELDS if FORM_FIELD_LABELS[key] not in filled
             and clean_cell(st.session_state.get(form_key(key, version)))]
-    if not kept:
-        return []
-    if len(kept) == 1:
-        return [f"{kept[0]} quedó de la dirección anterior: revísalo."]
-    return [f"{', '.join(kept[:-1])} y {kept[-1]} quedaron de la dirección anterior: revísalos."]
+    return [f"Quedaron datos de la dirección anterior: {', '.join(kept)}. Revísalos."] if kept else []
 
 
 def missing_form_fields(version: int) -> list[str]:
