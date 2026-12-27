@@ -991,19 +991,25 @@ def test_concurrent_status_change_blocks_even_metadata_edit():
     assert errors and "otro usuario" in errors[0]
 
 
-def test_batch_preflight_does_not_write_any_row_on_error(monkeypatch):
+def test_batch_preflight_never_writes_the_order_with_an_error(monkeypatch):
     original = pd.DataFrame([case("001"),case("002")])
     edited = original.copy()
     edited.loc[0,"PAGO"] = "TOTAL"
     edited.loc[1,"STATUS"] = "PDTE ENVIAR GUÍA PSM + PSM"
+    written = []
     monkeypatch.setattr(app,"clear_sheet_data_cache",lambda: None)
+    monkeypatch.setattr(app,"reset_workbench",lambda: None)
     monkeypatch.setattr(app,"read_sheet_df",lambda _: original)
     def forbidden(*args, **kwargs):
-        pytest.fail("No debe escribir un lote que no supera prevalidación")
-    monkeypatch.setattr(app,"update_row_by_columna_1",forbidden)
+        pytest.fail("No debe escribir un pedido que no supera prevalidación")
+    def save(identifier, changes, **kwargs):
+        written.append((identifier,changes))
+        return {"success":True,"skipped_columns":[],"error":""}
+    monkeypatch.setattr(app,"update_row_by_columna_1",save)
     monkeypatch.setattr(app,"advance_case_status",forbidden)
-    saved, errors = app.save_workbench_changes(original,edited,"Admin")
-    assert not saved and errors
+    saved, [error] = app.save_workbench_changes(original,edited,"Admin")
+    assert saved == ["001"] and written == [("001",{"PAGO":"TOTAL"})]
+    assert error.startswith("002 no se guardó") and "PDTE ENVIAR GUÍA PSM + PSM" in error
 
 
 def test_metadata_save_only_changes_requested_cell(monkeypatch):

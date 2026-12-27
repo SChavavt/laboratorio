@@ -935,13 +935,40 @@ def test_stage_without_its_time_is_explained_in_the_batch(book):
     assert "No se intentó guardar: 002" in errors[1] and book.find("002")["STATUS"] == "REVISIÓN DE ARCHIVOS"
 
 
-def test_conflict_found_first_refuses_the_batch_with_a_possible_action(book):
+def test_batch_without_any_good_order_keeps_the_table_with_a_possible_action(book):
     original = pd.DataFrame([book.find("001"), book.find("002")])
     edited = original.assign(STATUS="EN PLANEACIÓN")
-    book.rows[ESTATUS][3][2] = "CANCELO"
+    book.rows[ESTATUS][2][2] = book.rows[ESTATUS][3][2] = "CANCELO"
+    app.st.session_state["workbench_snapshot"] = "tabla"
     saved, errors = app.save_workbench_changes(original, edited, "Jime")
-    assert not saved and not book.count("write")
-    assert "otro usuario cambió STATUS" in errors[0] and "Descartar cambios" in errors[0]
+    assert not saved and not book.count("write") and app.st.session_state["workbench_snapshot"] == "tabla"
+    assert len(errors) == 2 and all("otro usuario cambió STATUS" in error and "Descartar cambios" in error
+                                    for error in errors)
+
+
+@pytest.mark.parametrize("reactivate", [False, True])
+def test_order_with_its_own_problem_is_rejected_and_the_others_are_saved(book, reactivate):
+    """El problema ya estaba antes de empezar; lo capturado en él sale de la tabla y hay que decir qué era."""
+    stage = "EN PLANEACIÓN"
+    if reactivate:
+        for row in book.rows[ESTATUS][2:]:
+            row[2] = "ENVIADO"
+    original = pd.DataFrame([book.find(folio) for folio in ("001", "002", "003", "004")])
+    edited = original.assign(STATUS=stage)
+    if not reactivate:
+        edited.loc[1, "NOMBRE DOCTOR"], edited.loc[2, "FECHA DE RECEPCIÓN"] = "$Mía", "mañana"
+    book.rows[ESTATUS][3][2] = "CANCELO"
+    if reactivate:
+        book.rows[ESTATUS].pop(4)
+    saved, errors = app.save_workbench_changes(original, edited, "Jime", reactivate=reactivate)
+    assert saved == ["001", "004"] and [error[:18] for error in errors] == ["002 no se guardó: ", "003 no se guardó: "]
+    assert "otro usuario cambió STATUS" in errors[0] and "STATUS: «EN PLANEACIÓN»" in errors[0]
+    assert ("folio desapareció" if reactivate else "fecha no reconocida") in errors[1]
+    assert reactivate or ("NOMBRE DOCTOR: «\\$Mía»" in errors[0] and "«mañana»" in errors[1])
+    # La tabla se volvió a leer: ya no hay nada que descartar.
+    assert all("vuelve a capturarlo" in error and "Descartar" not in error for error in errors)
+    assert [book.find(folio)["STATUS"] for folio in ("001", "002", "004")] == [stage, "CANCELO", stage]
+    assert open_stages(book, "002") == ["REVISIÓN DE ARCHIVOS"] and open_stages(book, "001") == [stage]
 
 
 def test_moved_row_is_told_after_a_batch(book):
@@ -1040,6 +1067,20 @@ def test_table_names_the_missing_title_instead_of_looking_empty(book, page, colu
     assert not at.exception
     assert any(column in error.value and "título" in error.value for error in at.error)
     assert not any("No hay pedidos activos" in info.value for info in at.info)
+
+
+@pytest.mark.parametrize("notice", ["workbench_feedback", "workbench_sent_feedback"])
+def test_what_was_not_saved_stays_on_screen_until_the_table_is_read_again(book, page, monkeypatch, notice):
+    """También con un filtro que ya no muestra ningún pedido: el guardado pudo cambiarles la etapa a todos."""
+    monkeypatch.setattr(app, "forget_worksheets", lambda: None)  # Aquí las pestañas no salen de la caché.
+    at = page()
+    at.session_state[notice] = (["001"], ["002 no se guardó"])
+    next(field for field in at.text_input if field.key == "workbench_search").set_value("ninguno")
+    for _ in range(2):
+        at.run()
+        assert not at.exception and [error.value for error in at.error] == ["002 no se guardó"]
+    next(button for button in at.button if button.label == "Actualizar datos").click().run()
+    assert not at.exception and not at.error
 
 
 @pytest.mark.parametrize("column", [ID, "STATUS"])

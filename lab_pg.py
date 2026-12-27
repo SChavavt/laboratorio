@@ -43,8 +43,8 @@ from order_activity import (UNCONFIRMED_ORDER_SECONDS, one_stage_at_a_time, unco
                             ACTIVITY_ORDER_VERSION, edit_timestamp, initialize_recent_order,
                             latest_history_activity, prepare_activity_column, recent_first, reserve_log_id,
                             serialized_order_write, with_history_activity)
-from grid_interactions import (forget_saved_tables, forget_tables, held, password_session, pressed_with_last_cell,
-                               response_frame)
+from grid_interactions import (captured, forget_saved_tables, forget_tables, held, password_session,
+                               pressed_with_last_cell, response_frame)
 import dropdown_fields
 from copy import deepcopy
 from workbench_grid import BUSINESS_ORDER, STEFANO_COLUMN_HELP, build_grid_options, render_grid
@@ -2112,6 +2112,7 @@ def logout_user() -> None:
         "workbench_feedback",
         "workbench_sent_feedback",
         "workbench_save_errors",
+        "workbench_sent_save_errors",
         WORKBENCH_SIGNAL_FILTER_KEY,
         "aligners_signal_filter",
     ]:
@@ -6952,6 +6953,17 @@ def validate_workbench_changes(
     return errors
 
 
+def rejected_order_text(identifier: str, reasons: list[str], delta: dict[str, Any]) -> str:
+    """Aviso de un pedido que no pasó la revisión cuando los demás del lote sí se guardaron.
+
+    La tabla se vuelve a leer y lo que se escribió en él ya no está en pantalla: se dice qué era.
+    """
+    why = "; ".join(reason.removeprefix(f"{identifier}: ").removesuffix(f" {RECAPTURE_HINT}").rstrip(".")
+                    for reason in reasons)
+    typed = captured({column: value or "vacío" for column, value in delta.items()}, delta)
+    return f"{identifier} no se guardó: {why}. {typed}. Revisa el pedido y, si hace falta, vuelve a capturarlo."
+
+
 def save_order_batch(
     identifiers: list[str], save_one, *, styles: dict[str, Any] | None = None
 ) -> tuple[list[str], list[str]]:
@@ -7011,6 +7023,7 @@ def save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, current
 def _save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, changes: list[tuple[str, dict[str, Any]]],
                             current_user: str, select_catalog: dict | None, reactivate: bool,
                             manual_stage: bool) -> tuple[list[str], list[str]]:
+    """El problema de un pedido no detiene a los demás; si ninguno pasa, la tabla se queda como está."""
     if not can_edit_orders(current_user):
         return [], ["Tu usuario no tiene permiso para editar pedidos."]
     manual_targets = edited.attrs.get("manualStageTargets", {})
@@ -7024,14 +7037,20 @@ def _save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, change
         fresh = canonical_workbench_df(wait_out_quota(lambda: read_sheet_df(SHEET_ESTATUS)))
     except Exception as exc:
         return [], [f"No se guardó nada; tus cambios siguen en la tabla. {save_error_text(exc)}"]
+
+    def problems(orders: list[tuple[str, dict[str, Any]]]) -> list[str]:
+        return validate_workbench_changes(
+            original, fresh, orders, current_user, select_catalog=select_catalog,
+            reactivate=reactivate, manual_stage=manual_stage, manual_stage_ids=manual_ids)
+
     try:
-        errors = wait_out_quota(lambda: validate_workbench_changes(
-            original, fresh, changes, current_user, select_catalog=select_catalog,
-            reactivate=reactivate, manual_stage=manual_stage, manual_stage_ids=manual_ids))
+        # Sin pedidos sólo revisa lo que vale para todo el lote.
+        general, rejected = wait_out_quota(lambda: (problems([]), {
+            identifier: reasons for identifier, delta in changes if (reasons := problems([(identifier, delta)]))}))
     except Exception as exc:  # El pago se revisa en TIEMPOS_APARATOS.
-        errors = [f"No se guardó nada; tus cambios siguen en la tabla. {save_error_text(exc)}"]
-    if errors:
-        return [], errors
+        return [], [f"No se guardó nada; tus cambios siguen en la tabla. {save_error_text(exc)}"]
+    if general or len(rejected) == len(changes):
+        return [], general or [reason for reasons in rejected.values() for reason in reasons]
     deltas = dict(changes)
     styles: dict[str, Any] = {}
 
@@ -7081,7 +7100,10 @@ def _save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, change
                         f"el aparato sí quedó guardado, pero faltó ajustar su plazo. {save_error_text(exc)}"}
         return result
 
-    return save_order_batch([identifier for identifier, _ in changes], save_one, styles=styles)
+    saved, errors = save_order_batch([identifier for identifier, _ in changes if identifier not in rejected],
+                                     save_one, styles=styles)
+    return saved, [*(rejected_order_text(identifier, reasons, deltas[identifier])
+                     for identifier, reasons in rejected.items()), *errors]
 
 
 @uninterrupted
@@ -7139,6 +7161,7 @@ def reset_workbench() -> None:
     """Invalida la fotografía y la clave de las tres tablas después de una operación explícita."""
     st.session_state.pop("workbench_snapshot", None)
     st.session_state.pop("workbench_save_errors", None)
+    st.session_state.pop("workbench_sent_save_errors", None)
     for prefix in ("workbench", "workbench_sent", "workbench_paused"):
         forget_workbench_edits(prefix)
 
@@ -7158,6 +7181,8 @@ def discard_workbench_table(prefix: str) -> None:
     if prefix == "workbench":
         order_detail.clear_drafts("apparatus")
         st.session_state.pop("workbench_save_errors", None)
+    elif prefix == "workbench_sent":
+        st.session_state.pop("workbench_sent_save_errors", None)
     forget_workbench_edits(prefix)
     if not workbench_pending_count():
         # Nada más depende de esta fotografía: se muestra lo último de la hoja.
@@ -7621,8 +7646,9 @@ def render_sent_workbench(table: pd.DataFrame, current_user: str) -> None:
         saved, errors = st.session_state.pop("workbench_sent_feedback")
         if saved:
             st.toast(f"Etapa guardada: {', '.join(saved)}.", icon="✅")
-        for error in errors:
-            st.error(error)
+        st.session_state["workbench_sent_save_errors"] = errors
+    for error in st.session_state.get("workbench_sent_save_errors", []):
+        st.error(error)
     expander_key = "workbench_sent_expanded"
     if sent_pending and not st.session_state.get(expander_key):
         # Cerrar el expander desmontaría la grilla y las etapas elegidas se
@@ -7939,7 +7965,7 @@ def render_workbench(current_user: str) -> None:
                 # La tabla se reconstruye por completo al guardar (nueva clave
                 # de grilla); sin esto el scroll siempre vuelve al principio.
                 if changed_ids:
-                    st.session_state["workbench_scroll_to_id"] = changed_ids[0]
+                    st.session_state["workbench_scroll_to_id"] = (saved or changed_ids)[0]
                     st.session_state["workbench_scroll_to_column"] = edited.attrs.get("lastColumn")
                 rerun_active_tab()
         discard_col.button("Descartar cambios", disabled=not workbench_active_pending_count(),
@@ -7970,6 +7996,8 @@ def render_workbench(current_user: str) -> None:
         render_workbench_case_actions(selected, current_user, bool(changes))
     else:
         st.info("No hay pedidos que coincidan con los filtros.")
+        for error in st.session_state.get("workbench_save_errors", []):
+            st.error(error)
 
     render_paused_workbench(
         paused_table,

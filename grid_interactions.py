@@ -204,6 +204,11 @@ def quoted(value):
     return "«" + re.sub(r"([\\`*_~$:#<&\[\]])", r"\\\1", re.sub(r"\s+", " ", str(value))) + "»"
 
 
+def captured(row, columns):
+    """Lo que la persona escribió en esas columnas, para que lo pueda volver a capturar."""
+    return "Capturaste " + "; ".join(f"{column}: {quoted(_plain(row.get(column)))}" for column in columns)
+
+
 def warn_lost(lost):
     """Lo editado en otra sesión que ya no se puede guardar sin pisar a otra persona."""
     if lost:
@@ -232,7 +237,7 @@ def response_frame(grid, response, id_column):
         before, name = row.get(BEFORE_FIELD) or {}, str(row.get(id_column, "")).replace("|", " · ")
         if not matches.any() and before and inherited:
             lost.append(f"- **{name}** no está en esta tabla: ya se guardó, alguien lo movió o su hoja no cargó. "
-                        "Capturaste " + "; ".join(f"{column}: {quoted(_plain(row.get(column)))}" for column in before))
+                        + captured(row, before))
         elif not matches.any():
             # Conserva anomalías para que la validación de identidad las rechace.
             edited = pd.concat([edited, pd.DataFrame([row])], ignore_index=True)
