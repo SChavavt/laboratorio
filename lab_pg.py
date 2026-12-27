@@ -162,6 +162,8 @@ USER_VISIBLE_TABS = {
     "Paula": ["nuevo", "estefano"],
 }
 PAYMENT_STATUSES = {"PAGO PLANEACIÓN", "PAGO CONFECCIÓN"}
+PAYMENT_LOG_COLUMNS = ("PAGO_ESTADO", "PAGO_FECHA", "PAGO_COMPROBANTE", "PAGO_VALIDADO_POR", "PUEDE_AVANZAR",
+                       "MOTIVO_BLOQUEO")
 # Los perfiles globales conservan acceso a todas las áreas y excepción de pagos.
 # Perfiles con acceso global: ven todos los pedidos y tienen los mismos permisos
 # operativos que Admin. Una sola fuente de verdad evita restricciones accidentales.
@@ -2306,6 +2308,19 @@ def get_payment_defaults(status: str) -> dict[str, str]:
     }
 
 
+def registered_payment(rows: list[dict[str, Any]]) -> dict[str, str]:
+    """Pago ya capturado en los registros abiertos de una etapa de pago; {} si no hay.
+
+    Sólo se lee del registro abierto: el que lo reemplaza debe llevarlo. Si hay
+    varios manda el autorizado.
+    """
+
+    rows = sorted(({column: clean_cell(row.get(column, "")).strip() for column in PAYMENT_LOG_COLUMNS} for row in rows),
+                  key=lambda row: (row["PUEDE_AVANZAR"] != "Sí", row["PAGO_ESTADO"] in ("", "Pendiente")))
+    receipt = next((row["PAGO_COMPROBANTE"] for row in rows if row["PAGO_COMPROBANTE"]), "")
+    return {**(rows[0] if rows and rows[0]["PAGO_ESTADO"] else {}), **({"PAGO_COMPROBANTE": receipt} if receipt else {})}
+
+
 def open_tiempo_rows(values: list[list[str]], identifier: str) -> list[tuple[int, dict[str, Any]]]:
     """Registros sin cerrar de un folio en TIEMPOS_APARATOS: (renglón, valores por columna)."""
 
@@ -3847,11 +3862,13 @@ def register_status_change(
     change_comment: str = "",
     values: list[list[str]] | None = None,
     files_url: str = "",
+    payment: dict[str, str] | None = None,
 ) -> None:
     """Registra el cambio de STATUS y abre un nuevo tiempo activo.
 
     ``values`` es TIEMPOS_APARATOS recién leída con ``read_tiempos_values``;
     leerla antes de escribir STATUS evita dejar la etapa sin su tiempo.
+    ``payment`` es el pago ya capturado en esta misma etapa (ver registered_payment).
     """
 
     new_status = normalize_status_alias(new_status)
@@ -3910,6 +3927,7 @@ def register_status_change(
             + (f"\nRegistró {current_user}, {now:%Y-%m-%d %H:%M:%S}" if is_terminal else ""),
             "FECHA_REGISTRO_LOG": now.strftime("%Y-%m-%d %H:%M:%S"),
             **get_payment_defaults(new_status),
+            **(payment or {}),
             "ARCHIVOS_ESTEFANO_URL": files_url,
         }
         worksheet = get_worksheet(SHEET_TIEMPOS)
@@ -5474,6 +5492,61 @@ def advance_case_status(
     return True
 
 
+@uninterrupted
+@one_stage_at_a_time
+def initialize_stage_timer(*, identifier: str, row: pd.Series, current_user: str) -> str:
+    """Abre el tiempo de la etapa actual sin cambiar STATUS; devuelve por qué no se pudo, o "".
+
+    Cierra lo que haya abierto. La ficha pudo quedarse abierta: se releen el
+    pedido y sus tiempos, y si otra persona (u otro clic) ya lo inició no se
+    abre otro.
+    """
+
+    if not can_edit_orders(current_user):
+        return "Tu usuario no tiene permiso para iniciar el conteo de un pedido."
+    status = row[STATUS_COLUMN]
+    read_sheet_df.clear(SHEET_ESTATUS)
+    try:
+        orders = canonical_workbench_df(read_sheet_df(SHEET_ESTATUS))
+        values = read_tiempos_values()
+    except Exception as exc:
+        return f"No se inició el conteo. {save_error_text(exc)}"
+    current = orders[orders[ID_COLUMN] == identifier] if ID_COLUMN in orders else orders.iloc[0:0]
+    if len(current) != 1:
+        return (f"{identifier} ya no aparece una sola vez en {SHEET_ESTATUS}. "
+                "Pulsa Actualizar datos y revisa el pedido.")
+    current = current.iloc[0]
+    if normalize_text(current.get(STATUS_COLUMN, "")) != normalize_text(status):
+        return (f"{identifier} ya no está en {status}: ahora está en {current.get(STATUS_COLUMN, '') or 'blanco'}. "
+                "Pulsa Actualizar datos y revisa el pedido antes de iniciar el conteo.")
+    opened = [log for _, log in open_tiempo_rows(values, identifier)]
+    this_stage = [log for log in opened
+                  if normalize_text(normalize_status_alias(log.get(STATUS_COLUMN, ""))) == normalize_text(status)]
+    start = parse_start_datetime(opened[0].get("FECHA_INICIO", ""), opened[0].get("HORA_INICIO", "")) if opened else None
+    if len(opened) == len(this_stage) == 1 and start:
+        # Un segundo clic que esperó al primero repite su aviso.
+        noted, note = st.session_state.get("stage_timer_note", ("", ""))
+        if noted != identifier:
+            note = f"El conteo de esta etapa ya estaba en marcha desde {format_short_datetime(start)}; no se abrió otro."
+    else:
+        note = "Medición iniciada en la etapa actual."
+        try:
+            register_status_change(
+                identifier=identifier, apparatus=current.get(APARATO_COLUMN, ""), previous_status=status,
+                new_status=status, values=values,
+                change_comment="Medición iniciada o reparada manualmente sin cambiar el STATUS.",
+                payment=registered_payment(this_stage) if status in PAYMENT_STATUSES else None)
+        except Exception as exc:
+            reset_workbench()
+            return (f"No se terminó de iniciar el conteo de {identifier}. {save_error_text(exc)} "
+                    "Pulsa Actualizar datos y vuelve a intentar"
+                    + ("; después revisa si hay que capturar otra vez su pago." if status in PAYMENT_STATUSES else "."))
+    reset_workbench()
+    st.session_state["workbench_feedback"] = ([f"{identifier}: {note}"], [])
+    st.session_state["stage_timer_note"] = (identifier, note)
+    return ""
+
+
 def get_aws_secret_value(key: str, default: Any = "") -> Any:
     """Lee credenciales AWS desde st.secrets, soportando claves raíz o sección [aws]."""
 
@@ -6471,6 +6544,9 @@ WORKBENCH_SIGNAL_COLORS = {
     "⚪ Sin medición": ("#F1F5F9", "#475569"),
     "🚫 Confección en pausa": ("#FEE2E2", "#991B1B"),
 }
+# Motivos del semáforo que se corrigen con «Iniciar conteo» (ver build_workbench_table).
+REPAIRABLE_TIMING_STATES = ("Sin registro de inicio", "Sin fecha de inicio", "Varios registros activos",
+                            "El registro de tiempo no corresponde")
 WORKBENCH_FIXED_COLUMNS = {"SELECCIONAR", ID_COLUMN, "SEMÁFORO"}
 WORKBENCH_SIGNAL_FILTER_KEY = "workbench_signal_filter"
 USER_PREFERENCE_HEADERS = ["USUARIO", "ORDEN_COLUMNAS", "ACTUALIZADO"]
@@ -6563,6 +6639,19 @@ def workbench_signal_detail(signal: str, detail: Any) -> str:
 
 def workbench_signal_rank(signal: str) -> int:
     return {"🔴 Atrasado": 0, "🟡 Por vencer": 1, "⚪ Sin medición": 2, "🟢 En tiempo": 3}.get(signal, 2)
+
+
+def can_initialize_stage_timer(row: pd.Series, current_user: str) -> bool:
+    """El semáforo dice que falta el inicio o que los registros se contradicen, y la etapa sí se mide.
+
+    Un pago puede no tener plazo, pero sin registro abierto no se puede capturar.
+    """
+    status = row[STATUS_COLUMN]
+    return (can_edit_orders(current_user)
+            and str(row.get("DETALLE SEMÁFORO", "")).startswith(REPAIRABLE_TIMING_STATES)
+            and (stage_role(status) == "payment"
+                 or stage_time_limit(row.get(APARATO_COLUMN, ""), status)[1] is not None)
+            and not repeated_folios(pd.DataFrame([row])))
 
 
 def workbench_default_owner(current_user: str, owners: Any) -> str:
@@ -7429,6 +7518,9 @@ def render_workbench_case_actions(selected: pd.DataFrame, current_user: str, pen
             (signal, WORKBENCH_SIGNAL_COLORS.get(signal, WORKBENCH_SIGNAL_COLORS["⚪ Sin medición"])),
             *workbench_schedule_chips(row),
         ], workbench_signal_detail(signal, row.get("DETALLE SEMÁFORO", "")))
+        timed_id, timer_note = st.session_state.pop("stage_timer_note", ("", ""))
+        if timed_id == identifier:
+            st.success(timer_note)
         render_workbench_order_editor(row, current_user)
         if (len(selected) <= 1 and row[STATUS_COLUMN] == "LISTO P/SINTERIZADO"
                 and not is_case_marked_for_printing(row)
@@ -7457,6 +7549,19 @@ def render_workbench_case_actions(selected: pd.DataFrame, current_user: str, pen
                 if payment.open:
                     render_pagos_tab(current_user, selected_row=row)
         with st.expander("🛠️ Historial y opciones avanzadas", expanded=False):
+            if not form_pending and can_initialize_stage_timer(row, current_user):
+                st.caption("Úsalo si falta el inicio o hay registros inconsistentes. Mantiene la etapa actual, "
+                           "cierra las mediciones abiertas e inicia una nueva desde ahora. "
+                           "No recupera el tiempo transcurrido anteriormente; la acción queda en el historial."
+                           + (f" En las etapas de Stefano puede contar desde {STEFANO_SENT_COLUMN}."
+                              if stage_role(row[STATUS_COLUMN]) == "planner" else ""))
+                if st.button("⏱️ Iniciar conteo de esta etapa desde ahora", key=f"repair_apparatus_{identifier}",
+                             help="No cambia el STATUS; cierra mediciones incoherentes y comienza a contar desde ahora."):
+                    problem = initialize_stage_timer(identifier=identifier, row=row, current_user=current_user)
+                    if problem:
+                        st.error(problem)
+                    else:
+                        rerun_active_tab()
             st.markdown("#### 🕘 Historial del pedido")
             history = canonical_workbench_df(times)
             if ID_COLUMN in history:

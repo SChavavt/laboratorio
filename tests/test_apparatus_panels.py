@@ -1,4 +1,5 @@
-"""Paneles de la ficha y la pestaña de Vero: pago, planeación, lote de impresión y archivos."""
+"""Paneles de la ficha y la pestaña de Vero: pago, planeación, lote de impresión, archivos e inicio del conteo."""
+import threading
 from types import SimpleNamespace
 from urllib.parse import quote
 
@@ -326,6 +327,109 @@ def test_saved_receipt_can_be_opened(book, payment):
     book.rows[TIEMPOS][2] = log(2, "002", "PAGO CONFECCIÓN", PAGO_REQUERIDO="Sí", PAGO_COMPROBANTE="pagos/002/a b.pdf")
     at.run()
     assert any("[Abrir comprobante](https://firmado.invalid/pagos/002/a%20b.pdf" in text.value for text in at.markdown)
+
+
+# ==============================
+# Iniciar conteo de la etapa
+# ==============================
+LAB, START_TIMER = "LISTO P/CONFECCIÓN", "Iniciar conteo de esta etapa desde ahora"
+
+
+@pytest.fixture
+def card(book, monkeypatch):
+    """La ficha de 002 en ``stage`` con esos registros de tiempo, como la dibuja Seguimiento."""
+    monkeypatch.setattr(app.st, "session_state", PAGE_STATE)
+    monkeypatch.setattr(app, "render_workbench_order_editor", lambda *_: None)
+
+    def show(stage, *logs, user="Jime"):
+        monkeypatch.setattr(app, "get_current_user", lambda: user)
+        book.rows[ESTATUS][3][2] = stage
+        book.rows[TIEMPOS][2:3] = [log(20 + number, "002", **{"status": stage, **cells}) for number, cells in enumerate(logs)]
+        at = AppTest.from_string(f"""
+import sys
+sys.path.insert(0, {ROOT!r})
+import streamlit as st
+import lab_pg as app
+if "workbench_snapshot" not in st.session_state:
+    orders, times = app.read_sheet_df(app.SHEET_ESTATUS), app.read_sheet_df(app.SHEET_TIEMPOS)
+    ids = orders[app.ID_COLUMN].tolist()
+    st.session_state["workbench_snapshot"] = {{
+        "table": app.build_workbench_table(orders, times), "times": times,
+        "repeated_folios": {{one for one in ids if ids.count(one) > 1}}}}
+table = st.session_state["workbench_snapshot"]["table"]
+app.render_workbench_case_actions(table[table[app.ID_COLUMN] == "002"], {user!r}, False)
+""", default_timeout=20).run()
+        assert not at.exception
+        return at
+    return show
+
+
+def has_timer(at):
+    return any(START_TIMER in button.label for button in at.button)
+
+
+@pytest.mark.parametrize("user, stage, logs, payment", [
+    ("Vero", LAB, [], {}),
+    ("Lesly", LAB, [{"FECHA_INICIO": "", "HORA_INICIO": "", "TIEMPO_MAXIMO_HORAS": "24"}], {}),
+    ("Admin", LAB, [{"ARCHIVOS_ESTEFANO_URL": "estefano/002/p.stl"}, {}], {}),
+    ("Jime", LAB, [{"status": "ARENADO (EN CONFECCIÓN)"}], {}),
+    # Lo ya cobrado de esta etapa pasa al registro nuevo; lo de otra, no.
+    ("Jime", "PAGO CONFECCIÓN", [
+        {"PAGO_ESTADO": "Pendiente", "PUEDE_AVANZAR": "No", "MOTIVO_BLOQUEO": "Pendiente", "PAGO_COMPROBANTE": "pagos/002/r.pdf"},
+        {"PAGO_ESTADO": "Anticipo autorizado", "PUEDE_AVANZAR": "Sí", "PAGO_FECHA": "2026-12-10", "PAGO_VALIDADO_POR": "Lesly"}],
+     {"PAGO_ESTADO": "Anticipo autorizado", "PUEDE_AVANZAR": "Sí", "PAGO_FECHA": "2026-12-10",
+      "PAGO_VALIDADO_POR": "Lesly", "MOTIVO_BLOQUEO": "", "PAGO_COMPROBANTE": "pagos/002/r.pdf"}),
+    ("Jime", "PAGO CONFECCIÓN", [{"status": "PAGO PLANEACIÓN", "PAGO_ESTADO": "Aprobado", "PUEDE_AVANZAR": "Sí"}],
+     {"PAGO_ESTADO": "Pendiente", "PUEDE_AVANZAR": "No"})])
+def test_the_card_starts_the_missing_time_of_the_stage(book, card, user, stage, logs, payment):
+    at = card(stage, *logs, user=user)
+    book.calls.clear()
+    press(at, START_TIMER)
+    assert not errors(at) and any("Medición iniciada" in success.value for success in at.success) and not has_timer(at)
+    row = at.session_state["workbench_snapshot"]["table"].set_index(app.ID_COLUMN).loc["002"]
+    assert row["STATUS"] == stage and open_stages(book, "002") == [stage] and ("write", ESTATUS) not in book.calls
+    assert row["SEMÁFORO"] == ("🟢 En tiempo" if stage == LAB else "⚪ Sin medición")
+    opened = book.all("002", TIEMPOS)[-1]
+    assert (opened["USUARIO"], opened["FECHA_INICIO"], opened["HORA_INICIO"]) == (user, "2026-12-24", "10:00:00")
+    assert "iniciada o reparada manualmente" in opened["COMENTARIOS_CAMBIO"]
+    assert {column: opened[column] for column in payment} == payment
+    if "ARCHIVOS_ESTEFANO_URL" in (logs or [{}])[0]:  # Se busca en todo el historial: no hace falta copiarlo.
+        assert app.get_latest_estefano_files("002") == "estefano/002/p.stl"
+
+
+@pytest.mark.parametrize("case, stage, logs", [
+    ("bien medida", LAB, [{}]), ("sin permiso", LAB, []), ("ficha con cambios", LAB, []), ("folio repetido", LAB, []),
+    ("espera al doctor", "REVISIÓN DISEÑO DOCTOR", [{}, {}]), ("etapa sin tiempo", "ORDEN RECIBIDA", [])])
+def test_the_card_offers_to_start_the_time_only_when_it_helps(book, card, monkeypatch, case, stage, logs):
+    if case == "folio repetido":
+        book.rows[ESTATUS].append(order("002", "CANCELO"))
+    if case == "ficha con cambios":
+        monkeypatch.setattr(app.order_detail, "pending_count", lambda *_: 1)
+    assert not has_timer(card(stage, *logs, user="Juan" if case == "sin permiso" else "Jime"))
+
+
+def test_the_time_never_starts_twice_nor_in_a_stage_already_left(book, monkeypatch):
+    book.rows[ESTATUS][3][2] = LAB
+    book.rows[TIEMPOS].pop(2)
+    row = app.canonical_workbench_df(app.read_sheet_df(ESTATUS)).iloc[1]
+    start = lambda: app.initialize_stage_timer(identifier="002", row=row, current_user="Jime")
+    replies = []
+    people = [threading.Thread(target=lambda: replies.append(start())) for _ in range(2)]
+    book.plan["append", TIEMPOS] = [lambda _: people[1].start() or people[1].join(.3)]
+    people[0].start(), people[0].join(5), people[1].join(5)
+    assert replies == ["", ""] and open_stages(book, "002") == [LAB] and book.count("append") == 1
+    before = [list(entry) for entry in book.rows[TIEMPOS]]
+    app.st.session_state.clear()
+    assert not start() and "ya estaba en marcha desde" in app.st.session_state["stage_timer_note"][1]
+    book.rows[ESTATUS][3][2] = "ARENADO (EN CONFECCIÓN)"
+    assert "002 ya no está en LISTO P/CONFECCIÓN: ahora está en ARENADO" in start()
+    book.rows[ESTATUS].append(order("002", LAB))
+    assert "002 ya no aparece una sola vez" in start()
+    book.plan["read", TIEMPOS] = [api_error(503)]
+    book.rows[ESTATUS].pop()
+    assert google_access.DOWN_TEXT in start()
+    assert "no tiene permiso" in app.initialize_stage_timer(identifier="002", row=row, current_user="Juan")
+    assert book.rows[TIEMPOS] == before
 
 
 # ==============================

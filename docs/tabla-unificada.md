@@ -315,6 +315,16 @@ oscuro sobre morado claro para que su estado siga siendo legible.
 | Rojo | Plazo agotado o alerta especial de pago atrasada |
 | Gris | Sin inicio, sin plazo válido, esperando al doctor, folio duplicado o registro de tiempo inconsistente |
 
+Si falta el inicio de la etapa o los registros de tiempo se contradicen, la ficha
+ofrece a Admin, Jime, Lesly y Vero **Historial y opciones avanzadas › Iniciar
+conteo de esta etapa desde ahora**. No cambia `STATUS`: cierra los tiempos abiertos
+de ese pedido y abre uno nuevo, que queda en el historial con quién y cuándo; no
+recupera el tiempo anterior. Comprueba antes que el pedido siga en esa etapa y que
+nadie lo haya iniciado ya, y conserva la autorización y el comprobante capturados
+en el registro abierto de esa etapa de pago. No aparece con un folio repetido, con
+cambios sin guardar ni en etapas que no se miden (esperas del doctor o sin tiempo
+configurado, salvo las de pago, que necesitan su registro para capturarlo).
+
 El detalle muestra el motivo del color. Se conservan las alertas especiales de
 pagos para Tiger, Leone y Distalizador; se muestra la más urgente entre la alerta
 de etapa y la alerta especial, salvo mientras se espera al doctor
@@ -459,7 +469,7 @@ la próxima fecha y la entrega estimada junto al semáforo.
   el pedido no tenía ninguno abierto).
 - Sheets no ofrece una transacción entre las dos hojas. Si después de guardar la
   etapa falla su registro de tiempo, la app lo dice: no captures otra vez la
-  etapa, el tiempo vuelve a contarse en la siguiente.
+  etapa, el tiempo vuelve a contarse en la siguiente o con **Iniciar conteo** en la ficha.
 - Mientras guarda, la página se bloquea y dice «Guardando… Espera a que termine»:
   lo que se escribiera en ese momento se perdería al redibujar la tabla.
 - Recargar o cambiar de vista no corta un guardado que ya empezó; una página recién
