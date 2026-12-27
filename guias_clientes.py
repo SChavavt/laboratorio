@@ -95,6 +95,42 @@ def _address_key(address: Mapping[str, str]) -> str:
     return f"{street}|{re.sub(r'[^0-9]', '', address.get('codigo_postal', ''))}"
 
 
+# Palabras de una calle que cada quien escribe a su modo; las vacías a veces ni se ponen.
+_STREET_SPELLINGS = {
+    "av": "avenida", "ave": "avenida", "avda": "avenida", "blvd": "boulevard", "bulevar": "boulevard",
+    "calz": "calzada", "carr": "carretera", "cda": "cerrada", "priv": "privada", "prol": "prolongacion",
+    "nte": "norte", "ote": "oriente", "pte": "poniente", "dr": "doctor",
+    "calle": "", "no": "", "num": "", "numero": "", "ext": "", "exterior": "",
+}
+# "C. Morelos 5" y "N° 1000". Una C o una N sueltas se respetan: "Privada C 5" no es "Privada 5".
+_STREET_SIGNS = re.compile(r"^c(?=[./]| [a-z])|\bn\.?[°º]")
+_INTERIOR_WORD = r"\b(?:int|interior|depto|dpto|departamento|consultorio|oficina|suite|local)\b"
+# "Av. Vieja 100 Int. 204": después del número de la calle, lo que sigue es el interior.
+_STREET_INTERIOR = re.compile(rf"(\d\W?[a-z]?|\bs/?n)\W+(?:no\W+)?({_INTERIOR_WORD}.*)")
+
+
+def street_key(street: str) -> str:
+    """Misma calle aunque cambien acentos, signos, espacios o abreviaturas ("Av." = "Avenida").
+
+    No incluye el interior que venga en el mismo renglón: ése lo da ``street_interior``.
+    """
+    street = _STREET_SIGNS.sub(" ", _STREET_INTERIOR.sub(r"\1", normalizar(street)))
+    words = (_STREET_SPELLINGS.get(word, word) for word in re.findall(r"[a-z0-9]+", street))
+    # Entre dos números sí se deja el espacio: "Calle 1 23" no es "Calle 12 3".
+    return re.sub(r"(?<!\d) | (?!\d)", "", " ".join(filter(None, words)))
+
+
+def interior_key(interior: str) -> str:
+    """Mismo interior aunque se le llame distinto ("Consultorio 204" = "Int. 204")."""
+    return re.sub(rf"{_INTERIOR_WORD}|[^a-z0-9]", "", normalizar(interior))
+
+
+def street_interior(street: str) -> str:
+    """Interior escrito en el renglón de la calle, listo para comparar; vacío si no trae."""
+    found = _STREET_INTERIOR.search(normalizar(street))
+    return interior_key(found[2]) if found else ""
+
+
 def _name_key(name: str) -> str:
     return re.sub(r"[^a-z0-9 ]", "", normalizar(name)).strip()
 

@@ -11,6 +11,7 @@ from streamlit.testing.v1 import AppTest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import alineadores_pg as app
+from test_cambios_sin_guardar import browser_asks_for
 
 
 ROOT = str(Path(__file__).resolve().parents[1])
@@ -149,6 +150,7 @@ def test_first_shipment_is_the_only_one_offered_and_total_is_calculated():
     template.set_value(1).run()
     shipment_text(at, "🦷 Alineadores sup.").input("1-7").run()
     shipment_text(at, "🦷 Alineadores inf.").input("7").run()
+    assert browser_asks_for(at, "shipment_")
     at.radio[0].set_value("🎁 Cortesía").run()
     button(at, "💾 Guardar este pedido").click().run()
     assert not at.exception and not at.error
@@ -162,7 +164,7 @@ def test_next_shipment_shows_previous_values_copies_and_saves_only_its_block():
     row = order_row(**{"NO. ALIN SUP": "14", "NO. ALIN INF": "14", "Total": "28",
                        "TEMP. SUP": "0", "TEMP. INF": "0", "NO. ALIN SUP_2": "1-7",
                        "NO. ALIN INF_2": "1-7", "Total_2": "14",
-                       "FECHA PAGO IMPRESIÓN": "25 septiembre", "FECHA ENVÍO": "29 septiembre"})
+                       "FECHA PAGO IMPRESIÓN": "25 septiembre", "FECHA ENVÍO": "29 septiembre 2026"})
     at = AppTest.from_string(editor_script(app.SHEET_ORDERS, row), default_timeout=20).run()
     assert not at.exception
     assert any(item.value == "📦 Enviado: **14** de 28 piezas del plan · faltan 14" for item in at.markdown)

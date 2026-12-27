@@ -28,8 +28,8 @@ import streamlit as st
 from google.oauth2.service_account import Credentials
 from google_access import google_error_kind, google_error_text, limit_client, literal_text, run_gsheets_request
 from streamlit.errors import StreamlitAPIException
-from guias_clientes import (SavedAddress, build_client_directory, parse_datetime_series, saved_address_labels,
-                            unique_labels)
+from guias_clientes import (SavedAddress, build_client_directory, interior_key, parse_datetime_series,
+                            saved_address_labels, street_interior, street_key, unique_labels)
 from guias_lectura import UPLOAD_TYPES, Lectura, combinar_lecturas, leer_archivo, leer_texto, normalizar
 from page_errors import show_load_error
 from save_guard import uninterrupted
@@ -54,6 +54,8 @@ ESTADO_INICIAL = "🟡 Pendiente"
 APP_TIMEZONE = ZoneInfo("America/Mexico_City")
 GUIDES_HISTORY_DAYS = 30
 GUIDES_NOTICE_HOURS = 12
+# El enlace se recuerda 30 min: al abrir la página le quedan entre 11.5 y 12 h.
+GUIDE_LINK_HOURS = 12
 GUIDES_REFRESH_COOLDOWN_SECONDS = 15
 
 GUIDES_TAB_REQUEST = "📋 Solicitar guía"
@@ -98,11 +100,13 @@ DEFAULT_COUNTRY = "México"
 FORM_FIELD_LABELS = {
     key: "Destinatario" if key == "nombre" else label for label, key in (*DHL_REQUIRED_FIELDS, *DHL_OPTIONAL_FIELDS)
 }
+# Datos del lugar: si la dirección cambia y lo leído no los trae, son de la anterior.
+PLACE_FIELDS = ("calle_numero", "colonia", "codigo_postal", "ciudad", "estado", "interior", "municipio", "referencias")
 
 SOURCE_COLUMNS = [
     "ID_Pedido", "Cliente", "Vendedor_Registro", "Tipo_Envio", "Estado",
     "Fecha_Entrega", "Hora_Registro", "Folio_Factura", "id_vendedor",
-    "Completados_Limpiado", "Adjuntos_Guia",
+    "Completados_Limpiado", "Adjuntos_Guia", "Fecha_Completado",
     # Dirección DHL de solicitudes y ventas: de aquí sale el buscador de clientes anteriores.
     "Direccion_Guia_Retorno",
 ]
@@ -110,7 +114,7 @@ GUIDE_COLUMNS = [
     "ID_Pedido", "Cliente", "Vendedor_Registro", "Tipo_Envio", "Estado",
     "Fecha_Entrega", "Hora_Registro", "Folio_Factura", "Adjuntos_Guia",
     "URLs_Guia", "Ultima_Guia", "Fuente", "id_vendedor", "Completados_Limpiado",
-    "Hora_Registro_dt", "Fecha_Entrega_dt", "Fecha_Filtro_Referencia", "Folio_O_ID",
+    "Hora_Registro_dt", "Fecha_Entrega_dt", "Fecha_Filtro_Referencia", "Folio_O_ID", "Fecha_Completado_dt",
 ]
 # Nombre visible de cada hoja: en esta vista no se habla de pedidos.
 SOURCE_LABELS = {SHEET_PEDIDOS_OPERATIVOS: "En curso", SHEET_PEDIDOS_HISTORICOS: "Histórico"}
@@ -455,6 +459,7 @@ def save_guide_request(request: Mapping[str, Any], version: int) -> None:
         )
         st.session_state["guides_request_celebrate"] = True
         st.session_state.pop(autofill_note_key(version), None)
+        st.session_state.pop(previous_place_key(version), None)
         st.session_state["guides_form_version"] = version + 1
         # Relee data_pedidos para que la nueva solicitud ya aparezca en En espera.
         st.session_state[GUIDES_REFRESH_TOKEN_KEY] = time.time()
@@ -539,8 +544,8 @@ def _with_request_dates(df: pd.DataFrame) -> pd.DataFrame:
 def _guide_requests(sources: Mapping[str, pd.DataFrame], *, with_guide: bool) -> pd.DataFrame | None:
     """Solicitudes de guía de ambas hojas, separadas sólo por Adjuntos_Guia.
 
-    Con contenido en Adjuntos_Guia almacén ya subió la guía; vacía, la solicitud
-    sigue en espera sin importar su Estado.
+    Con contenido en Adjuntos_Guia almacén ya subió la guía; vacía, todavía no. De
+    esas, las canceladas ya no esperan nada (ver ``cancelled_requests``).
     """
 
     frames = []
@@ -571,6 +576,25 @@ def split_guide_urls(cell: Any) -> list[str]:
     return list(dict.fromkeys(reversed(urls)))[::-1]
 
 
+def guide_ready_dates(df: pd.DataFrame) -> pd.Series:
+    """Cuándo quedó lista cada guía: Fecha_Completado o, si no se sabe, Hora_Registro.
+
+    Una fecha sin hora se lee como las 00:00; sólo ésa no cuenta desde antes de haberse
+    solicitado: así no quita el aviso de una guía recién cargada ni lo hace durar de más.
+    """
+
+    requested = df["Hora_Registro_dt"]
+    # Con día/mes, el lector tomaría 05/12 por el 12 de mayo: se le da mes/día.
+    text = df["Fecha_Completado"].str.replace(r"^\s*(\d{1,2})([/-])(\d{1,2})\2", r"\3/\1/", regex=True)
+    completed = parse_datetime_series(text)
+    # Una hora sola ("09:30") no dice el día: se leería como de hoy, y avisaría todos los
+    # días. Si la columna es de fecha y hora, Google la muestra como del 30/12/1899.
+    has_day = text.str.replace(r"\d{1,2}(:\d{2})+\S*", "", regex=True).str.contains(r"\d")
+    completed = completed.where(has_day & completed.dt.year.gt(1900))
+    too_early = completed.eq(completed.dt.normalize()) & completed.lt(requested)
+    return completed.mask(too_early, requested).fillna(requested)
+
+
 def build_guides_dataset(sources: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
     """Solicitudes de guía a las que almacén ya les subió la guía en Adjuntos_Guia."""
 
@@ -579,16 +603,24 @@ def build_guides_dataset(sources: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
         return pd.DataFrame(columns=GUIDE_COLUMNS)
     df["URLs_Guia"] = df["Adjuntos_Guia"]
     df["Ultima_Guia"] = df["URLs_Guia"].map(lambda text: (split_guide_urls(text) or [""])[-1])
+    df["Fecha_Completado_dt"] = guide_ready_dates(df)
     return df[GUIDE_COLUMNS].reset_index(drop=True)
 
 
+def cancelled_requests(df: pd.DataFrame) -> pd.Series:
+    """Cuáles están canceladas según su Estado ("🟣 Cancelado", con o sin emoji)."""
+
+    return df["Estado"].map(lambda status: "cancelad" in normalizar(status)).astype(bool)
+
+
 def build_pending_dataset(sources: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
-    """Solicitudes de guía en espera: todavía no hay nada en Adjuntos_Guia."""
+    """Solicitudes sin nada en Adjuntos_Guia: primero las que esperan guía y al final las canceladas."""
 
     df = _guide_requests(sources, with_guide=False)
     if df is None:
         return pd.DataFrame(columns=PENDING_COLUMNS)
-    return df[PENDING_COLUMNS].reset_index(drop=True)
+    waiting_first = cancelled_requests(df).sort_values(kind="stable").index
+    return df.loc[waiting_first, PENDING_COLUMNS].reset_index(drop=True)
 
 
 def format_waiting_time(since: Any, now: datetime | None = None) -> str:
@@ -607,14 +639,14 @@ def format_waiting_time(since: Any, now: datetime | None = None) -> str:
 
 
 def pending_table(pending: pd.DataFrame, now: datetime | None = None) -> pd.DataFrame:
-    """Tabla visible de las solicitudes en espera."""
+    """Tabla visible de las solicitudes sin guía; una cancelada ya no lleva tiempo en espera."""
 
     now = now or app_now()
     requested = pending["Fecha_Filtro_Referencia"]
     has_time = pending["Hora_Registro_dt"].notna()
     table = pending.assign(
         Solicitada=requested.dt.strftime("%d/%m/%y %H:%M").where(has_time, requested.dt.strftime("%d/%m/%y")),
-        Espera=requested.map(lambda value: format_waiting_time(value, now)),
+        Espera=requested.map(lambda value: format_waiting_time(value, now)).mask(cancelled_requests(pending), ""),
     )
     table["Solicitada"] = table["Solicitada"].fillna("")
     return table[list(PENDING_TABLE_COLUMNS)].rename(columns=PENDING_TABLE_COLUMNS)
@@ -625,20 +657,25 @@ def guide_key(row: pd.Series) -> str:
     return f"{row.get('Fuente', '')}::{reference}::{str(row.get('Adjuntos_Guia', '')).strip()}"
 
 
-def summarize_session_guides(df: pd.DataFrame, now: datetime | None = None,
-                             id_vendedor: str = GUIDE_USER_ID) -> dict[str, Any]:
-    """Solicitudes con guía de las últimas 12 h del ID de vendedor, sin limpiar."""
+def is_new_guide(df: pd.DataFrame, now: datetime | None = None, id_vendedor: str = GUIDE_USER_ID) -> pd.Series:
+    """Cuáles anuncia el aviso: guía lista en las últimas 12 h, del ID de vendedor y sin limpiar."""
 
     now = now or app_now()
-    if df.empty:
-        return {"total": 0, "clientes": [], "keys": []}
-    mask = (
+    return (
         df["id_vendedor"].map(normalize_vendor_id).eq(id_vendedor)
         & df["Completados_Limpiado"].astype(str).str.strip().eq("")
-        & df["Hora_Registro_dt"].notna()
-        & (df["Hora_Registro_dt"] >= now - timedelta(hours=GUIDES_NOTICE_HOURS))
+        & df["Fecha_Completado_dt"].notna()
+        & (df["Fecha_Completado_dt"] >= now - timedelta(hours=GUIDES_NOTICE_HOURS))
     )
-    rows = df[mask]
+
+
+def summarize_session_guides(df: pd.DataFrame, now: datetime | None = None,
+                             id_vendedor: str = GUIDE_USER_ID) -> dict[str, Any]:
+    """Cuántas guías nuevas hay, para quién son y cuáles."""
+
+    if df.empty:
+        return {"total": 0, "clientes": [], "keys": []}
+    rows = df[is_new_guide(df, now, id_vendedor)]
     keys = sorted({guide_key(row) for _, row in rows.iterrows()})
     clients = [client for client in rows["Cliente"].astype(str).str.strip() if client]
     return {"total": len(keys), "clientes": list(dict.fromkeys(clients)), "keys": keys}
@@ -669,7 +706,7 @@ def visible_vendor_guides(df: pd.DataFrame) -> pd.DataFrame:
 def apply_guides_filters(df: pd.DataFrame, *, vendor: str = "Todos", date_mode: str = "7d",
                          start: date | None = None, end: date | None = None,
                          day: date | None = None, today: date | None = None) -> pd.DataFrame:
-    """date_mode: "range" (start-end), "7d" (últimos 7 días) o "day" (una fecha)."""
+    """date_mode: "range" (start-end), "7d" (últimos 7 días y las guías nuevas) o "day" (una fecha)."""
 
     today = today or app_today()
     dates = df["Fecha_Filtro_Referencia"].dt.date
@@ -677,7 +714,8 @@ def apply_guides_filters(df: pd.DataFrame, *, vendor: str = "Todos", date_mode: 
         if start and end and start <= end:
             df = df[dates.between(start, end)]
     elif date_mode == "7d":
-        df = df[dates.between(today - timedelta(days=6), today)]
+        # Lo que anuncia el aviso se tiene que encontrar, aunque se haya pedido hace más días.
+        df = df[dates.between(today - timedelta(days=6), today) | is_new_guide(df)]
     elif day:
         df = df[dates == day]
     if vendor != "Todos":
@@ -768,7 +806,7 @@ def guide_browser_url(url: str) -> str:
             aws_secret_access_key=config["aws_secret_access_key"],
             region_name=region,
         )
-        signed = client.generate_presigned_url("get_object", Params=params, ExpiresIn=3600)
+        signed = client.generate_presigned_url("get_object", Params=params, ExpiresIn=GUIDE_LINK_HOURS * 3600)
     except Exception:
         return normalized
     if extension in OFFICE_PREVIEW_EXTENSIONS:
@@ -847,10 +885,14 @@ def current_refresh_tokens() -> tuple[float | None, float | None]:
 
 
 def load_guides_datasets() -> tuple[pd.DataFrame, pd.DataFrame]:
-    """(solicitudes con guía cargada, solicitudes en espera del último mes) de una sola lectura."""
+    """(solicitudes con guía cargada, solicitudes en espera) del último mes, de una sola lectura.
+
+    Los dos avisos salen de lo mismo que se lista: no se anuncia una guía que no se puede ver.
+    """
 
     sources = read_guides_sources(current_refresh_tokens())
-    return build_guides_dataset(sources), recent_guides(build_pending_dataset(sources))
+    return (visible_vendor_guides(recent_guides(build_guides_dataset(sources))),
+            recent_guides(build_pending_dataset(sources)))
 
 
 def own_pending(pending: pd.DataFrame) -> pd.DataFrame:
@@ -870,7 +912,7 @@ def render_guides_notice(dataset: pd.DataFrame, pending: pd.DataFrame) -> None:
         preview = format_clients_preview(summary["clientes"])
         clients = f" Destinatarios: {preview}." if preview else ""
         st.info(f"📦 Aviso: tienes {summary['total']} solicitud(es) con guía cargada.{clients}")
-    waiting = len(own_pending(pending))
+    waiting = len(own_pending(pending[~cancelled_requests(pending)]))
     if waiting:
         st.info(f"⏳ Tienes {waiting} solicitud(es) en espera: almacén todavía no carga la guía. "
                 f"Revísalas en {GUIDES_PENDING_LOCATION}.")
@@ -908,6 +950,10 @@ def autofill_note_key(version: int) -> str:
     return f"guides_autofill_note_{version}"
 
 
+def previous_place_key(version: int) -> str:
+    return f"guides_previous_place_{version}"
+
+
 def saved_client_key(version: int) -> str:
     return f"guides_saved_client_{version}"
 
@@ -926,18 +972,50 @@ def autofill_form(address: Mapping[str, Any], version: int, *, replace: bool = F
     new_name = clean_cell(address.get("nombre"))
     if current_name and new_name and normalizar(current_name) != normalizar(new_name):
         replace = True
-    filled = []
+    # Leer otra vez la misma dirección (otro clic, o el texto y luego la factura) no quita el aviso.
+    old_place = PLACE_FIELDS if is_another_address(address, version) else previous_place(version)
+    filled, kept = [], {}
     for key, label in FORM_FIELD_LABELS.items():
-        value = clean_cell(address.get(key))
+        value, current = clean_cell(address.get(key)), clean_cell(state.get(form_key(key, version)))
         if value:
             state[form_key(key, version)] = value
             filled.append(label)
         elif replace:
             state[form_key(key, version)] = DEFAULT_COUNTRY if key == "pais" else ""
+        elif current and key in old_place:
+            kept[key] = current
+    state[previous_place_key(version)] = kept
     if folio:
         state[form_key("folio", version)] = folio
         filled.append("Folio de factura")
     return filled
+
+
+def is_another_address(address: Mapping[str, Any], version: int) -> bool:
+    """La calle o el C.P. leídos no son los que ya estaban; escritos de otra forma cuentan como iguales."""
+
+    for key, comparable in (("calle_numero", street_key), ("codigo_postal", lambda text: re.sub(r"\D", "", text))):
+        old = comparable(clean_cell(st.session_state.get(form_key(key, version))))
+        new = comparable(clean_cell(address.get(key)))
+        if old and new and old != new:
+            return True
+    # Otro interior en el renglón de la misma calle ("… 100 Int. 305") también es otra dirección.
+    new = street_interior(clean_cell(address.get("calle_numero")))
+    old = {interior_key(clean_cell(st.session_state.get(form_key("interior", version)))),
+           street_interior(clean_cell(st.session_state.get(form_key("calle_numero", version))))} - {""}
+    return bool(new and old and new not in old)
+
+
+def previous_place(version: int) -> list[str]:
+    """Datos del lugar que quedaron de la dirección anterior y nadie ha cambiado en el formulario."""
+
+    kept = st.session_state.get(previous_place_key(version)) or {}
+    return [key for key, value in kept.items() if clean_cell(st.session_state.get(form_key(key, version))) == value]
+
+
+def previous_address_warning(version: int) -> list[str]:
+    kept = ", ".join(FORM_FIELD_LABELS[key] for key in previous_place(version))
+    return [f"Quedaron datos de la dirección anterior: {kept}. Revísalos."] if kept else []
 
 
 def missing_form_fields(version: int) -> list[str]:
@@ -1028,7 +1106,8 @@ def render_autofill_note(version: int) -> None:
                      + ", ".join(_markdown_text(label) for label in note["filled"]))
     if note.get("detail"):
         lines.append(_markdown_text(note["detail"]))
-    lines += [f":orange[⚠️ {_markdown_text(warning)}]" for warning in note.get("warnings") or []]
+    lines += [f":orange[⚠️ {_markdown_text(warning)}]"
+              for warning in [*(note.get("warnings") or []), *previous_address_warning(version)]]
     if note.get("missing"):
         lines.append("⬜ Falta: " + ", ".join(note["missing"]))
     if note.get("filled"):
@@ -1254,7 +1333,10 @@ def render_refresh_toolbar() -> None:
 
 
 def render_pending_expander(pending: pd.DataFrame) -> None:
-    """Solicitudes a las que almacén todavía no les sube la guía, plegadas en Guías cargadas."""
+    """Solicitudes a las que almacén todavía no les sube la guía, plegadas en Guías cargadas.
+
+    Las canceladas se siguen viendo, pero no cuentan: nadie les va a subir la guía.
+    """
 
     vendors = ["Todos", *GUIDE_VENDORS]
     if st.session_state.get("guides_pending_vendor") not in vendors:
@@ -1263,16 +1345,23 @@ def render_pending_expander(pending: pd.DataFrame) -> None:
     pending = visible_vendor_guides(pending)
     if vendor != "Todos":
         pending = pending[pending["Vendedor_Registro"].astype(str).str.strip().eq(vendor)]
+    waiting = pending[~cancelled_requests(pending)]
+    cancelled = len(pending) - len(waiting)
     # La key fija la identidad del expander: no se pliega cuando cambia el conteo del título.
-    with st.expander(f"{GUIDES_PENDING_LABEL}: {len(pending)}", key="guides_pending_expander"):
+    with st.expander(f"{GUIDES_PENDING_LABEL}: {len(waiting)}", key="guides_pending_expander"):
         st.caption("Almacén todavía no les sube la guía; en cuanto la suba, aparecen en la lista de "
                    f"guías cargadas. Se muestran las de los últimos {GUIDES_HISTORY_DAYS} días.")
         st.columns(2)[0].selectbox("👤 Solicitó", vendors, key="guides_pending_vendor")
+        if waiting.empty:
+            st.success("✅ No hay solicitudes en espera: almacén ya subió la guía de todas"
+                       + (" las que no se cancelaron." if cancelled else "."))
+        if cancelled:
+            st.caption("La lista incluye 1 solicitud cancelada, que no cuenta como pendiente." if cancelled == 1 else
+                       f"La lista incluye {cancelled} solicitudes canceladas, que no cuentan como pendientes.")
         if pending.empty:
-            st.success("✅ No hay solicitudes en espera: almacén ya subió la guía de todas.")
             return
         now = app_now()
-        oldest = pending["Fecha_Filtro_Referencia"].min()
+        oldest = waiting["Fecha_Filtro_Referencia"].min()
         if pd.notna(oldest):
             st.markdown('<div class="guides-summary"><span>🕒 La más antigua lleva '
                         f"{format_waiting_time(oldest, now)}</span></div>", unsafe_allow_html=True)
@@ -1280,12 +1369,11 @@ def render_pending_expander(pending: pd.DataFrame) -> None:
                      key="guides_pending_table")
 
 
-def render_loaded_tab(dataset: pd.DataFrame, pending: pd.DataFrame) -> None:
+def render_loaded_tab(guides: pd.DataFrame, pending: pd.DataFrame) -> None:
     st.subheader("📦 Solicitudes con guía cargada por almacén")
     render_refresh_toolbar()
     render_pending_expander(pending)
 
-    guides = visible_vendor_guides(recent_guides(dataset))
     if guides.empty:
         st.info("Todavía no hay solicitudes de guía con la guía cargada.")
         return

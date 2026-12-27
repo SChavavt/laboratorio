@@ -495,6 +495,23 @@ def test_survey_from_sent_orders_is_logged_without_opening_a_time(book, has_open
     assert len(book.all("002", TIEMPOS)) == (1 if has_open_time else 2)
 
 
+@pytest.mark.parametrize("stage, has_open_time", [
+    ("PAGO CONFECCIÓN", True), (app.PAUSED_STATUS, True), ("PAGO CONFECCIÓN", False)])
+def test_cancelling_leaves_who_and_when_without_opening_a_time(book, stage, has_open_time):
+    kept = {"PAGO_COMPROBANTE": "pagos/002/r.pdf", "PUEDE_AVANZAR": "Sí", "ARCHIVOS_ESTEFANO_URL": "estefano/002/p.stl"}
+    book.rows[ESTATUS][3][2] = stage
+    book.rows[TIEMPOS][2] = log(2, "002", stage, COMENTARIOS_CAMBIO="Antes", **kept,
+                                **({} if has_open_time else {"FECHA_FIN": "2026-12-23"}))
+    assert advance(book, "002", "CANCELO", comment="El doctor ya no lo quiere.")
+    records = book.all("002", TIEMPOS)
+    assert len(records) == (1 if has_open_time else 2) and not open_stages(book, "002")
+    assert all(text in records[-1]["COMENTARIOS_CAMBIO"] for text in (
+        f"{stage} → CANCELO", "El doctor ya no lo quiere.", "Registró Jime, 2026-12-24 10:00:00"))
+    assert records[0]["COMENTARIOS_CAMBIO"].startswith("Antes") and all(
+        records[0][column] == value for column, value in kept.items())
+    assert advance(book, "002", "ORDEN RECIBIDA") and open_stages(book, "002") == ["ORDEN RECIBIDA"]
+
+
 def test_time_log_writes_only_the_open_row_of_the_order(book):
     assert app.update_active_tiempo_row("002", {"PAGO_ESTADO": "Aprobado"})
     book.calls.clear()
@@ -642,6 +659,24 @@ def test_new_order_that_fails_saves_nothing_and_says_why(book, new_order, where)
     assert google_access.QUOTA_TEXT in at.error[0].value and "APIError" not in at.error[0].value
     assert not at.success and not any(folio.startswith("24122026") for folio in patients(book))
     assert not book.count("append")
+
+
+def test_without_the_time_log_nothing_is_written_and_the_tab_is_named(book, new_order, monkeypatch):
+    """Ni la etapa ni un pedido nuevo."""
+    original = pd.DataFrame([book.find("001")])
+    before, tabs = [list(row) for row in book.rows[ESTATUS]], app.get_worksheet
+
+    def without_log(name):
+        if name == TIEMPOS:
+            raise gspread.WorksheetNotFound(name)
+        return tabs(name)
+
+    monkeypatch.setattr(app, "get_worksheet", without_log)
+    assert "«TIEMPOS_APARATOS»" in new_order().error[0].value
+    monkeypatch.setattr(app.st, "session_state", {})
+    saved, [error] = app.save_workbench_changes(original, original.assign(STATUS="EN PLANEACIÓN"), "Jime")
+    assert not saved and "«TIEMPOS_APARATOS»" in error
+    assert book.rows[ESTATUS] == before and not book.count("write", "append")
 
 
 def test_new_order_without_its_time_says_so(book, new_order):
@@ -847,8 +882,34 @@ def test_one_rejected_order_does_not_stop_the_others(book, save, change):
     book.plan["write", ESTATUS] = [someone_cancels]
     saved, errors = save(book, _001=change, _002=change, _003=change)
     assert saved == ["001", "003"]
-    assert len(errors) == 1 and errors[0].startswith("002: ") and "Otro usuario cambió STATUS" in errors[0]
+    assert len(errors) == 1 and errors[0].startswith("002: Otro usuario cambió STATUS" if save is pause_batch
+                                                     else "002 no se guardó: otro usuario cambió STATUS. Capturaste ")
     assert book.find("002")["STATUS"] == "CANCELO" and book.find("002")["NOMBRE DOCTOR"] == "Doctor"
+
+
+@pytest.mark.parametrize("what, why", [
+    ("cambió", "otro usuario cambió STATUS"), ("borró", "el folio desapareció o está duplicado en la hoja"),
+    ("cambió al escribir", "otro usuario lo cambió, lo movió o lo borró mientras se guardaba")])
+def test_order_rejected_halfway_gets_the_same_notice_as_before_starting(book, what, why):
+    """La tabla se vuelve a leer: hay que decir que no se guardó y qué se había capturado."""
+    def someone(rows):
+        if what == "borró":
+            rows.pop(3)
+        else:
+            rows[3][2] = "CANCELO"
+        if what == "cambió al escribir":
+            raise api_error(429)
+
+    book.plan["write", ESTATUS] = [None, someone] if what == "cambió al escribir" else [someone]
+    original = pd.DataFrame([book.find(folio) for folio in ("001", "002", "003")])
+    edited = original.assign(STATUS="EN PLANEACIÓN")
+    edited.loc[1, "NOMBRE DOCTOR"] = "$Mía"
+    saved, errors = app.save_workbench_changes(original, edited, "Jime")
+    assert saved == ["001", "003"] and len(errors) == 1
+    assert errors[0].startswith(f"002 no se guardó: {why}. Capturaste ")
+    assert "STATUS: «EN PLANEACIÓN»" in errors[0] and "NOMBRE DOCTOR: «\\$Mía»" in errors[0]
+    assert errors[0].endswith("vuelve a capturarlo.") and "Actualizar datos" not in errors[0]
+    assert all((row["STATUS"], row["NOMBRE DOCTOR"]) == ("CANCELO", "Doctor") for row in book.all("002"))
 
 
 @pytest.mark.parametrize("save, change", [(save_batch, STAGE), (save_batch, DOCTOR), (pause_batch, STAGE)])
@@ -886,7 +947,8 @@ def test_order_changed_while_waiting_for_the_quota_is_not_overwritten(book, monk
     monkeypatch.setattr(google_access.time, "sleep", wait)
     book.plan["write", ESTATUS] = [None, *[api_error(429)] * 4]
     saved, errors = save_batch(book, _001=STAGE, _002=STAGE, _003=STAGE)
-    assert saved == ["001", "003"] and "Otro usuario cambió STATUS" in errors[0] and len(errors) == 1
+    assert saved == ["001", "003"] and len(errors) == 1
+    assert "002 no se guardó: otro usuario cambió STATUS. Capturaste STATUS: «EN PLANEACIÓN»" in errors[0]
     assert book.find("002")["STATUS"] == "CANCELO" and open_stages(book, "002") == ["REVISIÓN DE ARCHIVOS"]
 
 
@@ -935,13 +997,40 @@ def test_stage_without_its_time_is_explained_in_the_batch(book):
     assert "No se intentó guardar: 002" in errors[1] and book.find("002")["STATUS"] == "REVISIÓN DE ARCHIVOS"
 
 
-def test_conflict_found_first_refuses_the_batch_with_a_possible_action(book):
+def test_batch_without_any_good_order_keeps_the_table_with_a_possible_action(book):
     original = pd.DataFrame([book.find("001"), book.find("002")])
     edited = original.assign(STATUS="EN PLANEACIÓN")
-    book.rows[ESTATUS][3][2] = "CANCELO"
+    book.rows[ESTATUS][2][2] = book.rows[ESTATUS][3][2] = "CANCELO"
+    app.st.session_state["workbench_snapshot"] = "tabla"
     saved, errors = app.save_workbench_changes(original, edited, "Jime")
-    assert not saved and not book.count("write")
-    assert "otro usuario cambió STATUS" in errors[0] and "Descartar cambios" in errors[0]
+    assert not saved and not book.count("write") and app.st.session_state["workbench_snapshot"] == "tabla"
+    assert len(errors) == 2 and all("otro usuario cambió STATUS" in error and "Descartar cambios" in error
+                                    for error in errors)
+
+
+@pytest.mark.parametrize("reactivate", [False, True])
+def test_order_with_its_own_problem_is_rejected_and_the_others_are_saved(book, reactivate):
+    """El problema ya estaba antes de empezar; lo capturado en él sale de la tabla y hay que decir qué era."""
+    stage = "EN PLANEACIÓN"
+    if reactivate:
+        for row in book.rows[ESTATUS][2:]:
+            row[2] = "ENVIADO"
+    original = pd.DataFrame([book.find(folio) for folio in ("001", "002", "003", "004")])
+    edited = original.assign(STATUS=stage)
+    if not reactivate:
+        edited.loc[1, "NOMBRE DOCTOR"], edited.loc[2, "FECHA DE RECEPCIÓN"] = "$Mía", "mañana"
+    book.rows[ESTATUS][3][2] = "CANCELO"
+    if reactivate:
+        book.rows[ESTATUS].pop(4)
+    saved, errors = app.save_workbench_changes(original, edited, "Jime", reactivate=reactivate)
+    assert saved == ["001", "004"] and [error[:18] for error in errors] == ["002 no se guardó: ", "003 no se guardó: "]
+    assert "otro usuario cambió STATUS" in errors[0] and "STATUS: «EN PLANEACIÓN»" in errors[0]
+    assert ("folio desapareció" if reactivate else "fecha no reconocida") in errors[1]
+    assert reactivate or ("NOMBRE DOCTOR: «\\$Mía»" in errors[0] and "«mañana»" in errors[1])
+    # La tabla se volvió a leer: ya no hay nada que descartar.
+    assert all("vuelve a capturarlo" in error and "Descartar" not in error for error in errors)
+    assert [book.find(folio)["STATUS"] for folio in ("001", "002", "004")] == [stage, "CANCELO", stage]
+    assert open_stages(book, "002") == ["REVISIÓN DE ARCHIVOS"] and open_stages(book, "001") == [stage]
 
 
 def test_moved_row_is_told_after_a_batch(book):
@@ -1021,6 +1110,30 @@ def page(book, monkeypatch):
                                        default_timeout=20).run()
 
 
+@pytest.mark.parametrize("label, works", [
+    ("📋 Seguimiento", False), (app.case_search.TAB_LABEL, True), (app.APP_TAB_OPTIONS["estefano"], True)])
+def test_without_the_time_log_only_the_tabs_that_use_it_stop(book, page, monkeypatch, label, works):
+    app.ensure_tiempos_headers.clear()
+    tabs = app.get_worksheet
+
+    def without_log(name):
+        if name == TIEMPOS:
+            raise gspread.WorksheetNotFound(name)
+        return tabs(name)
+
+    monkeypatch.setattr(app, "get_worksheet", without_log)
+    monkeypatch.setattr(app, "render_estefano_forms_review", lambda _: app.st.markdown("respuestas"))
+    at = AppTest.from_string(f"import sys\nsys.path.insert(0, {ROOT!r})\nimport lab_pg as app\n"
+                             "app.render_workbench_tabs('Jime')", default_timeout=20)
+    at.session_state["lab_primary_tabs_Jime"] = label
+    at.run()
+    if label == app.case_search.TAB_LABEL:
+        at.text_input[0].set_value("Paciente 002").run()
+    shown = [item.value for item in [*at.caption, *at.markdown]]
+    assert not at.exception and ("1 caso(s) encontrado(s)" in shown or "respuestas" in shown) is works
+    assert any("«TIEMPOS_APARATOS»" in item.value for item in at.error) is not works
+
+
 def test_table_reads_each_sheet_once_and_a_save_does_not_reload_the_processes(book, page, monkeypatch):
     monkeypatch.setattr(app, "forget_worksheets", lambda: None)  # Aquí las pestañas no salen de la caché.
     at = page()
@@ -1040,6 +1153,20 @@ def test_table_names_the_missing_title_instead_of_looking_empty(book, page, colu
     assert not at.exception
     assert any(column in error.value and "título" in error.value for error in at.error)
     assert not any("No hay pedidos activos" in info.value for info in at.info)
+
+
+@pytest.mark.parametrize("notice", ["workbench_feedback", "workbench_sent_feedback"])
+def test_what_was_not_saved_stays_on_screen_until_the_table_is_read_again(book, page, monkeypatch, notice):
+    """También con un filtro que ya no muestra ningún pedido: el guardado pudo cambiarles la etapa a todos."""
+    monkeypatch.setattr(app, "forget_worksheets", lambda: None)  # Aquí las pestañas no salen de la caché.
+    at = page()
+    at.session_state[notice] = (["001"], ["002 no se guardó"])
+    next(field for field in at.text_input if field.key == "workbench_search").set_value("ninguno")
+    for _ in range(2):
+        at.run()
+        assert not at.exception and [error.value for error in at.error] == ["002 no se guardó"]
+    next(button for button in at.button if button.label == "Actualizar datos").click().run()
+    assert not at.exception and not at.error
 
 
 @pytest.mark.parametrize("column", [ID, "STATUS"])

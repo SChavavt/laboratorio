@@ -85,7 +85,8 @@ valida este permiso antes de escribir, además de bloquear los controles.
    cambios manuales se distinguen en la bitácora. La ficha se bloquea mientras
    haya cambios pendientes en las tablas de Enviados y Pausados.
    Admin, Jime y Lesly conservan acceso a todas las áreas y su excepción de pagos;
-   Vero conserva sus permisos limitados a sus propias transiciones. Reactivar
+   Vero conserva sus permisos limitados a sus propias transiciones; el botón de su
+   pestaña sólo avanza, y para pausar se usa la tabla o la ficha. Reactivar
    pedidos pausados o enviados sigue siendo una acción del histórico. Las fechas
    editables abren calendario y, cuando corresponde, hora; **Ahora** registra
    el momento de Ciudad de México y los valores antiguos se conservan al cancelar.
@@ -314,6 +315,16 @@ oscuro sobre morado claro para que su estado siga siendo legible.
 | Rojo | Plazo agotado o alerta especial de pago atrasada |
 | Gris | Sin inicio, sin plazo válido, esperando al doctor, folio duplicado o registro de tiempo inconsistente |
 
+Si falta el inicio de la etapa o los registros de tiempo se contradicen, la ficha
+ofrece a Admin, Jime, Lesly y Vero **Historial y opciones avanzadas › Iniciar
+conteo de esta etapa desde ahora**. No cambia `STATUS`: cierra los tiempos abiertos
+de ese pedido y abre uno nuevo, que queda en el historial con quién y cuándo; no
+recupera el tiempo anterior. Comprueba antes que el pedido siga en esa etapa y que
+nadie lo haya iniciado ya, y conserva la autorización y el comprobante capturados
+en el registro abierto de esa etapa de pago. No aparece con un folio repetido, con
+cambios sin guardar ni en etapas que no se miden (esperas del doctor o sin tiempo
+configurado, salvo las de pago, que necesitan su registro para capturarlo).
+
 El detalle muestra el motivo del color. Se conservan las alertas especiales de
 pagos para Tiger, Leone y Distalizador; se muestra la más urgente entre la alerta
 de etapa y la alerta especial, salvo mientras se espera al doctor
@@ -421,16 +432,28 @@ la próxima fecha y la entrega estimada junto al semáforo.
 - Los pagos y la impresión se capturan con sus acciones, no editando sus fechas
   directamente en la cuadrícula. Se conservan autorización de anticipo,
   comprobantes, fechas automáticas, archivos S3 y bitácora de transiciones.
+  Agregar sólo el comprobante a un pago ya registrado cuenta como última edición
+  del pedido, pero conserva la fecha del primer guardado, quién lo validó y la
+  autorización del anticipo; la fecha cambia cuando cambia el pago (de anticipo a
+  total o al autorizarlo). Lo que se
+  autorizó en otra etapa no aparece marcado en ésta. Si el comprobante o la
+  autorización cambian mientras el panel está abierto, no se guarda: el panel lo
+  dice, enseña cómo quedó y conserva lo capturado para volver a guardar. Un pago
+  y un **Iniciar conteo** del mismo pedido se esperan uno al otro. Si falta el
+  tiempo de la etapa no se puede guardar el pago; el panel lo dice y manda a
+  **Iniciar conteo**.
   Pago, planeación, impresión y la pestaña de Vero sólo guardan si el pedido
   sigue en la etapa que se ve (el pago, también con el mismo `PAGO`); si alguien
   lo cambió, no se guarda ni se sube nada y se pide **Actualizar datos**.
 - Si la página se reconecta y el servidor ya no tiene el archivo elegido, el
   guardado se detiene y pide quitarlo y volver a elegirlo.
 - Se vuelven a leer los datos antes de guardar y se actualizan sólo las celdas
-  modificadas, identificadas por folio. Un conflicto encontrado antes de empezar
-  rechaza todo el lote y los cambios siguen en la tabla: pulsa **Descartar
-  cambios**, revisa el pedido y vuelve a capturarlo. Si otra persona cambia un
-  pedido cuando el lote ya empezó, sólo ese se rechaza y los demás se guardan.
+  modificadas, identificadas por folio. En un lote, un pedido que otra persona
+  cambió (antes de guardar o mientras se guarda) o que tiene un dato que no se
+  acepta no se guarda, y los demás sí. La tabla se vuelve a leer: el aviso dice cuál
+  pedido faltó, por qué y qué se había capturado, para revisarlo y capturarlo otra
+  vez. Si ninguno se puede guardar, los cambios siguen en la tabla: pulsa
+  **Descartar cambios**, revisa el pedido y vuelve a capturarlo.
 - Un pedido sólo avanza desde la etapa que se ve en pantalla. Con una pantalla
   vieja se avisa qué columna cambió, en vez de regresar la etapa.
 - Una fecha, un aparato, una lista o un comentario ya elegidos cuentan aunque se
@@ -448,13 +471,15 @@ la próxima fecha y la entrega estimada junto al semáforo.
   otros guardan.
 - `TIEMPOS_APARATOS` se lee antes de cambiar la etapa. Si no se puede leer, o le
   falta (o está repetido) el título del folio, `STATUS`, inicio o fin, no se guarda
-  nada y se dice cuál título corregir. Si alguien le cambió el nombre a la pestaña,
-  la app lo dice en vez de crear otra vacía. Al cambiar de etapa se cierran todos los tiempos abiertos
-  de ese pedido. `ENVÍO DE ENCUESTA` no abre otro tiempo: queda anotado con quién
-  y cuándo en el registro que se cierra.
+  nada y se dice cuál título corregir. Si alguien borró la pestaña o le cambió el
+  nombre, la app lo dice, no guarda etapas ni pedidos nuevos y no crea otra vacía;
+  Buscar casos y Recibidos de Forms siguen abriendo, porque no la usan.
+  Al cambiar de etapa se cierran todos los tiempos abiertos de ese pedido. `ENVÍO DE
+  ENCUESTA` y `CANCELO` no abren otro tiempo: quedan anotados con quién y cuándo en el
+  registro que se cierra (o en uno ya cerrado, si el pedido no tenía ninguno abierto).
 - Sheets no ofrece una transacción entre las dos hojas. Si después de guardar la
   etapa falla su registro de tiempo, la app lo dice: no captures otra vez la
-  etapa, el tiempo vuelve a contarse en la siguiente.
+  etapa, el tiempo vuelve a contarse en la siguiente o con **Iniciar conteo** en la ficha.
 - Mientras guarda, la página se bloquea y dice «Guardando… Espera a que termine»:
   lo que se escribiera en ese momento se perdería al redibujar la tabla.
 - Recargar o cambiar de vista no corta un guardado que ya empezó; una página recién

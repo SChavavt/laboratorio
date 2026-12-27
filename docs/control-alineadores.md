@@ -71,8 +71,10 @@ Los detalles de persistencia y el alcance de los guardados se describen en
 
 - `ALINEADORES (nuevo)` contiene los pedidos.
 - `PROCESOS POR PRODUCTO` es la fuente de verdad para etapas y plazos.
-- `TIEMPOS_ALINEADORES` registra cada cambio y se crea al primer arranque si
-  todavía no existe.
+- `TIEMPOS_ALINEADORES` registra cada cambio. La app no crea las pestañas de
+  tiempos: si falta una, dice cuál y no guarda etapas ni órdenes nuevas. Primero
+  revisa si alguien la renombró; si de verdad se borró, crea una hoja en blanco
+  con ese nombre y la app le pone los títulos.
 - Las pausas opcionales son `BORRADOR TITAN`, `SOLICITUD DE CAMBIOS`,
   `IMPRESIÓN EN PAUSA`, `FALTA DE PAGO DE PLANEACIÓN` y
   `FALTA DE PAGO DE IMPRESIÓN`. Sólo se ofrecen cuando están incluidas en
@@ -202,9 +204,14 @@ activa de Seguimiento.
 - **Prioridad por antigüedad:** los 10 pedidos activos más antiguos (`#1` … `#10`,
   la misma marca aparece en su tarjeta).
 - **Antigüedad:** días hábiles (lunes a viernes) desde `FECHA DE RECEPCIÓN`; si la
-  celda está vacía se usa el primer registro del pedido en la bitácora.
+  celda está vacía se usa el primer registro del pedido en la bitácora. En toda la
+  app, una fecha sin año («29 diciembre») es de este año, o del pasado si para
+  llegar a ella faltarían más de 60 días. Con el año junto al mes («29 diciembre
+  2026») se lee tal cual: así no hay duda.
 - Se actualiza solo cada 60 s (las lecturas de Sheets se comparten 30 s entre
   todas las sesiones, y todas sus hojas se piden en una sola lectura). Si Sheets falla, conserva la última lectura y lo avisa.
+  Si falta la bitácora de una hoja, dice cuál arriba del tablero y sigue mostrando las
+  demás, también en modo pantalla.
   **Actualizar** fuerza una lectura nueva. El selector permite ver ambas hojas o
   una sola.
 - **Modo pantalla** oculta menús, encabezado y pestañas, pinta el tablero a
@@ -244,7 +251,11 @@ nueva a un formulario que puede abrir: Admin, Jime, Lesly, Juan y Paula los 5
   su propio caché de 55 s que no se vacía al guardar). Cada respuesta nueva sale
   en un aviso flotante que se desvanece solo y en el botón **🔔 N respuestas
   nuevas de Forms** debajo del encabezado. La pestaña del navegador muestra
-  `(N)` para notarlo aunque la app esté en segundo plano.
+  `(N)` para notarlo aunque la app esté en segundo plano. El aviso flotante sale
+  abajo a la derecha (en el celular, arriba, sobre el título) para no tapar
+  **CAMBIAR VISTA** ni las pestañas: dice cuántas llegaron y nombra las tres
+  más nuevas, un renglón cada una. En una ventana baja puede tapar unos segundos
+  Actualizar datos; los clics lo atraviesan.
 - La campana es un extra: espera 10 s como máximo y no reintenta. Si Google no
   contesta, nadie vuelve a preguntar en 50 s y se conserva la última lectura.
 - **Ver** abre la vista, la pestaña 📥 Recibidos de Forms, la subpestaña del
@@ -288,9 +299,9 @@ python -m pytest -q tests/test_workbench.py tests/test_alineadores_pg.py tests/t
   El producto AERIS puede seguir usándose en Polanco: las órdenes de cada hoja
   son independientes y no se copian ni se sincronizan automáticamente.
 - Los procesos de las tres pestañas provienen de `PROCESOS POR PRODUCTO`. Los tiempos
-  de Polanco se registran en `TIEMPOS_POLANCO`, creada automáticamente al entrar
-  por primera vez. No necesita secrets nuevos ni mezcla órdenes con igual folio.
-- AERIS tiene su propia bitácora `TIEMPOS_AERIS`, creada automáticamente al entrar.
+  de Polanco se registran en `TIEMPOS_POLANCO`. No necesita secrets nuevos ni
+  mezcla órdenes con igual folio.
+- AERIS tiene su propia bitácora `TIEMPOS_AERIS`.
   Su flujo empieza en `LISTO STLs PARA IMPRESIÓN`, continúa por
   `EN IMPRESIÓN Y CONFECCIÓN` y `LISTO P/ENVÍO`, y termina en `ENVIADO`.
   `IMPRESIÓN EN PAUSA` y `CANCELADO` conservan su tratamiento opcional.
@@ -346,8 +357,10 @@ python -m pytest -q tests/test_workbench.py tests/test_alineadores_pg.py tests/t
 - La bitácora se lee antes de cambiar una etapa. Si alguien quitó o cambió el
   título de una de sus columnas obligatorias (ORDEN, STATUS, inicio o fin), o lo
   repitió, la app dice cuál y no cambia la etapa; los demás campos sí se pueden
-  guardar. Si alguien le cambió el nombre a la pestaña de tiempos, la app lo dice en
-  vez de crear otra vacía.
+  guardar. Si alguien borró la pestaña de tiempos o le cambió el nombre, la app dice
+  cuál falta y no crea otra vacía. No guarda órdenes nuevas ni la etapa, y tampoco lo
+  que seguía en el lote de esa hoja, que nombra; en Seguimiento General las otras
+  hojas sí se guardan.
 - Mientras guarda, la página se bloquea y dice «Guardando… Espera a que termine».
 - No muevas, insertes ni borres columnas en Google Sheets mientras otros guardan: la
   app reconoce los renglones movidos por su número de orden, pero no las columnas.
@@ -436,7 +449,12 @@ Usa el mismo registro que ARTTD JIMENA en app_v, para que almacén las vea igual
     texto.
   - Si los datos son de otro destinatario que el ya escrito, se reemplaza toda la
     dirección para no mezclar dos clientes; si son del mismo, sólo se completan los
-    campos que vienen. Debajo de los botones se ve qué se llenó y qué falta.
+    campos que vienen. Si trae otra calle u otro C.P., los datos del lugar que no
+    vienen (interior, municipio, referencias…) se conservan y un aviso dice cuáles
+    quedaron de la dirección anterior; sigue ahí, aunque se vuelva a llenar, hasta que
+    se cambien o los traiga otra lectura. La misma calle escrita de otra forma («C.» o
+    «Calle», «N°» o «No.», el interior en el mismo renglón) no avisa. Debajo de los
+    botones se ve qué se llenó y qué falta.
   - El OCR usa `tesseract` en el servidor (`packages.txt`); la lectura de PDFs,
     `pdfplumber`. Nada se manda a servicios externos.
 - **📦 Guías cargadas**: sólo solicitudes de guía (`Tipo_Envio = 📋 Solicitudes de
@@ -444,9 +462,17 @@ Usa el mismo registro que ARTTD JIMENA en app_v, para que almacén las vea igual
   último mes, en `data_pedidos` (En curso) y `datos_pedidos` (Histórico). Tiene
   filtros por quién solicitó, últimos 7 días, fecha o rango, y el botón para
   abrir la guía. Si almacén subió varias, el botón abre la última y **Ver todas
-  las guías** las muestra una por una. Las solicitudes con el mismo folio,
-  destinatario y día se distinguen por la hora.
+  las guías** las muestra una por una. El enlace dura 12 h; si la página lleva más
+  tiempo abierta, hay que recargarla. Las solicitudes con el mismo folio,
+  destinatario y día se distinguen por la hora. Las que todavía no tienen guía
+  quedan arriba, en **⏳ En espera de guía**; las canceladas se ven al final de esa
+  lista con su estado, pero no cuentan como pendientes.
 - Las listas se releen cada 60 s, al registrar (sólo `data_pedidos`) y con
   **🔄 Actualizar guías** (las dos hojas).
 - Arriba de las pestañas aparece el aviso de solicitudes con guía cargada en las
-  últimas 12 h para `ARTTDJIM01`.
+  últimas 12 h para `ARTTDJIM01`. Se cuentan desde `Fecha_Completado`; si está
+  vacía, no se entiende o sólo trae la hora, desde `Hora_Registro`. Los filtros y el
+  orden de la lista siguen siendo por la fecha en que se solicitó; sólo **Mostrar
+  últimos 7 días** incluye además las que cuenta el aviso, para que se encuentren
+  aunque se hayan pedido antes. Las pedidas hace más de un mes no se listan ni se
+  avisan.

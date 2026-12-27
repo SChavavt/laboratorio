@@ -209,9 +209,10 @@ from test_board import NOW, sources
 from libro_falso import api_error
 from test_alineadores_pg import PROCESS_VALUES
 
-def read_sources(source_filter):
+def read_sources(source_filter, missing):
     if st.session_state.get("fail"):
         raise st.session_state["fail"]
+    missing.update(st.session_state.get("missing", {{}}))
     return [item for item in sources() if source_filter in (app.BOARD_ALL_SOURCES, item[0])]
 
 with patch.object(app, "ensure_times_headers", lambda: None), \\
@@ -265,6 +266,19 @@ def test_board_keeps_last_reading_when_sheets_fail():
     html = board_html(at)
     assert "límite temporal de lecturas" in html
     assert "se muestra la lectura de las 12:00:00" in html
+
+
+def test_board_names_the_sheet_it_does_not_show_also_when_sheets_fail_afterwards():
+    at = board_app()
+    at.query_params[app.BOARD_SCREEN_PARAM] = "1"
+    at.session_state["missing"] = {"AERIS": "AERIS: falta su bitácora."}
+    at.run()
+    assert not at.exception and not at.warning
+    html = board_html(at)
+    assert "⚠️ AERIS: falta su bitácora.<" in html and "Alineadores + Polanco ·" in html and "AERIS 0" not in html
+    at.session_state["fail"] = api_error(503)
+    at.run()
+    assert "Google Sheets no contestó; se muestra" in board_html(at) and "AERIS: falta su bitácora." in board_html(at)
 
 
 def test_board_without_a_previous_reading_says_why_and_recovers_by_itself():

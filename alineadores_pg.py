@@ -40,15 +40,15 @@ import case_invoices
 import case_search
 from user_permissions import (APP_USERS, VIEW_AND_CREATE_USERS, can_change_status, can_create_orders,
                               can_edit_orders, status_only)
-from grid_interactions import (forget_saved_tables, forget_tables, held, pressed_with_last_cell, quoted,
-                               response_frame)
+from grid_interactions import (forget_saved_tables, forget_tables, held, nothing_left, pressed_with_last_cell,
+                               quoted, response_frame)
 import dropdown_fields
 from google_access import (REQUEST_TIMEOUT, RowChanged, TabMissing, UnconfirmedWrite, confirmed_request, forget_tabs,
                            google_error_kind, google_error_text, is_google_sheets_rate_limit_error, limit_client,
-                           literal_text, open_workbook, run_gsheets_request, write_row)
+                           literal_text, missing_tab, open_workbook, run_gsheets_request, write_row)
 from page_errors import show_load_error
 from save_guard import one_press, uninterrupted, wait_out_quota
-from text_cache import clean_column, normalize_key
+from text_cache import clean_column, date_without_year, normalize_key
 from order_identifiers import identifier_resolver
 from copy import deepcopy
 from google.auth.transport.requests import AuthorizedSession
@@ -779,13 +779,13 @@ def parse_simple_date(value: Any) -> date | None:
         return None
     normalized = normalize_text(text).replace("/", "-")
     parts = normalized.split()
-    if len(parts) >= 2 and parts[0].isdigit() and parts[1] in SPANISH_MONTHS:
-        year = app_today().year
-        if len(parts) >= 3 and parts[2].isdigit():
-            year = int(parts[2])
+    if len(parts) >= 2 and parts[0].isdecimal() and parts[1] in SPANISH_MONTHS:
+        day, month = int(parts[0]), SPANISH_MONTHS[parts[1]]
         try:
-            return date(year, SPANISH_MONTHS[parts[1]], int(parts[0]))
-        except ValueError:
+            if len(parts) >= 3 and parts[2].isdecimal():
+                return date(int(parts[2]), month, day)
+            return date_without_year(day, month, app_today())
+        except (ValueError, OverflowError):
             return None
     parsed = parse_datetime_text(text)
     return None if pd.isna(parsed) else parsed.date()
@@ -1134,20 +1134,9 @@ def get_spreadsheet_by_id(sheet_id: str):
 
 @st.cache_resource
 def get_worksheet(sheet_name: str):
+    """Abre una pestaña y no la crea si falta: otra vacía ocuparía su nombre y separaría los tiempos."""
     spreadsheet = get_spreadsheet()
-    try:
-        return run_gsheets_request(lambda: spreadsheet.worksheet(sheet_name))
-    except gspread.WorksheetNotFound as exc:
-        # Si ya existía, la renombraron: otra vacía ocuparía su nombre y separaría los tiempos.
-        if sheet_name not in ORDER_TIME_SHEETS.values() or isinstance(exc, TabMissing):
-            raise
-        return run_gsheets_request(
-            lambda: spreadsheet.add_worksheet(
-                title=sheet_name,
-                rows="2000",
-                cols=str(len(TIMES_HEADERS)),
-            )
-        )
+    return run_gsheets_request(lambda: spreadsheet.worksheet(sheet_name))
 
 
 # Hoja del seguimiento que se dibuja o se guarda. Viaja con el hilo del guardado: si la
@@ -1268,25 +1257,31 @@ def read_tab_values(sheet_name: str) -> list[list[str]]:
         return run_gsheets_request(lambda: get_worksheet(sheet_name).get_all_values())
     if together["values"] is None:
         together["values"] = _read_tabs(together["names"])
-    if sheet_name not in together["values"]:
-        raise gspread.WorksheetNotFound(sheet_name)
-    return together["values"][sheet_name]
+    if isinstance(values := together["values"][sheet_name], gspread.WorksheetNotFound):
+        raise values
+    return values
 
 
-def _read_tabs(sheet_names: list[str]) -> dict[str, list[list[str]]]:
-    """Valores de varias pestañas en una lectura; las que no existen no vienen."""
-    ranges = {}
+def _read_tabs(sheet_names: list[str]) -> dict[str, list[list[str]] | gspread.WorksheetNotFound]:
+    """Valores de varias pestañas en una lectura; de la que falta viene su error, para quien la pida."""
+    ranges, missing = {}, {}
     for name in sheet_names:
         try:
             ranges[name] = absolute_range_name(get_worksheet(name).title)
-        except TabMissing:  # Existía y la renombraron: decirlo, no contar cero.
-            raise
-        except gspread.WorksheetNotFound:
-            continue
-    if not ranges:
-        return {}
-    answer = run_gsheets_request(lambda: get_spreadsheet().values_batch_get(list(ranges.values())))
-    return {name: fill_gaps(item.get("values", [])) for name, item in zip(ranges, answer["valueRanges"])}
+        except gspread.WorksheetNotFound as exc:
+            missing[name] = exc
+    while ranges:
+        try:
+            answer = run_gsheets_request(lambda: get_spreadsheet().values_batch_get(list(ranges.values())))
+        except gspread.exceptions.APIError as exc:
+            if (gone := missing_tab(exc)) not in ranges:
+                raise
+            missing[gone] = TabMissing(gone)  # La quitaron con la app abierta: se leen las demás.
+            del ranges[gone]
+        else:
+            return missing | {name: fill_gaps(item.get("values", []))
+                              for name, item in zip(ranges, answer["valueRanges"])}
+    return missing
 
 
 @st.cache_data(ttl=30)
@@ -3137,8 +3132,9 @@ def save_workbench_changes(
 
     El conflicto de un pedido no detiene a los demás; una falla de Google sí, y
     se nombran los que no se intentaron. En ``outcome`` quedan ``stopped`` (falló
-    Google), ``untouched`` (y fue antes de escribir: la tabla no se limpia) y
-    ``conflicts`` (folios que cambió otra persona). El resultado queda
+    Google), ``log_missing`` (sólo falta la bitácora de esta hoja), ``untouched`` (fue
+    antes de escribir: la tabla no se limpia) y ``conflicts`` (folios que cambió otra
+    persona). El resultado queda
     también como aviso pendiente: si la persona cambió de vista a medio guardado,
     lo ve al volver a la tabla.
     """
@@ -3220,7 +3216,8 @@ def _save_workbench_changes(
                     log_values = wait_out_quota(read_times_log)
                 except Exception as exc:
                     log_problem = save_error_text(exc)
-                    outcome["stopped"] = bool(google_error_kind(exc))
+                    kind = google_error_kind(exc)
+                    outcome.update(stopped=bool(kind), log_missing=kind == "tab")
             if log_problem:
                 errors.append(f"{identifier}: {log_problem}")
                 if outcome["stopped"]:
@@ -3844,7 +3841,11 @@ def render_new_order(current_user: str, snapshot: dict[str, Any], *, blocked: bo
         try:
             save_new_order(row, current_user, definitions, version, catalog=catalog)
         except Exception as exc:
-            if google_error_kind(exc):
+            kind = google_error_kind(exc)
+            # Las pestañas se abren antes de escribir; de un intento anterior sin respuesta no se sabe.
+            if kind == "tab" and not st.session_state.get(tracking_key("aligners_unconfirmed_order")):
+                st.error(f"No se guardó la orden. {exc}")
+            elif kind:
                 st.error(f"No se pudo confirmar el guardado: {exc}")
             else:  # Falta un dato o no es válido: no se intentó guardar.
                 st.error(str(exc))
@@ -4707,7 +4708,8 @@ def render_workbench(current_user: str) -> None:
             refresh_general_sources([{"sheet": current_order_sheet()}])
             rerun_active_tab()
 
-    notices = take_feedback(stored_pending)
+    with st.container():  # Fijo: al aparecer o quitarse, los avisos no vuelven a montar lo escrito en Nueva orden.
+        notices = take_feedback(stored_pending)
     if status_only_here(current_user):
         st.caption(STATUS_ONLY_CAPTION)
     elif not can_edit_orders(current_user):
@@ -4912,7 +4914,8 @@ def render_active_orders(
         key=tracking_key("aligners_discard"),
         on_click=discard_active_changes,
     )
-    count_column.caption(f"{len(changes) + order_detail.pending_count(tracking_key('aligners'))} pedidos con cambios pendientes")
+    count_column.caption(f"{len(changes) + order_detail.pending_count(tracking_key('aligners'))} pedidos con cambios pendientes"
+                         + nothing_left(key, edited, changes), unsafe_allow_html=True)
 
     selected_ids = edited.loc[edited["SELECCIONAR"].eq(True), ID_COLUMN]
     st.session_state[tracking_key("aligners_selected_ids")] = selected_ids.tolist()
@@ -5551,7 +5554,7 @@ def _save_general_changes(batches: list[dict[str, Any]], current_user: str) -> l
     for _, sheet in GENERAL_ORIGINS:  # El aviso de un intento anterior ya no aplica.
         with order_sheet_scope(sheet):
             st.session_state.pop(tracking_key("aligners_feedback"), None)
-    stopped = False
+    stopped, written, untouched = False, False, []
     for batch in batches:
         source = batch["source"]
         with order_sheet_scope(source["sheet"]):
@@ -5564,15 +5567,24 @@ def _save_general_changes(batches: list[dict[str, Any]], current_user: str) -> l
                     batch["rows"], batch["baseline"], batch["edited"], current_user,
                     source["snapshot"]["definitions"], select_catalog=tracking_form_catalog(), outcome=outcome,
                 )
-                stopped = outcome.get("stopped", False)
+                # Si sólo falta la bitácora de esta hoja, las demás sí se pueden guardar.
+                log_missing = outcome.get("log_missing", False)
+                stopped = outcome.get("stopped", False) and not log_missing
                 if outcome.get("untouched"):
-                    if batch is batches[0]:
-                        origin = source["origin"].split(" ", 1)[1]  # st.error separa el emoji del principio.
-                        return [*(f"{origin} · {error}" for error in errors[:-1]), errors[-1]]
-                    # Lo de la hoja anterior sí quedó y la tabla se vuelve a crear: aquí hay que capturar otra vez.
-                    again = ", ".join(identifier for identifier, _ in batch["changes"])
-                    st.session_state[tracking_key("aligners_feedback")] = (
-                        [], [*errors[:-1], f"No se guardó: {again}. Vuelve a capturar esos cambios."], "")
+                    untouched.append((batch, errors))
+                    if not (written or log_missing):
+                        break
+                else:
+                    written = True
+    if untouched and not written:  # Nada llegó a ninguna hoja: la tabla se queda como está.
+        return [*(f"{batch['source']['origin'].split(' ', 1)[1]} · {error}"  # st.error separa el emoji del principio.
+                  for batch, errors in untouched for error in errors[:-1]), NOTHING_SAVED]
+    for batch, errors in untouched:
+        # Lo de otra hoja sí quedó y la tabla se vuelve a crear: aquí hay que capturar otra vez.
+        again = ", ".join(identifier for identifier, _ in batch["changes"])
+        with order_sheet_scope(batch["source"]["sheet"]):
+            st.session_state[tracking_key("aligners_feedback")] = (
+                [], [*errors[:-1], f"No se guardó: {again}. Vuelve a capturar esos cambios."], "")
     reset_general_grid()
     return []
 
@@ -5778,7 +5790,8 @@ def render_general_orders(current_user: str, sources: list[dict[str, Any]], stor
         args=(sources,),
     )
     drafts = sum(order_detail.pending_count(namespace) for namespace in namespaces)
-    count_column.caption(f"{change_count + drafts} pedidos con cambios pendientes")
+    count_column.caption(f"{change_count + drafts} pedidos con cambios pendientes"
+                         + nothing_left(key, edited, change_count), unsafe_allow_html=True)
 
     checked = edited.loc[edited["SELECCIONAR"].eq(True), GENERAL_ROW_KEY_COLUMN].astype(str).tolist()
     visible_keys = set(grid[GENERAL_ROW_KEY_COLUMN])
@@ -5833,14 +5846,15 @@ def render_general_workbench(current_user: str) -> None:
              "Desactívalo aquí para mostrarlas otra vez.",
     )
     sources, problems = load_general_sources(current_user)
-    notices = show_general_feedback(general_pending_count(sources))
-    notice = st.warning if sources else st.error
-    for problem in problems:
-        notice(problem)
-    if problems:
-        blocked = general_pending_count(sources) > 0
-        st.button("🔄 Reintentar", key=f"{GENERAL_KEY_PREFIX}retry", disabled=blocked, on_click=forget_failed_sheets,
-                  help="Primero guarda o descarta los cambios de la tabla." if blocked else None)
+    with st.container():  # Fijo: al aparecer o quitarse, los avisos no vuelven a montar lo escrito en Nueva orden.
+        notices = show_general_feedback(general_pending_count(sources))
+        notice = st.warning if sources else st.error
+        for problem in problems:
+            notice(problem)
+        if problems:
+            blocked = general_pending_count(sources) > 0
+            st.button("🔄 Reintentar", key=f"{GENERAL_KEY_PREFIX}retry", disabled=blocked, on_click=forget_failed_sheets,
+                      help="Primero guarda o descarta los cambios de la tabla." if blocked else None)
     if not sources:
         if notices:
             show_untouched_save(notices)
@@ -6125,12 +6139,18 @@ def board_view_model(
     screen: bool = False,
     cards_per_stage: int = BOARD_CARDS_PER_STAGE,
     priority_rows: int = BOARD_PRIORITY_ROWS,
+    missing: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Traduce la tabla del tablero al modelo que dibuja ``aligners_board``."""
+    """Traduce la tabla del tablero al modelo que dibuja ``aligners_board``.
+
+    Las hojas de ``missing`` ({nombre: aviso}) no se cuentan: saldrían en cero.
+    """
 
     signal_keys = {label: key for key, label in BOARD_SIGNALS}
     source_labels = [label for label, _, _ in BOARD_SOURCES]
-    shown_sources = source_labels if source_filter == BOARD_ALL_SOURCES else [source_filter]
+    missing = missing or {}
+    shown_sources = ([label for label in source_labels if label not in missing]
+                     if source_filter == BOARD_ALL_SOURCES else [source_filter])
     cards = [
         board_card(
             row,
@@ -6210,7 +6230,7 @@ def board_view_model(
         "clock": f"{now:%H:%M}",
         "date_label": f"{SPANISH_WEEKDAYS[now.weekday()]} {now.day} de {SPANISH_MONTH_NAMES[now.month - 1]}",
         "updated": f"{now:%H:%M:%S}",
-        "stale": "",
+        "stale": " ".join(missing.values()),
         "total": len(cards),
         "sources": [
             (label, sum(card["source"] == label for card in cards)) for label in shown_sources
@@ -6236,27 +6256,42 @@ def board_source_options() -> list[str]:
     return [BOARD_ALL_SOURCES, *(label for label, _, _ in BOARD_SOURCES)]
 
 
-def read_board_sources(source_filter: str) -> list[tuple[str, pd.DataFrame, pd.DataFrame]]:
-    """Lee cada hoja por nombre; no toca la hoja activa de Seguimiento."""
-    sources = []
+def read_board_sources(
+    source_filter: str, missing: dict[str, str] | None = None
+) -> list[tuple[str, pd.DataFrame, pd.DataFrame]]:
+    """Lee cada hoja por nombre; no toca la hoja activa de Seguimiento.
+
+    Una hoja sin su bitácora queda fuera y su aviso, en ``missing``: con cero
+    parecería vacía. Si ninguna tiene la suya, se lanza el error.
+    """
+    sources, problem = [], None
     for label, orders_sheet, times_sheet in BOARD_SOURCES:
         if source_filter not in (BOARD_ALL_SOURCES, label):
             continue
         try:
-            sources.append((label, read_orders_df(orders_sheet), read_times_df(times_sheet)))
+            orders = read_orders_df(orders_sheet)
         except TabMissing:
             raise
         except gspread.WorksheetNotFound:
             continue
+        try:
+            sources.append((label, orders, read_times_df(times_sheet)))
+        except gspread.WorksheetNotFound as exc:
+            problem = problem or exc
+            if missing is not None:
+                missing[label] = f"{label}: no se muestran sus pedidos. {google_error_text(exc)}"
+    if problem and not sources:
+        raise problem
     return sources
 
 
 def load_board_model(source_filter: str, *, screen: bool) -> dict[str, Any]:
     now = app_now()
     tabs = [name for label, *sheets in BOARD_SOURCES if source_filter in (BOARD_ALL_SOURCES, label) for name in sheets]
+    missing: dict[str, str] = {}
     with read_tabs_together([SHEET_PROCESSES, *tabs]):
         definitions = read_process_definitions()
-        sources = read_board_sources(source_filter)
+        sources = read_board_sources(source_filter, missing)
     return board_view_model(
         build_board_table(sources, definitions, now=now),
         definitions,
@@ -6265,6 +6300,7 @@ def load_board_model(source_filter: str, *, screen: bool) -> dict[str, Any]:
         source_filter=source_filter,
         screen=screen,
         cards_per_stage=BOARD_SCREEN_CARDS_PER_STAGE if screen else BOARD_CARDS_PER_STAGE,
+        missing=missing,
     )
 
 
@@ -6366,7 +6402,7 @@ def render_board_live(source_filter: str, screen: bool) -> None:
             **previous,
             "screen": screen,
             "stale": f"{reason}; se muestra la lectura de las {previous['updated']}. "
-            f"Se reintentará en {BOARD_REFRESH_SECONDS} s.",
+            f"Se reintentará en {BOARD_REFRESH_SECONDS} s. {previous['stale']}".strip(),
         }
     st.html(render_board_html(model))
 

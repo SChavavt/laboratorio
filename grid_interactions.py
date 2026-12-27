@@ -53,9 +53,49 @@ TABLE_MEMORY = """(api => {
     const {kind, table, session, first} = api.getGridOption('context'), last = tables[kind];
     const same = last && (last.session === session ? last.table === table : first);
     const state = api.__orderEvents || (same ? last : {edits: {}, sequence: 0, born: session});
-    return tables[kind] = api.__orderEvents = Object.assign(state, {table, session});
+    return tables[kind] = api.__orderEvents = Object.assign(state, {table, session, frame: window.frameElement});
 })"""
 TABLES_KEY = "lab_tables"
+
+# El navegador pregunta antes de recargar o cerrar la página, sólo si algo se perdería: lo que la app ya
+# marca «con cambios» (tablas y fichas), lo editado en una tabla a la vista (sin señal no llega al servidor)
+# y lo escrito en las altas, que el servidor no conoce hasta guardarlas, o en una ficha que no ha contestado.
+# Del pago sólo cuentan el link y el archivo: la lista del estado se queda igual después de guardar.
+# Corre en la página y una sola vez: lo que crea un iframe deja de responder cuando Streamlit lo quita.
+ASK_BEFORE_LEAVING = """(() => {
+    if (window.labUnsaved) return;
+    const guide = '[class*="st-key-guides_primary_tabs_"] [data-testid="stForm"]';
+    const fields = ':is([class*="st-key-order_field_"], [class*="st-key-shipment_"], [class*="_new_"][class*="_expander"], '
+        + '[class*="st-key-pago_link_"], [class*="st-key-detail_files_"], [class*="st-key-vero_comment_"], '
+        + '[class*="st-key-guides_quick_fill_"], ' + guide + ') :is(input, textarea)';
+    const files = ':is([class*="st-key-pago_comprobante_"], [class*="st-key-detail_files_"]) [data-testid="stFileChip"]';
+    const before = new WeakMap(), text = field => String(field.value ?? '').trim();
+    // Solicitar guía empieza vacía, menos lo que la app da puesto, y la app puede llenarla sin que nadie toque sus campos.
+    const given = ':is([class*="st-key-guides_vendedor_"], [class*="st-key-guides_fecha_"], [class*="st-key-guides_pais_"])';
+    const start = field => field.closest(guide) && !field.closest(given) ? '' : before.get(field) ?? text(field);
+    // Lo que volvió de otra sesión se queda en edits aunque la celda ya diga otra vez lo de antes.
+    const differs = edit => Object.entries(edit.__before).some(([cell, was]) => String(edit[cell] ?? '') !== String(was ?? ''));
+    document.addEventListener('focusin', ({target}) => before.has(target) || before.set(target, text(target)));
+    window.labUnsaved = () => !!document.querySelector('.is-pending')
+        || Object.values(window.labTables || {}).some(({frame, edits, table, sequence}) => !!frame && frame.isConnected
+            && (Object.values(edits).some(differs) && !document.getElementsByClassName(`${table}-${sequence}`).length
+                || !!frame.contentWindow.labTyping && frame.contentWindow.labTyping()))
+        || !!document.querySelector(files) || [...document.querySelectorAll(fields)].some(field => start(field) !== text(field));
+    window.addEventListener('beforeunload', event => {
+        if (window.labUnsaved()) { event.preventDefault(); event.returnValue = true; }
+    });
+})();"""
+
+
+def nothing_left(key, edited, changes):
+    """Marca para ASK_BEFORE_LEAVING: la app ya leyó la tabla hasta aquí y no queda nada por guardar.
+
+    El navegador aún recuerda la edición si ya estaba en la hoja (la app se reinició a medio guardar)
+    o si nunca se guarda (folio repetido).
+    """
+    if changes or edited.attrs.get("lost"):
+        return ""
+    return f'<span class="{key}-{edited.attrs.get("sequence")}"></span>'
 
 
 def forget_tables():
@@ -76,7 +116,8 @@ def forget_saved_tables():
     sesión lo ya guardado volvería como pendiente.
     """
     drawn = (st.session_state.get(TABLES_KEY) or {}).get("drawn", {}).values()
-    current = {value for key, value in st.session_state.items() if str(key).endswith("_editor_key")}
+    # Sólo esas claves: Streamlit puede nombrar una sección que ya no se dibuja y no tener su valor (KeyError).
+    current = {st.session_state[key] for key in st.session_state if str(key).endswith("_editor_key")}
     if saved := [key for key in drawn if key not in current]:
         components.html("""<script>
             const tables = window.parent.labTables || {}, saved = SAVED;
@@ -204,6 +245,11 @@ def quoted(value):
     return "«" + re.sub(r"([\\`*_~$:#<&\[\]])", r"\\\1", re.sub(r"\s+", " ", str(value))) + "»"
 
 
+def captured(row, columns):
+    """Lo que la persona escribió en esas columnas, para que lo pueda volver a capturar."""
+    return "Capturaste " + "; ".join(f"{column}: {quoted(_plain(row.get(column)))}" for column in columns)
+
+
 def warn_lost(lost):
     """Lo editado en otra sesión que ya no se puede guardar sin pisar a otra persona."""
     if lost:
@@ -232,7 +278,7 @@ def response_frame(grid, response, id_column):
         before, name = row.get(BEFORE_FIELD) or {}, str(row.get(id_column, "")).replace("|", " · ")
         if not matches.any() and before and inherited:
             lost.append(f"- **{name}** no está en esta tabla: ya se guardó, alguien lo movió o su hoja no cargó. "
-                        "Capturaste " + "; ".join(f"{column}: {quoted(_plain(row.get(column)))}" for column in before))
+                        + captured(row, before))
         elif not matches.any():
             # Conserva anomalías para que la validación de identidad las rechace.
             edited = pd.concat([edited, pd.DataFrame([row])], ignore_index=True)
@@ -246,6 +292,7 @@ def response_frame(grid, response, id_column):
     if response.get("selectedIds") is not None and "SELECCIONAR" in edited:
         edited["SELECCIONAR"] = edited[id_column].astype(str).isin(response["selectedIds"])
     edited.attrs["lost"] = lost
+    edited.attrs["sequence"] = response.get("sequence")
     edited.attrs["activeId"] = response.get("activeId")
     edited.attrs["lastColumn"] = response.get("lastColumn")
     edited.attrs["manualStageTargets"] = manual_targets
@@ -262,6 +309,10 @@ def configure_selection(options, grid, id_column, key=""):
     # de ella, como en Guardar cambios, seguían abiertos y lo elegido no contaba como cambio.
     options["onCellEditingStarted"] = JsCode("""function(params) {
         const cell = {rowNodes: [params.node], columns: [params.column]};
+        window.labTyping = () => {  // Para ASK_BEFORE_LEAVING: lo escrito en una celda que sigue abierta.
+            const editor = params.api.getCellEditorInstances(cell)[0];
+            return !!editor && String(editor.getValue() ?? '') !== String(params.value ?? '');
+        };
         const leave = event => {
             const editor = params.api.getCellEditorInstances(cell)[0];
             if (!editor) window.removeEventListener('blur', leave);

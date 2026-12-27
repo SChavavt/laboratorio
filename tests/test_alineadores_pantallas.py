@@ -14,7 +14,7 @@ import test_alineadores_guardar
 from grid_interactions import BEFORE_FIELD
 from libro_falso import api_error
 from test_alineadores_guardar import FIRST, LOG, MAIN, PAGE_STATE, SECOND, open_stages, order_row
-from test_cambios_sin_guardar import cut_signal_once, left_in_page
+from test_cambios_sin_guardar import browser_asks_for, cut_signal_once, left_in_page
 from test_polanco import FORM_CATALOG
 
 GENERAL, TRACKING = app.GENERAL_TAB_LABEL, "📋 Seguimiento"
@@ -523,6 +523,89 @@ def test_a_new_order_google_did_not_confirm_gets_one_instruction(page, book, mon
     at.run()
     assert "No se pudo confirmar el guardado" in at.error[0].value
     assert not any("verifica la orden" in item.value for item in at.info)
+
+
+@pytest.mark.parametrize("label, product", [
+    (TRACKING, "GRAPHY"), (app.POLANCO_TAB_LABEL, "GRAPHY"), (app.AERIS_TAB_LABEL, "AERIS")])
+def test_a_new_order_without_its_time_log_says_it_was_not_saved(page, book, monkeypatch, label, product):
+    flow, = app.read_process_definitions().values()
+    monkeypatch.setattr(app, "read_process_definitions", lambda: {app.product_key(product): flow})
+    monkeypatch.setattr(app, "get_order_form_catalog", lambda: {**FORM_CATALOG, "PRODUCTO": [product]})
+    sheet = app.TRACKING_TAB_SHEETS[label]
+    with app.order_sheet_scope(sheet):
+        expander, unconfirmed = map(app.tracking_key, ("aligners_new_expander", "aligners_unconfirmed_order"))
+    at = page(label)
+    at.session_state[expander] = True
+    at.run()
+    next(item for item in at.selectbox if "PRODUCTO" in item.label).select(product)
+    for name in ("NOMBRE DOCTOR", "NOMBRE PACIENTE"):
+        next(item for item in at.text_input if name in item.label).input("Ana")
+    before = [list(row) for row in book.tabs[sheet]]
+    del book.tabs[app.ORDER_TIME_SHEETS[sheet]]  # La borran con el formulario abierto.
+    app.get_worksheet.clear()
+    button(at, "💾 Guardar nueva orden").click()
+    at.session_state[expander] = True
+    at.run()
+    assert not at.exception and book.tabs[sheet] == before
+    missing = (f"No encontré la pestaña «{app.ORDER_TIME_SHEETS[sheet]}» en Google Sheets. "
+               "Revisa que no la hayan renombrado o borrado.")
+    assert [item.value for item in at.error] == [f"No se guardó la orden. {missing}"]
+    # Un intento anterior sin respuesta pudo dejarla escrita: no se afirma que no.
+    at.session_state[unconfirmed] = {app.ID_COLUMN: "001"}
+    button(at, "💾 Guardar nueva orden").click()
+    at.session_state[expander] = True
+    at.run()
+    assert [item.value for item in at.error] == [f"No se pudo confirmar el guardado: {missing}"]
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_the_notices_never_move_the_order_being_written(page, book, view):
+    """Un aviso arriba de Nueva orden volvía a montar sus campos: el navegador dejaba de preguntar y lo escrito se perdía."""
+    def place(block):
+        for index, child in getattr(block, "children", {}).items():
+            if "Nueva orden" in str(getattr(child, "label", "")):
+                return [index]
+            if path := place(child):
+                return [index, *path]
+
+    at = page(view)
+    before = place(at.main)
+    at.session_state["aligners_feedback"] = (["001"], ["002: Google no contestó."], "")
+    if view == GENERAL:  # Además, al volver a leer después de guardar, una hoja no contestó.
+        book.on("read", app.SHEET_POLANCO, error=api_error(503), times=99)
+        app.read_order_values.clear(app.SHEET_POLANCO)
+        del at.session_state["polanco_aligners_snapshot"]
+    at.run()
+    assert not at.exception and "002: Google no contestó." in at.error[0].value
+    assert view != GENERAL or button(at, "🔄 Reintentar")
+    assert before and place(at.main) == before
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_the_browser_question_knows_the_names_the_aligners_page_draws(page, book, view):
+    at = page(view)
+    browser(at, {"002": {"NOMBRE PACIENTE": "Ana"}}, ["001"])
+    at.run()
+    assert not at.exception and any('is-pending"' in item.value for item in at.markdown)
+    browser(at, selected=["001"])
+    at.run()
+    new_order = next(item for item in at.expander if "Nueva orden" in item.label).proto.id
+    assert browser_asks_for(at, "order_field_", "_new_", "_expander") and "_new_" in new_order and "_expander" in new_order
+
+
+@pytest.mark.parametrize("view", VIEWS)
+@pytest.mark.parametrize("value, before, left", [("Dr. Hoja", "Antes", False), ("Ana", "Dr. Hoja", True), ("Ana", "Antes", True)],
+                         ids=["ya está en la hoja", "falta guardar", "otra persona lo cambió"])
+def test_the_page_is_told_when_nothing_it_remembers_is_left_to_save(page, book, view, value, before, left):
+    headers = book.tabs[MAIN][1]
+    book.tabs[MAIN][2][headers.index("NOMBRE PACIENTE")] = "Dr. Hoja"
+    at = page(view)
+    key = editor_key(at)
+    at.session_state[key] = {"born": "otra sesión", "sequence": 3, "editedRows": [
+        {**row_key(at, "001"), "NOMBRE PACIENTE": value, BEFORE_FIELD: {"NOMBRE PACIENTE": before}}]}
+    at.run()
+    assert not at.exception and key == editor_key(at)
+    assert any(f'class="{key}-3"' in item.value for item in at.caption) is not left
 
 
 @pytest.mark.parametrize("view", VIEWS)

@@ -4,20 +4,20 @@ import pytest
 import requests
 
 import google_access as access
-from google_access import RowChanged, UnconfirmedWrite, write_row
+from google_access import ChangeRejected, RowChanged, UnconfirmedWrite, write_row
 
 
 class Reply:
-    def __init__(self, status):
+    def __init__(self, status, text=""):
         self.status_code = status
-        self.text = f"error {status}"
+        self.text = text or f"error {status}"
 
     def json(self):
         return {"error": {"code": self.status_code, "message": self.text, "status": "X"}}
 
 
-def api_error(status):
-    return gspread.exceptions.APIError(Reply(status))
+def api_error(status, text=""):
+    return gspread.exceptions.APIError(Reply(status, text))
 
 
 class Book:
@@ -117,6 +117,15 @@ def test_rows_moved_twice_never_leave_a_third_order_unnamed():
     with pytest.raises(RowChanged, match="002 quedó en 003.*Revisa también 004"):
         save(book)
     assert ["004", "D", "Cuatro"] in book.rows
+
+
+def test_rows_that_never_stop_moving_leave_the_sheet_as_it_was():
+    book = Book(ROWS)
+    # Alguien mueve renglones antes de cada intento; la devolución de cada uno sí llega a su lugar.
+    book.before = [lambda rows: rows.insert(2, ["", ""]), lambda rows: None] * 3
+    with pytest.raises(ChangeRejected, match="se están moviendo y 002 no se guardó"):
+        save(book)
+    assert [row for row in book.rows[2:] if any(row)] == ROWS[2:]
 
 
 def test_lost_reply_when_rows_moved_corrects_the_other_order():
@@ -270,6 +279,8 @@ def test_error_text_survives_streamlit_wrapping():
     assert access.google_error_text(requests.exceptions.ReadTimeout("x")) == access.DOWN_TEXT
     assert "acceso" in access.google_error_text(api_error(403))
     assert "«TIEMPOS»" in access.google_error_text(gspread.exceptions.WorksheetNotFound("TIEMPOS"))
+    for wanted in ("TIEMPOS", "'TIEMPOS'", "'TIEMPOS'!A1:B2"):  # La quitaron con la app abierta.
+        assert "«TIEMPOS»" in access.google_error_text(api_error(400, f"Unable to parse range: {wanted}"))
     assert access.google_error_text(ValueError("El folio está duplicado")) == ""
 
 

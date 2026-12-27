@@ -19,14 +19,14 @@ from urllib.parse import quote
 
 import gspread
 import pandas as pd
-from google_access import (EXTRA_TIMEOUT, RowChanged, TabMissing, UnconfirmedWrite, confirmed_request,
+from google_access import (EXTRA_TIMEOUT, ChangeRejected, RowChanged, UnconfirmedWrite, confirmed_request,
                            drop_apostrophes, extra_request, forget_tabs, give_back, google_error_text,
                            is_google_sheets_rate_limit_error, limit_client, open_workbook, run_gsheets_request,
                            send_cells, write_row)
 from order_identifiers import identifier_resolver, matches_identifier
 from page_errors import show_load_error
 from save_guard import one_press, uninterrupted, wait_out_quota, wait_previous_save
-from text_cache import clean_column, normalize_key
+from text_cache import clean_column, date_without_year, normalize_key
 import streamlit as st
 import streamlit.components.v1 as components
 from connection_watchdog import install_connection_watchdog
@@ -39,12 +39,12 @@ import alineadores_pg
 import forms_notices
 import guias_pg
 import order_detail
-from order_activity import (UNCONFIRMED_ORDER_SECONDS, one_stage_at_a_time, unconfirmed_orders, LAST_EDIT_COLUMN, ORDER_MODES, RECENT_FIRST, URGENT_FIRST,
+from order_activity import (UNCONFIRMED_ORDER_SECONDS, one_stage_at_a_time, stage_saves, unconfirmed_orders, LAST_EDIT_COLUMN, ORDER_MODES, RECENT_FIRST, URGENT_FIRST,
                             ACTIVITY_ORDER_VERSION, edit_timestamp, initialize_recent_order,
                             latest_history_activity, prepare_activity_column, recent_first, reserve_log_id,
                             serialized_order_write, with_history_activity)
-from grid_interactions import (forget_saved_tables, forget_tables, held, password_session, pressed_with_last_cell,
-                               response_frame)
+from grid_interactions import (ASK_BEFORE_LEAVING, captured, forget_saved_tables, forget_tables, held, nothing_left,
+                               password_session, pressed_with_last_cell, response_frame)
 import dropdown_fields
 from copy import deepcopy
 from workbench_grid import BUSINESS_ORDER, STEFANO_COLUMN_HELP, build_grid_options, render_grid
@@ -162,6 +162,10 @@ USER_VISIBLE_TABS = {
     "Paula": ["nuevo", "estefano"],
 }
 PAYMENT_STATUSES = {"PAGO PLANEACIÓN", "PAGO CONFECCIÓN"}
+PAYMENT_CHANGED = ("Este pago cambió mientras lo tenías abierto y lo tuyo todavía no se guarda. Arriba ves cómo quedó; "
+                   "el archivo, el link y la casilla que cambiaste siguen aquí. Revisa y pulsa Guardar estado del pago.")
+PAYMENT_LOG_COLUMNS = ("PAGO_ESTADO", "PAGO_FECHA", "PAGO_COMPROBANTE", "PAGO_VALIDADO_POR", "PUEDE_AVANZAR",
+                       "MOTIVO_BLOQUEO")
 # Los perfiles globales conservan acceso a todas las áreas y excepción de pagos.
 # Perfiles con acceso global: ven todos los pedidos y tienen los mismos permisos
 # operativos que Admin. Una sola fuente de verdad evita restricciones accidentales.
@@ -772,13 +776,13 @@ def parse_simple_date(value: Any) -> date | None:
 
     normalized = normalize_text(text).replace("/", "-")
     parts = normalized.split()
-    if len(parts) >= 2 and parts[0].isdigit() and parts[1] in SPANISH_MONTHS:
-        year = app_today().year
-        if len(parts) >= 3 and parts[2].isdigit():
-            year = int(parts[2])
+    if len(parts) >= 2 and parts[0].isdecimal() and parts[1] in SPANISH_MONTHS:
+        day, month = int(parts[0]), SPANISH_MONTHS[parts[1]]
         try:
-            return date(year, SPANISH_MONTHS[parts[1]], int(parts[0]))
-        except ValueError:
+            if len(parts) >= 3 and parts[2].isdecimal():
+                return date(int(parts[2]), month, day)
+            return date_without_year(day, month, app_today())
+        except (ValueError, OverflowError):
             return None
 
     parsed = parse_datetime_text(text, dayfirst=True)
@@ -796,12 +800,12 @@ def parse_spanish_datetime(value: Any) -> datetime | None:
 
     normalized = normalize_text(text).replace("/", "-")
     parts = normalized.split()
-    if len(parts) >= 2 and parts[0].isdigit() and parts[1] in SPANISH_MONTHS:
+    if len(parts) >= 2 and parts[0].isdecimal() and parts[1] in SPANISH_MONTHS:
         day = int(parts[0])
         month = SPANISH_MONTHS[parts[1]]
-        year = app_today().year
+        year = None
         time_parts = parts[2:]
-        if time_parts and time_parts[0].isdigit() and len(time_parts[0]) == 4:
+        if time_parts and time_parts[0].isdecimal() and len(time_parts[0]) == 4:
             year = int(time_parts[0])
             time_parts = time_parts[1:]
 
@@ -817,8 +821,9 @@ def parse_spanish_datetime(value: Any) -> datetime | None:
                 )
 
         try:
-            return datetime.combine(date(year, month, day), parsed_time)
-        except ValueError:
+            written = date(year, month, day) if year is not None else date_without_year(day, month, app_today())
+            return datetime.combine(written, parsed_time)
+        except (ValueError, OverflowError):
             return None
 
     parsed = parse_datetime_text(text, dayfirst=True)
@@ -2112,6 +2117,7 @@ def logout_user() -> None:
         "workbench_feedback",
         "workbench_sent_feedback",
         "workbench_save_errors",
+        "workbench_sent_save_errors",
         WORKBENCH_SIGNAL_FILTER_KEY,
         "aligners_signal_filter",
     ]:
@@ -2304,6 +2310,20 @@ def get_payment_defaults(status: str) -> dict[str, str]:
         "HORA_IMPRESION": "",
         "USUARIO_IMPRESION": "",
     }
+
+
+def registered_payment(rows: list[dict[str, Any]]) -> dict[str, str]:
+    """Pago ya capturado en los registros abiertos de una etapa de pago; {} si no hay.
+
+    Sólo se lee del registro abierto: el que lo reemplaza debe llevarlo. Si hay
+    varios manda el primero ya capturado, que es donde se guarda el pago: otro
+    más nuevo puede ser una copia de lo que después se retiró.
+    """
+
+    rows = sorted(({column: clean_cell(row.get(column, "")).strip() for column in PAYMENT_LOG_COLUMNS} for row in rows),
+                  key=lambda row: row["PAGO_ESTADO"] in ("", "Pendiente"))
+    receipt = next((row["PAGO_COMPROBANTE"] for row in rows if row["PAGO_COMPROBANTE"]), "")
+    return {**(rows[0] if rows and rows[0]["PAGO_ESTADO"] else {}), **({"PAGO_COMPROBANTE": receipt} if receipt else {})}
 
 
 def open_tiempo_rows(values: list[list[str]], identifier: str) -> list[tuple[int, dict[str, Any]]]:
@@ -2774,20 +2794,9 @@ def get_notices_spreadsheet(sheet_id: str):
 
 @st.cache_resource
 def get_worksheet(sheet_name: str):
+    """Abre una pestaña y no la crea si falta: otra vacía ocuparía su nombre y separaría los tiempos."""
     spreadsheet = get_spreadsheet()
-    try:
-        return run_gsheets_request(lambda: spreadsheet.worksheet(sheet_name))
-    except gspread.WorksheetNotFound as exc:
-        # Si ya existía, la renombraron: otra vacía ocuparía su nombre y separaría los tiempos.
-        if sheet_name != SHEET_TIEMPOS or isinstance(exc, TabMissing):
-            raise
-        return run_gsheets_request(
-            lambda: spreadsheet.add_worksheet(
-                title=SHEET_TIEMPOS,
-                rows="1000",
-                cols=str(len(TIEMPOS_HEADERS)),
-            )
-        )
+    return run_gsheets_request(lambda: spreadsheet.worksheet(sheet_name))
 
 
 def get_user_preferences_worksheet():
@@ -3367,7 +3376,7 @@ def save_error_text(exc: Exception) -> str:
 @serialized_order_write
 def update_row_by_columna_1(
     identifier: str, changes: dict[str, Any], *, expected_values: dict[str, Any] | None = None,
-    styles: dict[str, Any] | None = None,
+    styles: dict[str, Any] | None = None, fill_only: tuple[str, ...] = (), edited: bool = False,
 ) -> dict[str, Any]:
     """Actualiza solo las celdas modificadas de ESTATUS APARATOS por Columna 1.
 
@@ -3376,13 +3385,17 @@ def update_row_by_columna_1(
 
     ``error`` explica por qué no se guardó; ``service_error`` dice que el
     problema es de Google y no de este pedido (un lote debe detenerse);
-    ``quota``, que Google sólo pidió esperar y no se escribió nada, y
-    ``warning`` avisa si hubo que corregir un renglón que alguien movió. Un lote
+    ``quota``, que Google sólo pidió esperar y no se escribió nada;
+    ``rejected``, el motivo corto si alguien cambió el pedido y no se escribió
+    nada, y ``warning`` avisa si hubo que corregir un renglón que alguien movió. Un lote
     pasa ``styles`` para juntar los colores y pintarlos con ``paint_order_batch``.
+    ``fill_only`` son columnas que se dejan como están si ya tienen algo, y
+    ``edited`` anota la última edición aunque lo que cambió esté en otra hoja.
     """
 
     result = {"success": False, "updated_columns": [], "skipped_columns": [],
-              "protected_columns": [], "error": "", "service_error": False, "quota": False, "warning": ""}
+              "protected_columns": [], "error": "", "service_error": False, "quota": False, "rejected": "",
+              "warning": ""}
     if not changes:
         return result
 
@@ -3420,6 +3433,7 @@ def update_row_by_columna_1(
             f"El folio {folio} está duplicado en ESTATUS APARATOS (renglones "
             f"{', '.join(map(str, target_rows))}). Corrígelo en Google Sheets antes de editar."
             if target_rows else f"No encontré el registro con {ID_COLUMN} {identifier}.")
+        result["rejected"] = VANISHED_ORDER
         return result
 
     target_row_number = target_rows[0]
@@ -3429,6 +3443,7 @@ def update_row_by_columna_1(
         if not values_equivalent_for_column(column, expected, actual):
             result["error"] = (f"Otro usuario cambió {column}. Pulsa Actualizar datos, "
                                "revisa el pedido y vuelve a capturarlo.")
+            result["rejected"] = f"otro usuario cambió {column}"
             return result
 
     cells: dict[int, str] = {}
@@ -3444,6 +3459,8 @@ def update_row_by_columna_1(
             continue
         if column_position in protected_positions:
             result["protected_columns"].append(column)
+            continue
+        if column in fill_only and row_cell(current_row, column_position):
             continue
         cells[column_position] = sheet_cell_value(column, value)
         result["updated_columns"].append(column)
@@ -3461,7 +3478,7 @@ def update_row_by_columna_1(
         # Guardar una corrección real registra su fecha en el mismo write que
         # los datos; una lectura, un fallo o un guardado sin cambios no la mueve.
         stamp, stamp_position, header_cells = "", 0, []
-        if any(not values_equivalent_for_column(
+        if edited or any(not values_equivalent_for_column(
                 column, row_cell(current_row, get_header_position(headers, column)), value)
                 for column, value in canonical_changes.items()):
             headers, stamp_position, header_cells = prepare_activity_column(worksheet, values)
@@ -3475,7 +3492,9 @@ def update_row_by_columna_1(
         result["skipped_columns"] = [*result["updated_columns"], *result["skipped_columns"]]
         result["updated_columns"] = []
         result.update(error=save_error_text(exc), service_error=not isinstance(exc, RowChanged),
-                      quota=is_google_sheets_rate_limit_error(exc))
+                      quota=is_google_sheets_rate_limit_error(exc), rejected=(
+                          "otro usuario lo cambió, lo movió o lo borró mientras se guardaba"
+                          if isinstance(exc, ChangeRejected) else ""))
         return result
 
     if styles is None:
@@ -3816,11 +3835,13 @@ def close_previous_active_time(
 
     Con ``next_status`` y ``comment`` el cierre también deja escrito el paso a
     una etapa que no abre otro tiempo; ``files_url``, los archivos de planeación.
+    El primero, donde se guarda el pago, se cierra al final: si Google falla a la
+    mitad, una copia vieja no queda en su lugar.
     """
 
     end_dt = app_now()
     rows = open_tiempo_rows(values, identifier)
-    for row_number, row in rows:
+    for row_number, row in reversed(rows):
         start_dt = parse_start_datetime(row.get("FECHA_INICIO", ""), row.get("HORA_INICIO", ""))
         changes = {
             "FECHA_FIN": end_dt.strftime("%Y-%m-%d"),
@@ -3847,11 +3868,15 @@ def register_status_change(
     change_comment: str = "",
     values: list[list[str]] | None = None,
     files_url: str = "",
+    payment: dict[str, str] | None = None,
 ) -> None:
     """Registra el cambio de STATUS y abre un nuevo tiempo activo.
 
     ``values`` es TIEMPOS_APARATOS recién leída con ``read_tiempos_values``;
     leerla antes de escribir STATUS evita dejar la etapa sin su tiempo.
+    ``payment`` es el pago ya capturado en esta misma etapa (ver registered_payment):
+    se abre el registro que lo lleva antes de cerrar los que ya lo tenían, para que
+    una falla de Google a la mitad no lo deje sólo en uno cerrado.
     """
 
     new_status = normalize_status_alias(new_status)
@@ -3870,14 +3895,14 @@ def register_status_change(
     )
     try:
         is_terminal = normalize_text(new_status) in {normalize_text(status) for status in TERMINAL_STATUSES}
-        # La encuesta no abre tiempo, pero sí queda registrado quién y cuándo.
-        is_survey = new_status == "ENVÍO DE ENCUESTA"
-        closed = close_previous_active_time(
+        # La encuesta y CANCELO no abren tiempo, pero sí queda registrado quién y cuándo.
+        close = lambda: close_previous_active_time(
             previous_identifier or identifier, values,
-            next_status=new_status if is_survey else "",
+            next_status=new_status if is_terminal else "",
             comment=f"{combined_comment}\nRegistró {current_user}, {now:%Y-%m-%d %H:%M:%S}",
             files_url=files_url)
-        if is_terminal and (closed or not is_survey):
+        closed = payment is None and close()
+        if is_terminal and closed:
             return
 
         tiempo_configurado = get_time_limit(apparatus, new_status)
@@ -3911,6 +3936,7 @@ def register_status_change(
             + (f"\nRegistró {current_user}, {now:%Y-%m-%d %H:%M:%S}" if is_terminal else ""),
             "FECHA_REGISTRO_LOG": now.strftime("%Y-%m-%d %H:%M:%S"),
             **get_payment_defaults(new_status),
+            **(payment or {}),
             "ARCHIVOS_ESTEFANO_URL": files_url,
         }
         worksheet = get_worksheet(SHEET_TIEMPOS)
@@ -3927,6 +3953,8 @@ def register_status_change(
                 value_input_option="RAW", insert_data_option="INSERT_ROWS",
             ),
             was_logged, retries=TIEMPOS_RETRIES)
+        if payment is not None:
+            close()
     finally:
         clear_sheet_data_cache()
 
@@ -5351,16 +5379,16 @@ def advance_case_status(
 
     Si no se guarda muestra el motivo en pantalla; quien guarda varios pedidos
     pasa ``outcome`` y lo recibe ahí (``error``, ``service_error`` si es una
-    falla de Google, ``quota`` si además no se escribió nada y basta esperar, y
-    ``warning``) para decirlo junto con los demás. ``styles`` junta los colores
+    falla de Google, ``quota`` si además no se escribió nada y basta esperar,
+    ``rejected`` y ``warning``) para decirlo junto con los demás. ``styles`` junta los colores
     de un lote (ver update_row_by_columna_1).
     """
 
-    def not_saved(message: str, *, service_error: bool = False, quota: bool = False) -> bool:
+    def not_saved(message: str, *, service_error: bool = False, quota: bool = False, rejected: str = "") -> bool:
         if outcome is None:
             st.error(message)
         else:
-            outcome.update(error=message, service_error=service_error, quota=quota)
+            outcome.update(error=message, service_error=service_error, quota=quota, rejected=rejected)
         return False
 
     extra_changes = dict(extra_changes or {})
@@ -5420,7 +5448,8 @@ def advance_case_status(
     result = update_row_by_columna_1(identifier, estatus_changes, expected_values=expected_values, styles=styles)
     if not result["success"]:
         return not_saved(result["error"] or "No se pudo actualizar STATUS.",
-                         service_error=result.get("service_error", False), quota=result.get("quota", False))
+                         service_error=result.get("service_error", False), quota=result.get("quota", False),
+                         rejected=result.get("rejected", ""))
     not_found = [column for column in result.get("skipped_columns", []) if column in extra_changes]
     warning = " ".join(filter(None, (result.get("warning"), not_found and (
         f"No se guardó {', '.join(not_found)}: no encontré esa columna en la hoja; lo demás sí quedó."))))
@@ -5473,6 +5502,60 @@ def advance_case_status(
     set_status_change_feedback(identifier, previous_status, new_status, note)
     st.success(st.session_state["status_change_success_message"])
     return True
+
+
+@uninterrupted
+@one_stage_at_a_time
+def initialize_stage_timer(*, identifier: str, row: pd.Series, current_user: str) -> str:
+    """Abre el tiempo de la etapa actual sin cambiar STATUS; devuelve por qué no se pudo, o "".
+
+    Cierra lo que haya abierto. La ficha pudo quedarse abierta: se releen el
+    pedido y sus tiempos, y si otra persona (u otro clic) ya lo inició no se
+    abre otro.
+    """
+
+    if not can_edit_orders(current_user):
+        return "Tu usuario no tiene permiso para iniciar el conteo de un pedido."
+    status = row[STATUS_COLUMN]
+    read_sheet_df.clear(SHEET_ESTATUS)
+    try:
+        orders = canonical_workbench_df(read_sheet_df(SHEET_ESTATUS))
+        values = read_tiempos_values()
+    except Exception as exc:
+        return f"No se inició el conteo. {save_error_text(exc)}"
+    current = orders[orders[ID_COLUMN] == identifier] if ID_COLUMN in orders else orders.iloc[0:0]
+    if len(current) != 1:
+        return (f"{identifier} ya no aparece una sola vez en {SHEET_ESTATUS}. "
+                "Pulsa Actualizar datos y revisa el pedido.")
+    current = current.iloc[0]
+    if normalize_text(current.get(STATUS_COLUMN, "")) != normalize_text(status):
+        return (f"{identifier} ya no está en {status}: ahora está en {current.get(STATUS_COLUMN, '') or 'blanco'}. "
+                "Pulsa Actualizar datos y revisa el pedido antes de iniciar el conteo.")
+    opened = [log for _, log in open_tiempo_rows(values, identifier)]
+    this_stage = [log for log in opened
+                  if normalize_text(normalize_status_alias(log.get(STATUS_COLUMN, ""))) == normalize_text(status)]
+    start = parse_start_datetime(opened[0].get("FECHA_INICIO", ""), opened[0].get("HORA_INICIO", "")) if opened else None
+    if len(opened) == len(this_stage) == 1 and start:
+        # Un segundo clic que esperó al primero repite su aviso.
+        noted, note = st.session_state.get("stage_timer_note", ("", ""))
+        if noted != identifier:
+            note = f"El conteo de esta etapa ya estaba en marcha desde {format_short_datetime(start)}; no se abrió otro."
+            add_status_change_note(f"{identifier}: {note}")  # Sin «Guardado»: no se escribió nada.
+    else:
+        note = "Medición iniciada en la etapa actual."
+        try:
+            register_status_change(
+                identifier=identifier, apparatus=current.get(APARATO_COLUMN, ""), previous_status=status,
+                new_status=status, values=values,
+                change_comment="Medición iniciada o reparada manualmente sin cambiar el STATUS.",
+                payment=registered_payment(this_stage) if status in PAYMENT_STATUSES else None)
+        except Exception as exc:
+            reset_workbench()
+            return f"No se terminó de iniciar el conteo de {identifier}. {save_error_text(exc)}"
+        st.session_state["workbench_feedback"] = ([f"{identifier}: {note}"], [])
+    reset_workbench()
+    st.session_state["stage_timer_note"] = (identifier, note)
+    return ""
 
 
 def get_aws_secret_value(key: str, default: Any = "") -> Any:
@@ -5620,28 +5703,74 @@ def save_planning_change(
     return problem
 
 
+def saved_payment_choices(row: pd.Series, active_payment: dict[str, Any]) -> tuple[str, bool]:
+    """Comprobante y autorización del anticipo ya guardados, que son los que el panel enseña puestos.
+
+    Lo autorizado en un registro de otra etapa no autoriza el pago de ésta.
+    """
+
+    paid = clean_display_value(clean_cell(get_row_value_by_column(row, "PAGO", "")).strip()).upper()
+    same_stage = (normalize_status_alias(active_payment.get(STATUS_COLUMN, ""))
+                  == normalize_status_alias(get_row_value_by_column(row, STATUS_COLUMN, "")))
+    return (clean_cell(active_payment.get("PAGO_COMPROBANTE", "")).strip(),
+            paid == "ANTICIPO" and same_stage and clean_cell(active_payment.get("PUEDE_AVANZAR", "")).strip() == "Sí")
+
+
 @uninterrupted
+@one_stage_at_a_time
 def save_payment(
-    identifier: str, row: pd.Series, *, payment_status: str, authorized_advance: bool, receipt_value: str,
-    receipt_file: Any, tiempos_values: list[list[str]], current_user: str,
+    *, identifier: str, row: pd.Series, payment_status: str, authorized_advance: bool, receipt_value: str,
+    receipt_file: Any, tiempos_values: list[list[str]], read_at: int, current_user: str,
 ) -> str:
     """Guarda el pago en el pedido y después en su registro de tiempo.
 
     Devuelve por qué no se guardó, o "" si ya quedó en el pedido. En ese orden
-    un pago que alguien cambió se rechaza antes de autorizar el avance.
+    un pago que alguien cambió se rechaza antes de autorizar el avance. Si es el
+    pago ya registrado (sólo se agregó el comprobante) conserva la fecha y quién
+    lo validó. ``read_at`` es ``stage_saves`` al leer ``tiempos_values``: sólo se
+    relee si otro guardado de este pedido (un pago, «Iniciar conteo») terminó después.
     """
 
+    registered = next((log for _, log in open_tiempo_rows(tiempos_values, identifier)), {})
+    if stage_saves(identifier) != read_at:
+        shown = saved_payment_choices(row, registered)
+        try:
+            tiempos_values = read_tiempos_values()
+        except Exception as exc:
+            return f"No se guardó nada. {save_error_text(exc)}"
+        registered = next((log for _, log in open_tiempo_rows(tiempos_values, identifier)), {})
+        same_stage = (normalize_status_alias(registered.get(STATUS_COLUMN, ""))
+                      == normalize_status_alias(get_row_value_by_column(row, STATUS_COLUMN, "")))
+        # Si ya cambió de etapa, el guardado del pedido lo rechaza y lo dice.
+        if same_stage and saved_payment_choices(row, registered) != shown:
+            return PAYMENT_CHANGED
     expected = {column: get_row_value_by_column(row, column, "") for column in (STATUS_COLUMN, "PAGO")}
+    current_status = normalize_status_alias(expected[STATUS_COLUMN])
+    tiempo_changes = build_payment_authorization_changes(
+        payment_status=payment_status, receipt_value=receipt_value, current_user=current_user,
+        authorized_advance=authorized_advance)
+    estatus_changes = build_payment_estatus_changes(
+        current_status=current_status, payment_status=payment_status,
+        can_advance=tiempo_changes["PUEDE_AVANZAR"] == "Sí", today=app_today())
+    fill_only: tuple[str, ...] = ()
+    if (clean_display_value(clean_cell(expected["PAGO"]).strip()).upper() == payment_status
+            and normalize_status_alias(registered.get(STATUS_COLUMN, "")) == current_status
+            and all(clean_cell(registered.get(column, "")).strip() == tiempo_changes[column]
+                    for column in ("PAGO_ESTADO", "PUEDE_AVANZAR"))):
+        tiempo_changes = {column: value for column, value in tiempo_changes.items()
+                          if column not in ("PAGO_FECHA", "PAGO_VALIDADO_POR")
+                          or not clean_cell(registered.get(column, "")).strip()}
+        # Su fecha sólo se llena si en la hoja sigue vacía; en esta pantalla puede faltar la que puso otra persona.
+        fill_only = tuple(column for column in estatus_changes if column != "PAGO")
     if receipt_file is not None:
         receipt_value, problem = upload_if_unchanged("pagos", identifier, [receipt_file], expected)
         if problem:
             return problem
-    tiempo_changes = build_payment_authorization_changes(
-        payment_status=payment_status, receipt_value=receipt_value, current_user=current_user,
-        authorized_advance=authorized_advance)
-    result = update_row_by_columna_1(identifier, build_payment_estatus_changes(
-        current_status=normalize_status_alias(expected[STATUS_COLUMN]), payment_status=payment_status,
-        can_advance=tiempo_changes["PUEDE_AVANZAR"] == "Sí", today=app_today()), expected_values=expected)
+        tiempo_changes["PAGO_COMPROBANTE"] = receipt_value
+    result = update_row_by_columna_1(
+        identifier, estatus_changes, expected_values=expected, fill_only=fill_only,
+        # El comprobante va en su registro de tiempo, pero también es una edición del pedido.
+        edited=tiempo_changes["PAGO_COMPROBANTE"] != clean_cell(registered.get("PAGO_COMPROBANTE", "")).strip())
     if not result["success"]:
         return result["error"] or "No se pudo guardar el pago."
     problems = [f"{identifier}: {result['warning']}"] if result.get("warning") else []
@@ -5655,6 +5784,7 @@ def save_payment(
                         f"{reason} Vuelve a pulsar Guardar estado del pago.")
     clear_sheet_data_cache()
     reset_workbench()
+    st.session_state.pop(f"pago_en_pantalla_{identifier}", None)  # El panel empieza de nuevo con lo guardado.
     st.session_state["workbench_feedback"] = ([] if reason else [identifier], problems)
     return ""
 
@@ -6074,6 +6204,7 @@ def render_pagos_tab(current_user: str, selected_row: pd.Series | None = None) -
         selected_id = clean_cell(row[ID_COLUMN]).strip()
     if row is None:
         return
+    read_at = stage_saves(selected_id)
     try:
         tiempos_values = read_tiempos_values(retries=3)
     except Exception as exc:
@@ -6082,13 +6213,17 @@ def render_pagos_tab(current_user: str, selected_row: pd.Series | None = None) -
     active_payment = next((values for _, values in open_tiempo_rows(tiempos_values, selected_id)), {})
     current_status = normalize_status_alias(get_row_value_by_column(row, STATUS_COLUMN, ""))
     timed_status = normalize_status_alias(active_payment.get("STATUS", ""))
-    if timed_status and timed_status != current_status:
+    can_start_timer = timed_status != current_status and can_initialize_stage_timer(row, current_user)
+    if can_start_timer:
+        st.warning("Este pedido no tiene en marcha el tiempo de esta etapa y sin él no se puede guardar el pago. "
+                   "Abajo, en «Historial y opciones avanzadas», pulsa «Iniciar conteo de esta etapa desde ahora».")
+    elif timed_status and timed_status != current_status:
         st.warning(f"El registro de tiempo de este pedido ya está en {timed_status}, no en {current_status}. "
                    "Pulsa Actualizar datos para ver su etapa actual.")
     active_payment_required = clean_cell(active_payment.get("PAGO_REQUERIDO", "")).strip() == "Sí"
     if active_payment:
         render_payment_summary_card(active_payment)
-    else:
+    elif not can_start_timer:
         st.warning(
             "Este pedido no tiene un pago activo del flujo nuevo en TIEMPOS_APARATOS. "
             "No se debe buscar comprobante histórico; primero debe generarse una "
@@ -6112,19 +6247,29 @@ def render_pagos_tab(current_user: str, selected_row: pd.Series | None = None) -
     )
     payment_kind = clean_cell(active_payment.get("TIPO_PAGO_REQUERIDO", "")).strip() or describe_payment_to_validate(row)
     st.info(f"Pago a validar: {payment_kind}.")
-    saved_receipt = clean_cell(active_payment.get("PAGO_COMPROBANTE", "")).strip()
+    saved = saved_receipt, authorized = saved_payment_choices(row, active_payment)
+    # Con el folio y la etapa, lo capturado no pasa a otro pago; con lo guardado se ve el comprobante recién
+    # subido. Duran mientras el panel siga abierto: si otra persona guarda, lo capturado aquí no se pierde.
+    screen_key, stage_part = f"pago_en_pantalla_{selected_id}", f"{selected_id}_{current_status}_"
+    part, on_screen = st.session_state.get(screen_key, ("", saved))
+    if not part.startswith(stage_part) or f"pago_link_{part}" not in st.session_state:
+        part, on_screen = f"{stage_part}{saved_receipt}", saved
+    link_key, receipt_key, box_key = f"pago_link_{part}", f"pago_comprobante_{part}", f"autoriza_anticipo_{part}"
+    for key, before, now in zip((link_key, box_key), on_screen, saved):
+        if before != now and st.session_state.get(key) == before:
+            st.session_state[key] = now  # No lo había cambiado: se ve lo recién guardado.
+    st.session_state[screen_key] = (part, saved)
     comprobante_url = st.text_input(
         "Link del comprobante (opcional)",
         value=saved_receipt,
         disabled=not can_edit or not active_payment_required,
-        # Con el folio no pasa a otro pedido; con lo guardado se ve el comprobante recién subido.
-        key=f"pago_link_{selected_id}_{saved_receipt}",
+        key=link_key,
     )
     comprobante_file = st.file_uploader(
         "Subir comprobante (opcional)",
         disabled=not can_edit or not active_payment_required,
         # Al guardar cambia lo guardado y la caja queda vacía: otro clic no sube otra copia.
-        key=(receipt_key := f"pago_comprobante_{selected_id}_{saved_receipt}"),
+        key=receipt_key,
     )
     authorize_advance = False
     if selected_payment_status == "TOTAL":
@@ -6133,9 +6278,10 @@ def render_pagos_tab(current_user: str, selected_row: pd.Series | None = None) -
     elif selected_payment_status == "ANTICIPO":
         authorize_advance = st.checkbox(
             "Autorizar cambios de STATUS con anticipo",
-            value=False,
+            # Un anticipo ya autorizado sigue autorizado aunque sólo se agregue el comprobante.
+            value=authorized,
             disabled=not can_edit or not active_payment_required,
-            key=f"autoriza_anticipo_{selected_id}",
+            key=box_key,
         )
         if authorize_advance:
             st.warning("El anticipo quedará autorizado para avanzar de STATUS.")
@@ -6144,16 +6290,19 @@ def render_pagos_tab(current_user: str, selected_row: pd.Series | None = None) -
     else:
         st.warning(f"{selected_payment_status} no autoriza el pago ni el avance de STATUS.")
 
-    if st.button("💾 Guardar estado del pago", disabled=not can_edit or not active_payment_required,
-                 key=f"pago_guardar_{selected_id}") and not upload_was_lost(
-                     receipt_key, comprobante_file):
+    pressed = st.button("💾 Guardar estado del pago", disabled=not can_edit or not active_payment_required,
+                        key=f"pago_guardar_{selected_id}")
+    # Si ya no está en esta etapa de pago, arriba se dice y no hay qué pulsar.
+    if on_screen != saved and active_payment_required and timed_status == current_status:
+        st.warning(PAYMENT_CHANGED)
+    elif pressed and not upload_was_lost(receipt_key, comprobante_file):
         problem = save_payment(
-            selected_id, row, payment_status=selected_payment_status, authorized_advance=authorize_advance,
-            receipt_value=comprobante_url.strip(), receipt_file=comprobante_file,
-            tiempos_values=tiempos_values, current_user=current_user)
-        if problem:
+            identifier=selected_id, row=row, payment_status=selected_payment_status,
+            authorized_advance=authorize_advance, receipt_value=comprobante_url.strip(),
+            receipt_file=comprobante_file, tiempos_values=tiempos_values, read_at=read_at, current_user=current_user)
+        if problem and problem != PAYMENT_CHANGED:
             st.error(problem)
-        else:
+        else:  # Si el pago cambió, el panel se dibuja otra vez con lo que quedó y lo dice.
             rerun_active_tab()
     if current_status in PAYMENT_STATUSES:
         can_advance, _ = can_advance_from_payment(selected_id, current_status, current_user)
@@ -6346,7 +6495,9 @@ def render_vero_tab(current_user: str) -> None:
     allowed_targets = [
         status
         for status in get_allowed_next_statuses(apparatus, current_status)
-        if status != current_status and is_transition_allowed_for_user("Vero", current_status, status, apparatus)
+        # El botón sólo avanza: pausar o cancelar se elige en la tabla o en la ficha.
+        if status not in (current_status, PAUSED_STATUS, "CANCELO")
+        and is_transition_allowed_for_user("Vero", current_status, status, apparatus)
     ]
     next_status = allowed_targets[0] if allowed_targets else ""
     # Con pedido y etapa en las claves, ni el comentario ni un clic que llega
@@ -6450,6 +6601,9 @@ WORKBENCH_SIGNAL_COLORS = {
     "⚪ Sin medición": ("#F1F5F9", "#475569"),
     "🚫 Confección en pausa": ("#FEE2E2", "#991B1B"),
 }
+# Motivos del semáforo que se corrigen con «Iniciar conteo» (ver build_workbench_table).
+REPAIRABLE_TIMING_STATES = ("Sin registro de inicio", "Sin fecha de inicio", "Varios registros activos",
+                            "El registro de tiempo no corresponde")
 WORKBENCH_FIXED_COLUMNS = {"SELECCIONAR", ID_COLUMN, "SEMÁFORO"}
 WORKBENCH_SIGNAL_FILTER_KEY = "workbench_signal_filter"
 USER_PREFERENCE_HEADERS = ["USUARIO", "ORDEN_COLUMNAS", "ACTUALIZADO"]
@@ -6542,6 +6696,19 @@ def workbench_signal_detail(signal: str, detail: Any) -> str:
 
 def workbench_signal_rank(signal: str) -> int:
     return {"🔴 Atrasado": 0, "🟡 Por vencer": 1, "⚪ Sin medición": 2, "🟢 En tiempo": 3}.get(signal, 2)
+
+
+def can_initialize_stage_timer(row: pd.Series, current_user: str) -> bool:
+    """El semáforo dice que falta el inicio o que los registros se contradicen, y la etapa sí se mide.
+
+    Un pago puede no tener plazo, pero sin registro abierto no se puede capturar.
+    """
+    status = row[STATUS_COLUMN]
+    return (can_edit_orders(current_user)
+            and str(row.get("DETALLE SEMÁFORO", "")).startswith(REPAIRABLE_TIMING_STATES)
+            and (stage_role(status) == "payment"
+                 or stage_time_limit(row.get(APARATO_COLUMN, ""), status)[1] is not None)
+            and not repeated_folios(pd.DataFrame([row])))
 
 
 def workbench_default_owner(current_user: str, owners: Any) -> str:
@@ -6835,6 +7002,7 @@ def workbench_changes(original: pd.DataFrame, edited: pd.DataFrame) -> list[tupl
 
 # «Actualizar datos» está apagado mientras hay cambios sin guardar.
 RECAPTURE_HINT = "Pulsa Descartar cambios, revisa el pedido y vuelve a capturarlo."
+VANISHED_ORDER = "el folio desapareció o está duplicado en la hoja"
 
 
 def validate_workbench_changes(
@@ -6861,7 +7029,7 @@ def validate_workbench_changes(
         before = original[original[ID_COLUMN] == identifier]
         current = fresh[fresh[ID_COLUMN] == identifier]
         if len(before) != 1 or len(current) != 1:
-            errors.append(f"{identifier}: el folio desapareció o está duplicado en la hoja. {RECAPTURE_HINT}")
+            errors.append(f"{identifier}: {VANISHED_ORDER}. {RECAPTURE_HINT}")
             continue
         row, old = current.iloc[0], before.iloc[0]
         if set(delta) - allowed_columns:
@@ -6952,8 +7120,20 @@ def validate_workbench_changes(
     return errors
 
 
+def rejected_order_text(identifier: str, reasons: list[str], delta: dict[str, Any]) -> str:
+    """Aviso de un pedido rechazado, antes de empezar o a medio lote, cuando los demás sí se guardaron.
+
+    La tabla se vuelve a leer y lo que se escribió en él ya no está en pantalla: se dice qué era.
+    """
+    why = "; ".join(reason.removeprefix(f"{identifier}: ").removesuffix(f" {RECAPTURE_HINT}").rstrip(".")
+                    for reason in reasons)
+    typed = captured({column: value or "vacío" for column, value in delta.items()}, delta)
+    return f"{identifier} no se guardó: {why}. {typed}. Revisa el pedido y, si hace falta, vuelve a capturarlo."
+
+
 def save_order_batch(
-    identifiers: list[str], save_one, *, styles: dict[str, Any] | None = None
+    identifiers: list[str], save_one, *, styles: dict[str, Any] | None = None,
+    deltas: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Guarda pedido por pedido y devuelve (folios guardados, avisos).
 
@@ -6962,7 +7142,8 @@ def save_order_batch(
     Google sí, salvo la cuota por minuto: se espera y se sigue con el mismo
     pedido (ver wait_out_quota). Los avisos nombran lo que falló y lo que no se
     intentó, porque la tabla se vuelve a leer y esos cambios ya no están en
-    pantalla. Lo que ``save_one`` deje en ``styles`` se pinta al final.
+    pantalla; con ``deltas`` ({folio: lo capturado}), el del pedido que alguien
+    cambió también dice qué era. Lo que ``save_one`` deje en ``styles`` se pinta al final.
     """
 
     saved, errors = [], []
@@ -6977,7 +7158,8 @@ def save_order_batch(
             if not outcome.get("error"):
                 saved.append(identifier)
                 continue
-            errors.append(f"{identifier}: {outcome['error']}")
+            errors.append(rejected_order_text(identifier, [outcome["rejected"]], deltas[identifier])
+                          if deltas and outcome.get("rejected") else f"{identifier}: {outcome['error']}")
             if outcome.get("service_error"):
                 if pending := identifiers[position:]:
                     errors.append(f"No se intentó guardar: {', '.join(pending)}. Repite el cambio en esos pedidos.")
@@ -7011,6 +7193,7 @@ def save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, current
 def _save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, changes: list[tuple[str, dict[str, Any]]],
                             current_user: str, select_catalog: dict | None, reactivate: bool,
                             manual_stage: bool) -> tuple[list[str], list[str]]:
+    """El problema de un pedido no detiene a los demás; si ninguno pasa, la tabla se queda como está."""
     if not can_edit_orders(current_user):
         return [], ["Tu usuario no tiene permiso para editar pedidos."]
     manual_targets = edited.attrs.get("manualStageTargets", {})
@@ -7024,14 +7207,20 @@ def _save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, change
         fresh = canonical_workbench_df(wait_out_quota(lambda: read_sheet_df(SHEET_ESTATUS)))
     except Exception as exc:
         return [], [f"No se guardó nada; tus cambios siguen en la tabla. {save_error_text(exc)}"]
+
+    def problems(orders: list[tuple[str, dict[str, Any]]]) -> list[str]:
+        return validate_workbench_changes(
+            original, fresh, orders, current_user, select_catalog=select_catalog,
+            reactivate=reactivate, manual_stage=manual_stage, manual_stage_ids=manual_ids)
+
     try:
-        errors = wait_out_quota(lambda: validate_workbench_changes(
-            original, fresh, changes, current_user, select_catalog=select_catalog,
-            reactivate=reactivate, manual_stage=manual_stage, manual_stage_ids=manual_ids))
+        # Sin pedidos sólo revisa lo que vale para todo el lote.
+        general, rejected = wait_out_quota(lambda: (problems([]), {
+            identifier: reasons for identifier, delta in changes if (reasons := problems([(identifier, delta)]))}))
     except Exception as exc:  # El pago se revisa en TIEMPOS_APARATOS.
-        errors = [f"No se guardó nada; tus cambios siguen en la tabla. {save_error_text(exc)}"]
-    if errors:
-        return [], errors
+        return [], [f"No se guardó nada; tus cambios siguen en la tabla. {save_error_text(exc)}"]
+    if general or len(rejected) == len(changes):
+        return [], general or [reason for reasons in rejected.values() for reason in reasons]
     deltas = dict(changes)
     styles: dict[str, Any] = {}
 
@@ -7081,7 +7270,10 @@ def _save_workbench_changes(original: pd.DataFrame, edited: pd.DataFrame, change
                         f"el aparato sí quedó guardado, pero faltó ajustar su plazo. {save_error_text(exc)}"}
         return result
 
-    return save_order_batch([identifier for identifier, _ in changes], save_one, styles=styles)
+    saved, errors = save_order_batch([identifier for identifier, _ in changes if identifier not in rejected],
+                                     save_one, styles=styles, deltas=deltas)
+    return saved, [*(rejected_order_text(identifier, reasons, deltas[identifier])
+                     for identifier, reasons in rejected.items()), *errors]
 
 
 @uninterrupted
@@ -7139,6 +7331,7 @@ def reset_workbench() -> None:
     """Invalida la fotografía y la clave de las tres tablas después de una operación explícita."""
     st.session_state.pop("workbench_snapshot", None)
     st.session_state.pop("workbench_save_errors", None)
+    st.session_state.pop("workbench_sent_save_errors", None)
     for prefix in ("workbench", "workbench_sent", "workbench_paused"):
         forget_workbench_edits(prefix)
 
@@ -7158,6 +7351,8 @@ def discard_workbench_table(prefix: str) -> None:
     if prefix == "workbench":
         order_detail.clear_drafts("apparatus")
         st.session_state.pop("workbench_save_errors", None)
+    elif prefix == "workbench_sent":
+        st.session_state.pop("workbench_sent_save_errors", None)
     forget_workbench_edits(prefix)
     if not workbench_pending_count():
         # Nada más depende de esta fotografía: se muestra lo último de la hoja.
@@ -7376,12 +7571,13 @@ def render_workbench_case_actions(selected: pd.DataFrame, current_user: str, pen
     if pending:
         st.info("Guarda o descarta los cambios de la tabla antes de usar las acciones del pedido.")
         return
+    batch = st.container()  # Siempre está: si aparece o se quita lo del lote, la ficha no se vuelve a montar.
     if len(selected) > 1:
-        st.markdown(f"### Pedidos seleccionados · {len(selected)}")
+        batch.markdown(f"### Pedidos seleccionados · {len(selected)}")
     # Cualquier acción de aquí reconstruye las tablas y borraría lo elegido en Enviados o Pausados.
     form_pending = bool(order_detail.pending_count("apparatus")) or workbench_archive_pending()
     if len(selected) > 1 and not form_pending and can_edit_orders(current_user):
-        with st.expander("⚡ Cambiar etapa de los seleccionados", expanded=True):
+        with batch.expander("⚡ Cambiar etapa de los seleccionados", expanded=True):
             options = workbench_batch_stages(selected, current_user)
             target = st.selectbox("Etapa para todos", options, index=None,
                 placeholder="Selecciona una etapa común", format_func=lambda value: display_selectbox_value(STATUS_COLUMN, value),
@@ -7394,9 +7590,10 @@ def render_workbench_case_actions(selected: pd.DataFrame, current_user: str, pen
                 rerun_active_tab()
     print_cases = selected[selected[STATUS_COLUMN].isin(USER_TAB_STATUSES["Lesly"])]
     if len(selected) > 1 and not form_pending and not print_cases.empty and user_can_edit_tab(current_user, "Lesly"):
-        with st.expander("Impresión y avance por lote", expanded=False):
+        with batch.expander("Impresión y avance por lote", expanded=False):
             render_lesly_tab(current_user, selected_cases=print_cases)
-    row = order_detail.choose_order(detail_rows, "apparatus", ID_COLUMN)
+    with batch:
+        row = order_detail.choose_order(detail_rows, "apparatus", ID_COLUMN)
     if row is None:
         return
     identifier = row[ID_COLUMN]
@@ -7408,6 +7605,9 @@ def render_workbench_case_actions(selected: pd.DataFrame, current_user: str, pen
             (signal, WORKBENCH_SIGNAL_COLORS.get(signal, WORKBENCH_SIGNAL_COLORS["⚪ Sin medición"])),
             *workbench_schedule_chips(row),
         ], workbench_signal_detail(signal, row.get("DETALLE SEMÁFORO", "")))
+        timed_id, timer_note = st.session_state.pop("stage_timer_note", ("", ""))
+        if timed_id == identifier:
+            st.success(timer_note)
         render_workbench_order_editor(row, current_user)
         if (len(selected) <= 1 and row[STATUS_COLUMN] == "LISTO P/SINTERIZADO"
                 and not is_case_marked_for_printing(row)
@@ -7436,6 +7636,19 @@ def render_workbench_case_actions(selected: pd.DataFrame, current_user: str, pen
                 if payment.open:
                     render_pagos_tab(current_user, selected_row=row)
         with st.expander("🛠️ Historial y opciones avanzadas", expanded=False):
+            if not form_pending and can_initialize_stage_timer(row, current_user):
+                st.caption("Úsalo si falta el inicio o hay registros inconsistentes. Mantiene la etapa actual, "
+                           "cierra las mediciones abiertas e inicia una nueva desde ahora. "
+                           "No recupera el tiempo transcurrido anteriormente; la acción queda en el historial."
+                           + (f" En las etapas de Stefano puede contar desde {STEFANO_SENT_COLUMN}."
+                              if stage_role(row[STATUS_COLUMN]) == "planner" else ""))
+                if st.button("⏱️ Iniciar conteo de esta etapa desde ahora", key=f"repair_apparatus_{identifier}",
+                             help="No cambia el STATUS; cierra mediciones incoherentes y comienza a contar desde ahora."):
+                    problem = initialize_stage_timer(identifier=identifier, row=row, current_user=current_user)
+                    if problem:
+                        st.error(problem)
+                    else:
+                        rerun_active_tab()
             st.markdown("#### 🕘 Historial del pedido")
             history = canonical_workbench_df(times)
             if ID_COLUMN in history:
@@ -7621,8 +7834,9 @@ def render_sent_workbench(table: pd.DataFrame, current_user: str) -> None:
         saved, errors = st.session_state.pop("workbench_sent_feedback")
         if saved:
             st.toast(f"Etapa guardada: {', '.join(saved)}.", icon="✅")
-        for error in errors:
-            st.error(error)
+        st.session_state["workbench_sent_save_errors"] = errors
+    for error in st.session_state.get("workbench_sent_save_errors", []):
+        st.error(error)
     expander_key = "workbench_sent_expanded"
     if sent_pending and not st.session_state.get(expander_key):
         # Cerrar el expander desmontaría la grilla y las etapas elegidas se
@@ -7939,7 +8153,7 @@ def render_workbench(current_user: str) -> None:
                 # La tabla se reconstruye por completo al guardar (nueva clave
                 # de grilla); sin esto el scroll siempre vuelve al principio.
                 if changed_ids:
-                    st.session_state["workbench_scroll_to_id"] = changed_ids[0]
+                    st.session_state["workbench_scroll_to_id"] = (saved or changed_ids)[0]
                     st.session_state["workbench_scroll_to_column"] = edited.attrs.get("lastColumn")
                 rerun_active_tab()
         discard_col.button("Descartar cambios", disabled=not workbench_active_pending_count(),
@@ -7964,12 +8178,17 @@ def render_workbench(current_user: str) -> None:
         ):
             pause_workbench_cases(selected_ids, filtered, current_user)
             rerun_active_tab()
-        count_col.caption(f"{len(changes) + order_detail.pending_count('apparatus')} pedidos con cambios pendientes")
+        count_col.caption(f"{len(changes) + order_detail.pending_count('apparatus')} pedidos con cambios pendientes"
+                          + nothing_left(key, edited, changes), unsafe_allow_html=True)
         for error in st.session_state.get("workbench_save_errors", []):
             st.error(error)
         render_workbench_case_actions(selected, current_user, bool(changes))
     else:
         st.info("No hay pedidos que coincidan con los filtros.")
+        for error in st.session_state.get("workbench_save_errors", []):
+            st.error(error)
+    # Si el pedido salió del filtro no hubo ficha donde decirlo: más tarde, en otra etapa, ya no sería cierto.
+    st.session_state.pop("stage_timer_note", None)
 
     render_paused_workbench(
         paused_table,
@@ -8059,7 +8278,9 @@ def render_workbench_tabs(current_user: str) -> None:
             st.session_state["workbench_active_tab"] = label
             # Aquí y no sólo en main(): los clics de una pestaña no pasan por ahí.
             try:
-                if "workbench_snapshot" not in st.session_state:  # Con la tabla abierta, un error la cerraría.
+                # Con la tabla abierta un error la cerraría; el buscador y los Forms no usan los tiempos.
+                if "workbench_snapshot" not in st.session_state and label not in (
+                        case_search.TAB_LABEL, APP_TAB_OPTIONS["estefano"]):
                     ensure_tiempos_headers()
                 if label == "📋 Seguimiento":
                     render_workbench(current_user)
@@ -8593,6 +8814,7 @@ def render_new_session_notice() -> None:
     Si el servidor se reinicia, o tras más de dos minutos sin conexión, la página
     vuelve sola pero con una sesión nueva, y Streamlit no lo dice. El navegador
     recuerda la clave de su sesión y nota el cambio. En la TV no hay quien lo lea.
+    De paso instala, una vez por página, la pregunta del navegador antes de recargar o cerrar.
     """
     session = st.session_state.setdefault("lab_page_session", uuid4().hex)
     show = "false" if forms_notice_hidden() else "true"
@@ -8601,6 +8823,11 @@ def render_new_session_notice() -> None:
         (function () {
           var page = window.parent, doc = page.document, session = "@@SESSION@@", before = page.__labSession;
           var login = "@@LOGIN@@", tables = page.labTables || {};
+          try {
+            var ask = doc.createElement("script");
+            ask.textContent = @@ASK@@;
+            doc.head.appendChild(ask).remove();
+          } catch (e) {}  // Es un extra: el aviso de abajo sale de todos modos.
           if (login) Object.keys(tables).forEach(function (kind) {
             if (tables[kind].session !== login) delete tables[kind];
           });
@@ -8626,7 +8853,8 @@ def render_new_session_notice() -> None:
           box.append(text, close);
           doc.body.appendChild(box);
         })();
-        </script>""".replace("@@SESSION@@", session).replace("@@SHOW@@", show).replace("@@LOGIN@@", password_session()),
+        </script>""".replace("@@SESSION@@", session).replace("@@SHOW@@", show).replace("@@LOGIN@@", password_session())
+        .replace("@@ASK@@", json.dumps(ASK_BEFORE_LEAVING)),
         height=0,
     )
 

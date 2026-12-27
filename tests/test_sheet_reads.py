@@ -162,24 +162,24 @@ def test_renamed_tab_is_named_in_the_message_instead_of_an_internal_error(google
     assert "«ESTATUS APARATOS»" in access.google_error_text(missing.value)
 
 
-@pytest.mark.parametrize("module, book, log", [(lab, "lab", lab.SHEET_TIEMPOS), (align, "ali", align.SHEET_TIMES)])
-def test_renamed_time_log_is_named_and_never_replaced_by_an_empty_one(google, monkeypatch, module, book, log):
+@pytest.mark.parametrize("once_open", [True, False])
+@pytest.mark.parametrize("module, book, log", [
+    (lab, "lab", lab.SHEET_TIEMPOS), *((align, "ali", log) for log in align.ORDER_TIME_SHEETS.values())])
+def test_missing_time_log_is_named_and_never_replaced_by_an_empty_one(google, monkeypatch, module, book, log, once_open):
+    """La renombraron con la app abierta, o ya no estaba cuando arrancó."""
     now = [1000.0]
     monkeypatch.setattr(access.time, "monotonic", lambda: now[0])
     created = []
     monkeypatch.setattr(access.Workbook, "add_worksheet", lambda self, title, **_: created.append(title))
     google.books[book].setdefault(log, (8, []))
-    module.get_worksheet(log)
+    if once_open:
+        module.get_worksheet(log)
     google.books[book]["RESPALDO"] = google.books[book].pop(log)
     module.get_worksheet.clear()
     now[0] += 600
     with pytest.raises(gspread.WorksheetNotFound) as missing:
         module.get_worksheet(log)
     assert f"«{log}»" in access.google_error_text(missing.value) and not created
-    # La que nunca existió sí se crea.
-    lab.st.cache_resource.clear()
-    module.get_worksheet(log)
-    assert created == [log]
 
 
 def test_column_order_is_read_once_for_everybody_and_again_after_saving(google, monkeypatch):
@@ -258,9 +258,35 @@ def after_a_minute(now):
     now[0] += 600
 
 
-@pytest.mark.parametrize("renamed", [align.SHEET_POLANCO, align.SHEET_TIMES])
-def test_the_board_never_counts_zero_for_a_renamed_tab(google, monkeypatch, renamed):
+@pytest.mark.parametrize("once_open", [True, False])
+@pytest.mark.parametrize("gone, shown", [([align.SHEET_AERIS_TIMES], ["Alineadores", "Polanco"]),
+                                         ([align.SHEET_TIMES, align.SHEET_POLANCO_TIMES], ["AERIS"])])
+def test_the_board_names_a_missing_time_log_and_keeps_showing_the_other_sheets(
+        google, monkeypatch, gone, shown, once_open):
+    """La borraron con el tablero abierto, o ya no estaba cuando arrancó."""
     now = [1000.0]
+    monkeypatch.setattr(access.time, "monotonic", lambda: now[0])
+    read = lambda: align.load_board_model(align.BOARD_ALL_SOURCES, screen=True)
+    tabs = board_sheets(google)
+    if once_open:
+        assert read()["total"] == 3 and not read()["stale"]
+        align.read_order_values.clear(), align.read_times_values.clear()
+    for log in gone:
+        del tabs[log]
+    for _ in range(3):
+        model = read()
+        assert model["sources"] == [(label, 1) for label in shown] and model["total"] == len(shown)
+        assert all(f"«{log}»" in model["stale"] for log in gone)
+        after_a_minute(now)
+    for log in align.ORDER_TIME_SHEETS.values():
+        tabs.pop(log, None)
+    with pytest.raises(gspread.WorksheetNotFound) as missing:  # Sin ninguna no hay nada que mostrar.
+        read()
+    assert f"«{align.SHEET_TIMES}»" in access.google_error_text(missing.value)
+
+
+def test_the_board_never_counts_zero_for_a_renamed_tab(google, monkeypatch):
+    now, renamed = [1000.0], align.SHEET_POLANCO
     monkeypatch.setattr(access.time, "monotonic", lambda: now[0])
     read = lambda: align.load_board_model(align.BOARD_ALL_SOURCES, screen=True)
     tabs = board_sheets(google)
