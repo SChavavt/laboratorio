@@ -433,9 +433,9 @@ la próxima fecha y la entrega estimada junto al semáforo.
   directamente en la cuadrícula. Se conservan autorización de anticipo,
   comprobantes, fechas automáticas, archivos S3 y bitácora de transiciones.
   Agregar sólo el comprobante a un pago ya registrado cuenta como última edición
-  del pedido, pero conserva la fecha del
-  primer guardado, quién lo validó y la autorización del anticipo; la fecha
-  cambia cuando cambia el pago (de anticipo a total o al autorizarlo). Lo que se
+  del pedido, pero conserva la fecha del primer guardado, quién lo validó y la
+  autorización del anticipo; la fecha cambia cuando cambia el pago (de anticipo a
+  total o al autorizarlo). Lo que se
   autorizó en otra etapa no aparece marcado en ésta. Si el comprobante o la
   autorización cambian mientras el panel está abierto, no se guarda: el panel lo
   dice, enseña cómo quedó y conserva lo capturado para volver a guardar. Un pago
