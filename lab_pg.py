@@ -5627,20 +5627,37 @@ def save_payment(
     """Guarda el pago en el pedido y después en su registro de tiempo.
 
     Devuelve por qué no se guardó, o "" si ya quedó en el pedido. En ese orden
-    un pago que alguien cambió se rechaza antes de autorizar el avance.
+    un pago que alguien cambió se rechaza antes de autorizar el avance. Si es el
+    pago ya registrado (sólo se agregó el comprobante) conserva la fecha y quién
+    lo validó.
     """
 
     expected = {column: get_row_value_by_column(row, column, "") for column in (STATUS_COLUMN, "PAGO")}
+    current_status = normalize_status_alias(expected[STATUS_COLUMN])
+    tiempo_changes = build_payment_authorization_changes(
+        payment_status=payment_status, receipt_value=receipt_value, current_user=current_user,
+        authorized_advance=authorized_advance)
+    estatus_changes = build_payment_estatus_changes(
+        current_status=current_status, payment_status=payment_status,
+        can_advance=tiempo_changes["PUEDE_AVANZAR"] == "Sí", today=app_today())
+    registered = next((values for _, values in open_tiempo_rows(tiempos_values, identifier)), {})
+    if (clean_display_value(clean_cell(expected["PAGO"]).strip()).upper() == payment_status
+            and normalize_status_alias(registered.get(STATUS_COLUMN, "")) == current_status
+            and all(clean_cell(registered.get(column, "")).strip() == tiempo_changes[column]
+                    for column in ("PAGO_ESTADO", "PUEDE_AVANZAR"))):
+        tiempo_changes = {column: value for column, value in tiempo_changes.items()
+                          if column not in ("PAGO_FECHA", "PAGO_VALIDADO_POR")
+                          or not clean_cell(registered.get(column, "")).strip()}
+        estatus_changes = {column: value for column, value in estatus_changes.items()
+                           if column == "PAGO" or not clean_cell(get_row_value_by_column(row, column, "")).strip()}
+        # Sólo se llena si sigue vacía: con una pantalla vieja taparía la fecha que puso otra persona.
+        expected.update({column: "" for column in estatus_changes if column != "PAGO"})
     if receipt_file is not None:
         receipt_value, problem = upload_if_unchanged("pagos", identifier, [receipt_file], expected)
         if problem:
             return problem
-    tiempo_changes = build_payment_authorization_changes(
-        payment_status=payment_status, receipt_value=receipt_value, current_user=current_user,
-        authorized_advance=authorized_advance)
-    result = update_row_by_columna_1(identifier, build_payment_estatus_changes(
-        current_status=normalize_status_alias(expected[STATUS_COLUMN]), payment_status=payment_status,
-        can_advance=tiempo_changes["PUEDE_AVANZAR"] == "Sí", today=app_today()), expected_values=expected)
+        tiempo_changes["PAGO_COMPROBANTE"] = receipt_value
+    result = update_row_by_columna_1(identifier, estatus_changes, expected_values=expected)
     if not result["success"]:
         return result["error"] or "No se pudo guardar el pago."
     problems = [f"{identifier}: {result['warning']}"] if result.get("warning") else []
@@ -6132,9 +6149,12 @@ def render_pagos_tab(current_user: str, selected_row: pd.Series | None = None) -
     elif selected_payment_status == "ANTICIPO":
         authorize_advance = st.checkbox(
             "Autorizar cambios de STATUS con anticipo",
-            value=False,
+            # Un anticipo ya autorizado sigue autorizado aunque sólo se agregue el comprobante.
+            value=current_payment_status == "ANTICIPO"
+            and clean_cell(active_payment.get("PUEDE_AVANZAR", "")).strip() == "Sí",
             disabled=not can_edit or not active_payment_required,
-            key=f"autoriza_anticipo_{selected_id}",
+            # Con el registro y lo guardado en la clave, lo marcado antes no pasa a otro pago.
+            key=f"autoriza_anticipo_{selected_id}_{active_payment.get('ID_LOG', '')}_{active_payment.get('PAGO_ESTADO', '')}",
         )
         if authorize_advance:
             st.warning("El anticipo quedará autorizado para avanzar de STATUS.")

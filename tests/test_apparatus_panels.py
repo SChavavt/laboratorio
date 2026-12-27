@@ -208,6 +208,36 @@ def test_payment_without_its_time_is_told_and_can_be_repeated(book, payment):
     assert not errors(at) and book.find("002", TIEMPOS)["PUEDE_AVANZAR"] == "Sí"
 
 
+@pytest.mark.parametrize("paid, state, advances, change, saved", [
+    # Sólo el comprobante: es el mismo pago.
+    ("ANTICIPO", "Anticipo autorizado", "Sí", None, ("Anticipo autorizado", "Sí", "Vero", "2026-12-10", "2026/12/10")),
+    ("TOTAL", "Aprobado", "Sí", None, ("Aprobado", "Sí", "Vero", "2026-12-10", "2026/12/10")),
+    ("ANTICIPO", "Anticipo registrado", "No", None, ("Anticipo registrado", "No", "Vero", "2026-12-10", "")),
+    # Cambió el pago: cuenta desde hoy.
+    ("ANTICIPO", "Anticipo autorizado", "Sí", "TOTAL", ("Aprobado", "Sí", "Jime", "2026-12-24", "2026/12/24")),
+    ("ANTICIPO", "Anticipo registrado", "No", "authorize", ("Anticipo autorizado", "Sí", "Jime", "2026-12-24", "2026/12/24")),
+    ("TOTAL", "Pendiente", "No", None, ("Aprobado", "Sí", "Jime", "2026-12-24", "2026/12/24"))])
+def test_the_payment_date_moves_only_with_the_payment(book, panel, storage, paid, state, advances, change, saved):
+    before = {"PAGO_FECHA": "2026-12-10 09:00:00", "PAGO_VALIDADO_POR": "Vero"} if state != "Pendiente" else {}
+    book.rows[ESTATUS][1].append("FECHA PAGO CONFECCION")
+    book.rows[ESTATUS][3] = [*order("002", "PAGO CONFECCIÓN", PAGO=paid),
+                             "2026/12/10" if state != "Pendiente" and advances == "Sí" else ""]
+    book.rows[TIEMPOS][2] = log(2, "002", "PAGO CONFECCIÓN", **{
+        **app.get_payment_defaults("PAGO CONFECCIÓN"), "PAGO_ESTADO": state, "PUEDE_AVANZAR": advances, **before})
+    at = panel("render_pagos_tab", "002")
+    assert [box.value for box in at.checkbox] == ([advances == "Sí"] if paid == "ANTICIPO" else [])
+    if change == "TOTAL":
+        at.selectbox[0].select("TOTAL").run()
+    elif change:
+        at.checkbox[0].check().run()
+    at.file_uploader[0].set_value(RECEIPT).run()
+    press(at, "Guardar estado del pago")
+    timed, [key] = book.find("002", TIEMPOS), storage.objects
+    assert not errors(at) and timed["PAGO_COMPROBANTE"] == key
+    assert (timed["PAGO_ESTADO"], timed["PUEDE_AVANZAR"], timed["PAGO_VALIDADO_POR"], timed["PAGO_FECHA"][:10],
+            book.find("002")["FECHA PAGO CONFECCION"]) == saved
+
+
 def test_payment_panel_says_the_order_was_moved(book, payment):
     at = payment()
     book.rows[TIEMPOS][2] = log(2, "002", "EN PLANEACIÓN", PAGO_REQUERIDO="No")
