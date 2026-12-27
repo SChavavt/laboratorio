@@ -4,6 +4,7 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
+from streamlit.proto.WidgetStates_pb2 import WidgetStates
 from streamlit.runtime.scriptrunner import get_script_run_ctx
 from streamlit.runtime.scriptrunner_utils.script_requests import RerunData
 from streamlit.testing.v1 import AppTest
@@ -516,6 +517,26 @@ def test_the_page_forgets_a_saved_table_that_was_left_without_orders(table, iden
      "workbench_paused": lambda: at.button(key="save_paused_workbench")}[table]().click().run()
     assert not at.exception and sheet_row(at, identifier)[app.STATUS_COLUMN] != before
     assert left_in_page(at, {saved: "s1", other: "s1"}) == [other]
+
+
+def test_a_section_whose_title_changed_does_not_break_the_other_tabs():
+    """«Confección en pausa · 2» pasó a «· 1» al reactivar: el navegador sigue mandando la de antes y cada búsqueda fallaba."""
+    at = AppTest.from_string(f"""
+import sys
+sys.path.insert(0, {str(ROOT)!r})
+import streamlit as st
+from grid_interactions import forget_saved_tables
+if paused := st.session_state["paused"]:
+    st.expander(f"Confección en pausa · {{paused}}", key="seccion", on_change="rerun")
+forget_saved_tables()
+""")
+    browser = WidgetStates()
+    for paused in (2, 1, 0, 0):
+        at.session_state["paused"] = paused
+        at._run(browser)
+        assert not at.exception
+        if paused == 2:
+            browser.widgets.add(id=at.get("expander")[0].proto.id, bool_value=True)
 
 
 def test_the_page_forgets_the_tables_of_whoever_was_there_before_a_password_login():
