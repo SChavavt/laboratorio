@@ -5528,6 +5528,7 @@ def initialize_stage_timer(*, identifier: str, row: pd.Series, current_user: str
         noted, note = st.session_state.get("stage_timer_note", ("", ""))
         if noted != identifier:
             note = f"El conteo de esta etapa ya estaba en marcha desde {format_short_datetime(start)}; no se abrió otro."
+            add_status_change_note(f"{identifier}: {note}")  # Sin «Guardado»: no se escribió nada.
     else:
         note = "Medición iniciada en la etapa actual."
         try:
@@ -5541,8 +5542,8 @@ def initialize_stage_timer(*, identifier: str, row: pd.Series, current_user: str
             return (f"No se terminó de iniciar el conteo de {identifier}. {save_error_text(exc)} "
                     "Pulsa Actualizar datos y vuelve a intentar"
                     + ("; después revisa si hay que capturar otra vez su pago." if status in PAYMENT_STATUSES else "."))
+        st.session_state["workbench_feedback"] = ([f"{identifier}: {note}"], [])
     reset_workbench()
-    st.session_state["workbench_feedback"] = ([f"{identifier}: {note}"], [])
     st.session_state["stage_timer_note"] = (identifier, note)
     return ""
 
@@ -8096,6 +8097,8 @@ def render_workbench(current_user: str) -> None:
         render_workbench_case_actions(selected, current_user, bool(changes))
     else:
         st.info("No hay pedidos que coincidan con los filtros.")
+    # Si el pedido salió del filtro no hubo ficha donde decirlo: más tarde, en otra etapa, ya no sería cierto.
+    st.session_state.pop("stage_timer_note", None)
 
     render_paused_workbench(
         paused_table,

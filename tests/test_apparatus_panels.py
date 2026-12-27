@@ -17,7 +17,7 @@ import save_guard
 import test_apparatus_saves
 from test_apparatus_saves import ESTATUS, HEADERS, PAGE_STATE, ROOT, TIEMPOS, api_error, log, open_stages, order
 
-book = test_apparatus_saves.book  # El libro en memoria (fixture).
+book, page = test_apparatus_saves.book, test_apparatus_saves.page  # El libro en memoria y Seguimiento (fixtures).
 
 SECRETS = {"aws": {"aws_access_key_id": "demo", "aws_secret_access_key": "demo", "aws_region": "us-east-1",
                    "s3_bucket_name": "archivos"}}
@@ -421,6 +421,8 @@ def test_the_time_never_starts_twice_nor_in_a_stage_already_left(book, monkeypat
     before = [list(entry) for entry in book.rows[TIEMPOS]]
     app.st.session_state.clear()
     assert not start() and "ya estaba en marcha desde" in app.st.session_state["stage_timer_note"][1]
+    # No se escribió nada: el aviso flotante no dice «Guardado».
+    assert "ya estaba" in app.st.session_state["status_change_notes"][0] and "workbench_feedback" not in app.st.session_state
     book.rows[ESTATUS][3][2] = "ARENADO (EN CONFECCIÓN)"
     assert "002 ya no está en LISTO P/CONFECCIÓN: ahora está en ARENADO" in start()
     book.rows[ESTATUS].append(order("002", LAB))
@@ -430,6 +432,23 @@ def test_the_time_never_starts_twice_nor_in_a_stage_already_left(book, monkeypat
     assert google_access.DOWN_TEXT in start()
     assert "no tiene permiso" in app.initialize_stage_timer(identifier="002", row=row, current_user="Juan")
     assert book.rows[TIEMPOS] == before
+
+
+def test_the_notice_of_the_timer_never_waits_for_another_stage(book, page):
+    book.rows[ESTATUS][3][2] = LAB
+    book.rows[TIEMPOS].pop(2)
+    at = page()
+
+    def look(signal):
+        at.session_state[app.WORKBENCH_SIGNAL_FILTER_KEY] = signal
+        at.session_state["workbench_selected_ids"] = ["002"]
+        return at.run()
+
+    press(look("⚪ Sin medición"), START_TIMER)
+    assert open_stages(book, "002") == [LAB] and not has_timer(at)  # Ya se mide: salió del filtro y no hay ficha.
+    assert any("Medición iniciada" in toast.value for toast in at.toast)
+    look("Todos")
+    assert not at.exception and any("Historial" in one.label for one in at.expander) and not at.success
 
 
 # ==============================
