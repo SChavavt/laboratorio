@@ -2315,11 +2315,12 @@ def registered_payment(rows: list[dict[str, Any]]) -> dict[str, str]:
     """Pago ya capturado en los registros abiertos de una etapa de pago; {} si no hay.
 
     Sólo se lee del registro abierto: el que lo reemplaza debe llevarlo. Si hay
-    varios manda el autorizado.
+    varios manda el primero ya capturado, que es donde se guarda el pago: otro
+    más nuevo puede ser una copia de lo que después se retiró.
     """
 
     rows = sorted(({column: clean_cell(row.get(column, "")).strip() for column in PAYMENT_LOG_COLUMNS} for row in rows),
-                  key=lambda row: (row["PUEDE_AVANZAR"] != "Sí", row["PAGO_ESTADO"] in ("", "Pendiente")))
+                  key=lambda row: row["PAGO_ESTADO"] in ("", "Pendiente"))
     receipt = next((row["PAGO_COMPROBANTE"] for row in rows if row["PAGO_COMPROBANTE"]), "")
     return {**(rows[0] if rows and rows[0]["PAGO_ESTADO"] else {}), **({"PAGO_COMPROBANTE": receipt} if receipt else {})}
 
@@ -6281,7 +6282,7 @@ def render_pagos_tab(current_user: str, selected_row: pd.Series | None = None) -
 
     pressed = st.button("💾 Guardar estado del pago", disabled=not can_edit or not active_payment_required,
                         key=f"pago_guardar_{selected_id}")
-    if on_screen != saved:
+    if on_screen != saved and active_payment_required:  # Si ya no está en pago, arriba se dice y no hay qué pulsar.
         st.warning(PAYMENT_CHANGED)
     elif pressed and not upload_was_lost(receipt_key, comprobante_file):
         problem = save_payment(

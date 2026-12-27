@@ -324,10 +324,13 @@ def test_a_payment_and_the_timer_of_the_same_order_wait_for_each_other(book, pan
 
 
 def test_payment_panel_says_the_order_was_moved(book, payment):
+    book.rows[TIEMPOS][2] = log(2, "002", "PAGO CONFECCIÓN", PAGO_REQUERIDO="Sí", PAGO_COMPROBANTE="https://example.invalid/r")
     at = payment()
     book.rows[TIEMPOS][2] = log(2, "002", "EN PLANEACIÓN", PAGO_REQUERIDO="No")
     at.run()
     assert any("EN PLANEACIÓN" in warning.value and "Actualizar datos" in warning.value for warning in at.warning)
+    # Ese aviso basta: el del pago que cambió pide pulsar un botón que aquí está apagado.
+    assert not any("Este pago cambió" in warning.value for warning in at.warning)
 
 
 def test_payment_panel_that_cannot_be_read_lets_retry(book, payment):
@@ -530,6 +533,15 @@ def test_a_timer_that_google_left_halfway_keeps_the_payment(book, card, step, st
     assert not errors(at) and open_stages(book, "002") == ["PAGO CONFECCIÓN"]
     opened = book.all("002", TIEMPOS)[-1]
     assert not opened["FECHA_FIN"] and {column: opened[column] for column in paid} == paid
+
+
+def test_a_payment_withdrawn_after_a_timer_left_halfway_is_not_authorised_again(book, card):
+    """Quedaron abiertos el registro donde se retiró el pago y su copia, todavía autorizada."""
+    withdrawn = {"PAGO_ESTADO": "No autorizado", "PUEDE_AVANZAR": "No"}
+    at = card("PAGO CONFECCIÓN", withdrawn, {"PAGO_ESTADO": "Anticipo autorizado", "PUEDE_AVANZAR": "Sí"})
+    press(at, START_TIMER)
+    opened = book.all("002", TIEMPOS)[-1]
+    assert open_stages(book, "002") == ["PAGO CONFECCIÓN"] and {column: opened[column] for column in withdrawn} == withdrawn
 
 
 def test_the_notice_of_the_timer_never_waits_for_another_stage(book, page):
