@@ -439,7 +439,12 @@ Usa el mismo registro que ARTTD JIMENA en app_v, para que almacén las vea igual
     texto.
   - Si los datos son de otro destinatario que el ya escrito, se reemplaza toda la
     dirección para no mezclar dos clientes; si son del mismo, sólo se completan los
-    campos que vienen. Debajo de los botones se ve qué se llenó y qué falta.
+    campos que vienen. Si trae otra calle u otro C.P., los datos del lugar que no
+    vienen (interior, municipio, referencias…) se conservan y un aviso dice cuáles
+    quedaron de la dirección anterior; sigue ahí, aunque se vuelva a llenar, hasta que
+    se cambien o los traiga otra lectura. La misma calle escrita de otra forma («C.» o
+    «Calle», «N°» o «No.», el interior en el mismo renglón) no avisa. Debajo de los
+    botones se ve qué se llenó y qué falta.
   - El OCR usa `tesseract` en el servidor (`packages.txt`); la lectura de PDFs,
     `pdfplumber`. Nada se manda a servicios externos.
 - **📦 Guías cargadas**: sólo solicitudes de guía (`Tipo_Envio = 📋 Solicitudes de
@@ -447,9 +452,17 @@ Usa el mismo registro que ARTTD JIMENA en app_v, para que almacén las vea igual
   último mes, en `data_pedidos` (En curso) y `datos_pedidos` (Histórico). Tiene
   filtros por quién solicitó, últimos 7 días, fecha o rango, y el botón para
   abrir la guía. Si almacén subió varias, el botón abre la última y **Ver todas
-  las guías** las muestra una por una. Las solicitudes con el mismo folio,
-  destinatario y día se distinguen por la hora.
+  las guías** las muestra una por una. El enlace dura 12 h; si la página lleva más
+  tiempo abierta, hay que recargarla. Las solicitudes con el mismo folio,
+  destinatario y día se distinguen por la hora. Las que todavía no tienen guía
+  quedan arriba, en **⏳ En espera de guía**; las canceladas se ven al final de esa
+  lista con su estado, pero no cuentan como pendientes.
 - Las listas se releen cada 60 s, al registrar (sólo `data_pedidos`) y con
   **🔄 Actualizar guías** (las dos hojas).
 - Arriba de las pestañas aparece el aviso de solicitudes con guía cargada en las
-  últimas 12 h para `ARTTDJIM01`.
+  últimas 12 h para `ARTTDJIM01`. Se cuentan desde `Fecha_Completado`; si está
+  vacía, no se entiende o sólo trae la hora, desde `Hora_Registro`. Los filtros y el
+  orden de la lista siguen siendo por la fecha en que se solicitó; sólo **Mostrar
+  últimos 7 días** incluye además las que cuenta el aviso, para que se encuentren
+  aunque se hayan pedido antes. Las pedidas hace más de un mes no se listan ni se
+  avisan.

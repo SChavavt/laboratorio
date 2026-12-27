@@ -4,10 +4,11 @@ from pathlib import Path
 import sys
 
 import pandas as pd
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import guias_pg as guides
-from guias_clientes import build_client_directory, parse_address_payload, saved_address_label
+from guias_clientes import build_client_directory, parse_address_payload, saved_address_label, street_key
 
 GUIA = "📋 Solicitudes de Guía"
 HILDA = {
@@ -85,3 +86,15 @@ def test_una_hora_con_zona_no_quita_a_los_clientes_guardados():
 def test_sin_columna_de_direccion_no_hay_directorio():
     assert build_client_directory({"data_pedidos": pd.DataFrame([{"ID_Pedido": "PED-1"}])}) == []
     assert build_client_directory({}) == []
+
+
+@pytest.mark.parametrize("one, other, same", [
+    ("Av. Vieja 100 Int. 204", "Avenida Vieja #100", True), ("Juárez s/n Local 4", "Juarez S/N", True),
+    ("Av. Vieja 100-B, No. Interior 3", "Av. Vieja 100 B", True), ("C. Morelos 5", "Calle Morelos 5", True),
+    ("Av. Universidad N° 1000", "Av. Universidad No. 1000", True), ("5 Nte. 12", "5 Norte 12", True),
+    ("Calle 1 23", "Calle 12 3", False), ("5 Norte", "5 Sur", False), ("Privada C 5", "Privada 5", False),
+    ("Calle C 5", "Calle 5", False), ("Calle N 5", "Calle 5", False), ("C-5 20", "Calle 5 20", False),
+    ("Calle Interior 5", "Calle 5", False), ("Calle 5 No. 30 Int. 2", "Calle 5 No. 31 Int. 2", False),
+])
+def test_una_calle_escrita_distinto_es_la_misma_pero_dos_calles_nunca(one, other, same):
+    assert (street_key(one) == street_key(other)) is same

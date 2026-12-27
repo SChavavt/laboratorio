@@ -2,8 +2,10 @@
 from datetime import date, datetime
 import sys
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import gspread
 import pandas as pd
@@ -187,7 +189,7 @@ def sources():
          "Adjuntos_Guia": "https://b/g5.pdf", "id_vendedor": "ARTTDJIM01"},
         {"ID_Pedido": "PED-F", "Cliente": "OTRA VENDEDORA", "Vendedor_Registro": "BLANCA BRASILIA",
          "Tipo_Envio": guia, "Hora_Registro": "2026-09-23 09:00:00", "Adjuntos_Guia": "https://b/g6.pdf"},
-        # Sin nada en Adjuntos_Guia sigue en espera, sin importar Estado ni otras columnas.
+        # Sin nada en Adjuntos_Guia sigue en espera aunque diga Completado o tenga otras columnas.
         {"ID_Pedido": "PED-G", "Cliente": "COMPLETADA", "Vendedor_Registro": "ARTTD JIMENA", "Tipo_Envio": guia,
          "Hora_Registro": "2026-09-24 08:00:00", "Estado": "🟢 Completado", "Adjuntos_Guia": "  "},
         {"ID_Pedido": "PED-H", "Cliente": "DE SCHAVA", "Vendedor_Registro": "SCHAVA", "Tipo_Envio": guia,
@@ -249,12 +251,58 @@ def test_guide_cell_is_split_only_where_another_link_starts(cell, expected):
     assert guides.split_guide_urls(row["URLs_Guia"]) == expected
 
 
+def test_guide_link_still_opens_after_a_working_day(monkeypatch):
+    # Firma real de boto3 (no usa la red) con credenciales inventadas.
+    monkeypatch.setattr(guides, "_aws_config", lambda: {
+        "aws_access_key_id": "demo", "aws_secret_access_key": "demo", "aws_region": "us-east-1", "s3_bucket_name": "b"})
+    guides.guide_browser_url.clear()
+    before = time.time()
+    signed = parse_qs(urlsplit(guides.guide_browser_url("https://b.s3.us-east-1.amazonaws.com/PED-A/g1.pdf")).query)
+    guides.guide_browser_url.clear()
+    # Según la versión de la firma trae la hora en que vence o los segundos que dura.
+    lasts = int(signed["X-Amz-Expires"][0]) if "X-Amz-Expires" in signed else int(signed["Expires"][0]) - before
+    assert lasts == pytest.approx(12 * 3600, abs=60)
+
+
 def test_notice_counts_recent_uncleared_guides_of_arttd_jimena():
     summary = guides.summarize_session_guides(guides.build_guides_dataset(sources()), now=NOW)
     assert summary["total"] == 1 and summary["clientes"] == ["JUAN MEJIA"]
     assert guides.format_clients_preview(["A", "B", "C", "D"]) == "A, B y 2 más"
     assert guides.summarize_session_guides(pd.DataFrame(columns=guides.GUIDE_COLUMNS)) == {
         "total": 0, "clientes": [], "keys": []}
+
+
+@pytest.mark.parametrize("registro, completado, hora, avisa", [
+    ("2026-09-22 17:00:00", "2026-09-24 09:00:00", 12, True),  # se pidió anteayer, la subieron hoy
+    ("2026-09-22 17:00:00", "24/09/2026 09:00:00", 12, True),
+    ("2026-09-22 17:00:00", "2026-09-24 09:00:00", 22, False),
+    ("2026-09-22 17:00:00", "2026-09-24 12:20:00", 12, True),  # el reloj de almacén va adelantado
+    ("2026-09-09 17:00:00", "10/09/2026 09:00:00", 12, False),  # es 10 de septiembre, no 9 de octubre
+    # Sin saber cuándo se completó, desde que se solicitó, como antes.
+    ("2026-09-24 08:00:00", "", 12, True),
+    ("2026-09-22 17:00:00", "", 12, False),
+    ("2026-09-22 17:00:00", "pendiente", 12, False),
+    # Una celda que sólo trae la hora no dice de qué día es; no se toma como de hoy.
+    ("2026-09-22 17:00:00", "00:08:54", 12, False),
+    ("2026-09-22 17:00:00", "9:30 a. m.", 12, False),
+    ("2026-09-24 08:00:00", "09:30", 12, True),
+    ("2026-09-24 08:00:00", "30/12/1899 9:30:00", 12, True),
+    # Con fecha y hora se usa tal cual, aunque la de solicitud se lea después (10/09 como 9 de octubre).
+    ("10/09/2026 09:00:00", "2026-09-11 15:00:00", 12, False),
+    # Una fecha sin hora vale desde las 00:00, pero nunca antes de haberse solicitado.
+    ("2026-09-22 17:00:00", "2026-09-24", 11, True),
+    ("2026-09-22 17:00:00", "2026-09-24", 13, False),
+    ("2026-09-24 09:00:00", "2026-09-24", 18, True),
+])
+def test_notice_counts_from_the_moment_the_guide_was_completed(registro, completado, hora, avisa):
+    book = sources()
+    orders = book[guides.SHEET_PEDIDOS_OPERATIVOS]
+    orders.loc[orders["ID_Pedido"].eq("PED-A"), ["Hora_Registro", "Fecha_Completado"]] = [registro, completado]
+    dataset = guides.build_guides_dataset(book)
+    summary = guides.summarize_session_guides(dataset, now=datetime(2026, 9, 24, hora))
+    assert summary["clientes"] == (["JUAN MEJIA"] if avisa else [])
+    # Filtros, orden y textos siguen con la fecha en que se solicitó.
+    assert dataset.set_index("ID_Pedido").loc["PED-A", "Fecha_Filtro_Referencia"] == pd.Timestamp(registro)
 
 
 def test_loaded_tab_shows_last_month_of_jimena_and_schava_only():
@@ -484,6 +532,33 @@ def test_pending_expander_shows_even_without_loaded_guides():
     assert any("Todavía no hay solicitudes de guía con la guía cargada." in item.value for item in at.info)
 
 
+def test_cancelled_requests_are_listed_but_do_not_count_as_waiting(book):
+    book.current.add("PED-X", "2026-09-10 09:00:00", Cliente="LA MAS VIEJA", Estado="🟣 Cancelado")
+    book.current.add("PED-Y", "2026-09-24 11:00:00", Cliente="LA MAS NUEVA", Estado="CANCELADO")
+    book.current.add("PED-W", "2026-09-24 09:00:00", Cliente="EN ESPERA", Estado="🟡 Pendiente")
+    at = open_guides(guides.GUIDES_TAB_LOADED)
+    expander = at.expander[0]
+    assert not at.exception and expander.label == "⏳ En espera de guía: 1"
+    assert any("Tienes 1 solicitud(es) en espera" in item.value for item in at.info)
+    assert any("La más antigua lleva 3 h" in item.value for item in expander.markdown)
+    table = expander.dataframe[0].value
+    assert table[["Destinatario", "Estado", "En espera"]].values.tolist() == [
+        ["EN ESPERA", "🟡 Pendiente", "3 h"], ["LA MAS NUEVA", "CANCELADO", ""], ["LA MAS VIEJA", "🟣 Cancelado", ""]]
+    assert any("incluye 2 solicitudes canceladas, que no cuentan" in item.value for item in expander.caption)
+
+    # Sólo quedan canceladas: no hay pendientes y la lista se sigue viendo.
+    book.current.values = book.current.values[:2]
+    guides.st.cache_data.clear()
+    on_tab(at, guides.GUIDES_TAB_LOADED).run()
+    expander = at.expander[0]
+    assert not at.exception and expander.label == "⏳ En espera de guía: 0"
+    assert "Tienes" not in screen_texts(at) and "La más antigua" not in screen_texts(at)
+    assert [item.value for item in expander.success] == [
+        "No hay solicitudes en espera: almacén ya subió la guía de todas las que no se cancelaron."]
+    assert expander.dataframe[0].value["Destinatario"].tolist() == ["LA MAS VIEJA"]
+    assert any("incluye 1 solicitud cancelada, que no cuenta" in item.value for item in expander.caption)
+
+
 class FakeOrdersSheet(FakeWorksheet):
     def __init__(self, headers):
         super().__init__(["ID_Pedido"])
@@ -534,7 +609,8 @@ def test_retry_of_same_request_reuses_the_order_id(monkeypatch):
 # La vista completa contra un libro en memoria
 # ---------------------------------------------------------------------------
 GUIA = "📋 Solicitudes de Guía"
-BOOK_HEADERS = [*ORDER_HEADERS, *(name for name in guides.REQUIRED_ORDER_HEADERS if name not in ORDER_HEADERS)]
+BOOK_HEADERS = [*ORDER_HEADERS, *(name for name in guides.REQUIRED_ORDER_HEADERS if name not in ORDER_HEADERS),
+                "Fecha_Completado"]
 
 
 class BookSheet:
@@ -808,6 +884,34 @@ def test_filters_without_requests_say_so(book):
     assert not at.exception and "No hay solicitudes con los filtros seleccionados." in screen_texts(at)
 
 
+def test_every_announced_guide_is_in_the_list(book):
+    def add(pedido, hora, completado):
+        book.current.add(pedido, hora, Cliente=pedido, Adjuntos_Guia="https://b/g.pdf", Fecha_Completado=completado)
+
+    add("PEDIDA HACE 40 DIAS", "2026-08-15 09:00:00", "2026-09-24 11:00:00")  # la página sólo llega a un mes
+    at = open_guides(guides.GUIDES_TAB_LOADED)
+    assert not at.exception and "guía cargada. Destinatarios" not in screen_texts(at)
+    assert "Todavía no hay solicitudes de guía con la guía cargada." in screen_texts(at)
+
+    add("PEDIDA HACE 9 DIAS", "2026-09-15 09:00:00", "2026-09-24 11:00:00")
+    add("LISTA HACE 2 DIAS", "2026-09-15 10:00:00", "2026-09-22 11:00:00")
+    add("DE AYER", "2026-09-23 09:00:00", "2026-09-23 10:00:00")
+    guides.st.cache_data.clear()
+    on_tab(at, guides.GUIDES_TAB_LOADED).run()
+    # Los dos avisos cuentan lo mismo y la guía se encuentra sin mover los filtros.
+    assert "tienes 1 solicitud(es) con guía cargada. Destinatarios: PEDIDA HACE 9 DIAS." in screen_texts(at)
+    assert "Tienes 1 solicitud(es) con guía cargada en las últimas 12 h." in screen_texts(at)
+    listed = lambda: at.dataframe[-1].value["Destinatario"].tolist()
+    assert not at.exception and listed() == ["DE AYER", "PEDIDA HACE 9 DIAS"]
+
+    # Un rango o una fecha muestran sólo lo solicitado esos días.
+    on_tab(at, guides.GUIDES_TAB_LOADED).checkbox(key="guides_filter_range").check().run()
+    assert listed() == ["DE AYER"]
+    on_tab(at, guides.GUIDES_TAB_LOADED).checkbox(key="guides_filter_range").uncheck().run()
+    on_tab(at, guides.GUIDES_TAB_LOADED).date_input(key="guides_filter_day").set_value(date(2026, 9, 23)).run()
+    assert not at.exception and listed() == ["DE AYER"]
+
+
 def test_two_saved_addresses_that_only_change_in_the_postal_code_can_be_chosen(book):
     wrong = guides.build_dhl_mexico_address_payload({**ADDRESS, "codigo_postal": "06001"})
     right = guides.build_dhl_mexico_address_payload(ADDRESS)
@@ -925,3 +1029,68 @@ def test_reading_files_fills_folio_and_address(monkeypatch):
     state["guides_files_0"] = []
     guides.on_files_fill(0)
     assert state["guides_autofill_note_0"]["warnings"] == ["Sube primero la factura, nota de venta o captura."]
+
+
+PEGADO = "Nombre: JUAN MEJIA\nCalle: {calle}\nColonia: Sur\nC.P.: {cp}\nCiudad: Toluca\nEstado: Edo. Mex.\nTel: 5512345678"
+
+
+@pytest.mark.parametrize("calle, cp, anterior, quedaron", [
+    ("Calle Nueva 55", "50000", {}, "Municipio / Alcaldía, Referencias de dirección"),
+    ("Calle Nueva 55", "50000", {"municipio": ""}, "Referencias de dirección"),
+    # La misma calle con otro C.P. también es otra dirección.
+    ("Av. Reforma 10", "50000", {"interior": "3B"}, "Interior / Depto, Municipio / Alcaldía, Referencias de dirección"),
+    # Si el mensaje nuevo no trae C.P., el que quedó es de la otra dirección.
+    ("Calle Nueva 55", "", {}, "Código Postal, Municipio / Alcaldía, Referencias de dirección"),
+    ("AVENIDA REFÓRMA No. 10", "06000", {}, None),  # sólo está escrita de otra forma
+    ("Av. Reforma N° 10 Int. 3-B", "06000", {"interior": "Consultorio 3B"}, None),  # el interior viene con la calle
+    ("Av. Reforma 10 Int. 5", "06000", {"interior": "3B"}, "Interior / Depto, Municipio / Alcaldía, Referencias de dirección"),
+    ("Calle Nueva 55", "50000", {"municipio": "", "referencias": ""}, None),  # no quedó nada
+    ("Calle Nueva 55", "50000", {"calle_numero": "", "codigo_postal": ""}, None),  # no había dirección
+    ("Calle Nueva 55", "50000", {"nombre": "OTRA PERSONA"}, None),  # se reemplaza todo
+])
+def test_data_left_from_the_previous_address_is_kept_and_named(monkeypatch, calle, cp, anterior, quedaron):
+    state = {f"guides_{key}_0": value for key, value in {**ADDRESS, **anterior}.items()}
+    state["guides_paste_0"] = PEGADO.format(calle=calle, cp=cp)
+    monkeypatch.setattr(guides.st, "session_state", state)
+    guides.on_paste_fill(0)
+    assert state["guides_calle_numero_0"] == calle and state["guides_colonia_0"] == "Sur"
+    # La misma frase sirve para uno o varios datos, sean masculinos o femeninos.
+    assert guides.previous_address_warning(0) == (
+        [f"Quedaron datos de la dirección anterior: {quedaron}. Revísalos."] if quedaron else [])
+    if quedaron:
+        assert state["guides_referencias_0"] == ADDRESS["referencias"]
+
+
+def test_the_warning_stays_until_the_old_data_is_changed_or_replaced(book):
+    at = open_guides()
+    fill_address(at)
+    at.text_input(key="guides_interior_0").input("Consultorio 204")
+    fill = lambda text: (at.text_area(key="guides_paste_0").input(text),
+                         at.button(key="guides_paste_fill_0").click().run())
+    new = PEGADO.format(calle="Calle Nueva 55", cp="50000")
+    fill(new)
+    both = "Quedaron datos de la dirección anterior: Interior / Depto, Municipio / Alcaldía, Referencias de dirección."
+    assert both in autofill_note(at)
+    # Un segundo clic, otro botón sin nada que leer o la misma dirección escrita distinto no lo quitan.
+    fill(new)
+    assert both in autofill_note(at)
+    button(at, "🪄 Leer archivos").click().run()
+    assert "Sube primero la factura" in autofill_note(at) and both in autofill_note(at)
+    # Lo que ya trae la lectura deja de ser de la anterior.
+    fill(PEGADO.format(calle="CALLE NUEVA #55", cp="50000") + "\nMunicipio: Toluca")
+    assert "anterior: Interior / Depto, Referencias de dirección." in autofill_note(at)
+    # Lo corregido a mano tampoco se vuelve a nombrar, ni al leer otra vez.
+    at.text_input(key="guides_interior_0").input("3B")
+    at.text_input(key="guides_telefono_0").input("")
+    at.button(key="guides_submit_0").click().run()
+    assert "anterior: Referencias de dirección." in autofill_note(at)
+    at.text_area(key="guides_referencias_0").input("")
+    fill(new)
+    assert not at.exception and "dirección anterior" not in autofill_note(at)
+
+    # Con otro destinatario se reemplaza todo.
+    at.text_area(key="guides_referencias_0").input("Plaza Vieja")
+    fill(PEGADO.format(calle="Otra 1", cp="60000"))
+    assert "anterior: Interior / Depto, Municipio / Alcaldía, Referencias de dirección." in autofill_note(at)
+    fill(new.replace("JUAN MEJIA", "ANA LÓPEZ"))
+    assert "Llenado con" in autofill_note(at) and "dirección anterior" not in autofill_note(at)
