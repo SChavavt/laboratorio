@@ -801,6 +801,29 @@ def test_compact_selection_opens_last_checked_order_and_retains_manual_choice():
     assert any(item.value == 'Pedido · Cliente B' for item in at.subheader)
 
 
+def test_the_card_stays_in_its_place_when_another_order_is_unmarked():
+    """Si cambia de lugar, el navegador la monta otra vez y olvida que lo escrito en ella no se ha guardado."""
+    at = apparatus_app(('001', '002'))
+    key = at.session_state['workbench_editor_key']
+
+    def place():
+        """Posición de la ficha entre lo que dibuja la página, de fuera hacia dentro."""
+        def path(block):
+            for position, child in block.children.items():
+                if getattr(child, 'value', None) == 'Pedido · Cliente A':
+                    return [position]
+                if hasattr(child, 'children') and (inside := path(child)):
+                    return [position, *inside]
+        return path(at.main)
+
+    at.session_state[key] = {'selectedIds': ['001', '002'], 'activeId': '001', 'editedRows': []}
+    before = at.run() and place()
+    assert before and any(item.label.startswith('Etapa para todos') for item in at.selectbox)
+    at.session_state[key] = {'selectedIds': ['001'], 'activeId': None, 'editedRows': []}
+    after = at.run() and place()
+    assert not any(item.label.startswith('Etapa para todos') for item in at.selectbox) and after == before
+
+
 def test_selecting_planning_order_does_not_fetch_closed_sections():
     script = APPARATUS_SCRIPT.replace('app.main()', '''
 app.render_estefano_shipping_tab = lambda *a, **k: (_ for _ in ()).throw(AssertionError("Sección cerrada"))

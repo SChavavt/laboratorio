@@ -72,7 +72,9 @@ Los detalles de persistencia y el alcance de los guardados se describen en
 - `ALINEADORES (nuevo)` contiene los pedidos.
 - `PROCESOS POR PRODUCTO` es la fuente de verdad para etapas y plazos.
 - `TIEMPOS_ALINEADORES` registra cada cambio. La app no crea las pestañas de
-  tiempos: si falta una, dice cuál y no guarda etapas ni órdenes nuevas.
+  tiempos: si falta una, dice cuál y no guarda etapas ni órdenes nuevas. Primero
+  revisa si alguien la renombró; si de verdad se borró, crea una hoja en blanco
+  con ese nombre y la app le pone los títulos.
 - Las pausas opcionales son `BORRADOR TITAN`, `SOLICITUD DE CAMBIOS`,
   `IMPRESIÓN EN PAUSA`, `FALTA DE PAGO DE PLANEACIÓN` y
   `FALTA DE PAGO DE IMPRESIÓN`. Sólo se ofrecen cuando están incluidas en

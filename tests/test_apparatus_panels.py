@@ -333,6 +333,24 @@ def test_payment_panel_says_the_order_was_moved(book, payment):
     assert not any("Este pago cambió" in warning.value for warning in at.warning)
 
 
+@pytest.mark.parametrize("stage", ["LISTO P/CONFECCIÓN", "PAGO PLANEACIÓN", "CANCELO"])
+def test_a_payment_of_an_order_that_just_changed_stage_says_it_was_not_saved(book, payment, stage):
+    """Lo movieron entre que el panel leyó los tiempos y el guardado: el aviso del pago que cambió no aplica."""
+    book.rows[TIEMPOS][2] = log(2, "002", "PAGO CONFECCIÓN", PAGO_REQUERIDO="Sí", PAGO_ESTADO="Anticipo autorizado",
+                                PUEDE_AVANZAR="Sí", PAGO_COMPROBANTE="https://example.invalid/r")
+    at = payment()
+    row = app.canonical_workbench_df(app.read_sheet_df(ESTATUS)).iloc[1]
+    moved = {}
+    other = threading.Thread(target=lambda: app.advance_case_status(
+        identifier="002", row=row, new_status=stage, current_user="Jime", manual_stage=True, outcome=moved))
+    book.plan["read", TIEMPOS] = [lambda _: other.start() or other.join(5)]
+    press(at, "Guardar estado del pago")
+    assert not moved.get("error") and book.find("002")["STATUS"] == stage
+    assert "Otro usuario cambió STATUS" in errors(at) and book.find("002")["PAGO"] == "ANTICIPO"
+    at.run()  # Ya redibujado, un solo aviso: el pago del que habla es de otra etapa.
+    assert not any("Este pago cambió" in warning.value for warning in at.warning)
+
+
 def test_payment_panel_that_cannot_be_read_lets_retry(book, payment):
     at = payment()
     book.plan["read", TIEMPOS] = [api_error(503)]
@@ -542,6 +560,32 @@ def test_a_payment_withdrawn_after_a_timer_left_halfway_is_not_authorised_again(
     press(at, START_TIMER)
     opened = book.all("002", TIEMPOS)[-1]
     assert open_stages(book, "002") == ["PAGO CONFECCIÓN"] and {column: opened[column] for column in withdrawn} == withdrawn
+
+
+def test_a_timer_left_halfway_again_keeps_the_last_payment(book, card):
+    """Quedaron abiertos el registro donde se autorizó el anticipo y su copia anterior; Google vuelve a fallar al cerrar."""
+    paid = {"PAGO_ESTADO": "Anticipo autorizado", "PUEDE_AVANZAR": "Sí"}
+    at = card("PAGO CONFECCIÓN", paid, {"PAGO_ESTADO": "Anticipo registrado", "PUEDE_AVANZAR": "No"})
+    book.plan["write", TIEMPOS] = [None, api_error(400)]
+    press(at, START_TIMER)
+    assert "No se terminó de iniciar el conteo de 002" in errors(at) and len(open_stages(book, "002")) == 2
+    press(at.run(), START_TIMER)
+    opened = book.all("002", TIEMPOS)[-1]
+    assert open_stages(book, "002") == ["PAGO CONFECCIÓN"] and {column: opened[column] for column in paid} == paid
+
+
+@pytest.mark.parametrize("logs", [[], [{"status": "PAGO PLANEACIÓN", "PAGO_REQUERIDO": "Sí"}], [{"status": LAB}]])
+def test_a_payment_without_its_time_says_how_to_start_it(book, card, logs):
+    """«Actualizar datos» no lo arregla: falta el registro de esta etapa en la hoja."""
+    at = card("PAGO CONFECCIÓN", *logs)
+    at.session_state["detail_payment_002"] = True
+    warned = [warning.value for warning in at.run().warning]
+    assert any(START_TIMER in text for text in warned)
+    assert not any("Actualizar datos" in text or "solicitud de pago nueva" in text for text in warned)
+    press(at, START_TIMER)
+    at.session_state["detail_payment_002"] = True  # AppTest no recuerda qué desplegable estaba abierto.
+    assert not any(START_TIMER in warning.value for warning in at.run().warning)
+    assert not next(button for button in at.button if "Guardar estado del pago" in button.label).disabled
 
 
 def test_the_notice_of_the_timer_never_waits_for_another_stage(book, page):

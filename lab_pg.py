@@ -3834,11 +3834,13 @@ def close_previous_active_time(
 
     Con ``next_status`` y ``comment`` el cierre también deja escrito el paso a
     una etapa que no abre otro tiempo; ``files_url``, los archivos de planeación.
+    El primero, donde se guarda el pago, se cierra al final: si Google falla a la
+    mitad, una copia vieja no queda en su lugar.
     """
 
     end_dt = app_now()
     rows = open_tiempo_rows(values, identifier)
-    for row_number, row in rows:
+    for row_number, row in reversed(rows):
         start_dt = parse_start_datetime(row.get("FECHA_INICIO", ""), row.get("HORA_INICIO", ""))
         changes = {
             "FECHA_FIN": end_dt.strftime("%Y-%m-%d"),
@@ -5736,7 +5738,10 @@ def save_payment(
         except Exception as exc:
             return f"No se guardó nada. {save_error_text(exc)}"
         registered = next((log for _, log in open_tiempo_rows(tiempos_values, identifier)), {})
-        if saved_payment_choices(row, registered) != shown:
+        same_stage = (normalize_status_alias(registered.get(STATUS_COLUMN, ""))
+                      == normalize_status_alias(get_row_value_by_column(row, STATUS_COLUMN, "")))
+        # Si ya cambió de etapa, el guardado del pedido lo rechaza y lo dice.
+        if same_stage and saved_payment_choices(row, registered) != shown:
             return PAYMENT_CHANGED
     expected = {column: get_row_value_by_column(row, column, "") for column in (STATUS_COLUMN, "PAGO")}
     current_status = normalize_status_alias(expected[STATUS_COLUMN])
@@ -6207,13 +6212,17 @@ def render_pagos_tab(current_user: str, selected_row: pd.Series | None = None) -
     active_payment = next((values for _, values in open_tiempo_rows(tiempos_values, selected_id)), {})
     current_status = normalize_status_alias(get_row_value_by_column(row, STATUS_COLUMN, ""))
     timed_status = normalize_status_alias(active_payment.get("STATUS", ""))
-    if timed_status and timed_status != current_status:
+    can_start_timer = timed_status != current_status and can_initialize_stage_timer(row, current_user)
+    if can_start_timer:
+        st.warning("Este pedido no tiene en marcha el tiempo de esta etapa y sin él no se puede guardar el pago. "
+                   "Abajo, en «Historial y opciones avanzadas», pulsa «Iniciar conteo de esta etapa desde ahora».")
+    elif timed_status and timed_status != current_status:
         st.warning(f"El registro de tiempo de este pedido ya está en {timed_status}, no en {current_status}. "
                    "Pulsa Actualizar datos para ver su etapa actual.")
     active_payment_required = clean_cell(active_payment.get("PAGO_REQUERIDO", "")).strip() == "Sí"
     if active_payment:
         render_payment_summary_card(active_payment)
-    else:
+    elif not can_start_timer:
         st.warning(
             "Este pedido no tiene un pago activo del flujo nuevo en TIEMPOS_APARATOS. "
             "No se debe buscar comprobante histórico; primero debe generarse una "
@@ -6282,7 +6291,8 @@ def render_pagos_tab(current_user: str, selected_row: pd.Series | None = None) -
 
     pressed = st.button("💾 Guardar estado del pago", disabled=not can_edit or not active_payment_required,
                         key=f"pago_guardar_{selected_id}")
-    if on_screen != saved and active_payment_required:  # Si ya no está en pago, arriba se dice y no hay qué pulsar.
+    # Si ya no está en esta etapa de pago, arriba se dice y no hay qué pulsar.
+    if on_screen != saved and active_payment_required and timed_status == current_status:
         st.warning(PAYMENT_CHANGED)
     elif pressed and not upload_was_lost(receipt_key, comprobante_file):
         problem = save_payment(
@@ -7560,12 +7570,13 @@ def render_workbench_case_actions(selected: pd.DataFrame, current_user: str, pen
     if pending:
         st.info("Guarda o descarta los cambios de la tabla antes de usar las acciones del pedido.")
         return
+    batch = st.container()  # Siempre está: si aparece o se quita lo del lote, la ficha no se vuelve a montar.
     if len(selected) > 1:
-        st.markdown(f"### Pedidos seleccionados · {len(selected)}")
+        batch.markdown(f"### Pedidos seleccionados · {len(selected)}")
     # Cualquier acción de aquí reconstruye las tablas y borraría lo elegido en Enviados o Pausados.
     form_pending = bool(order_detail.pending_count("apparatus")) or workbench_archive_pending()
     if len(selected) > 1 and not form_pending and can_edit_orders(current_user):
-        with st.expander("⚡ Cambiar etapa de los seleccionados", expanded=True):
+        with batch.expander("⚡ Cambiar etapa de los seleccionados", expanded=True):
             options = workbench_batch_stages(selected, current_user)
             target = st.selectbox("Etapa para todos", options, index=None,
                 placeholder="Selecciona una etapa común", format_func=lambda value: display_selectbox_value(STATUS_COLUMN, value),
@@ -7578,9 +7589,10 @@ def render_workbench_case_actions(selected: pd.DataFrame, current_user: str, pen
                 rerun_active_tab()
     print_cases = selected[selected[STATUS_COLUMN].isin(USER_TAB_STATUSES["Lesly"])]
     if len(selected) > 1 and not form_pending and not print_cases.empty and user_can_edit_tab(current_user, "Lesly"):
-        with st.expander("Impresión y avance por lote", expanded=False):
+        with batch.expander("Impresión y avance por lote", expanded=False):
             render_lesly_tab(current_user, selected_cases=print_cases)
-    row = order_detail.choose_order(detail_rows, "apparatus", ID_COLUMN)
+    with batch:
+        row = order_detail.choose_order(detail_rows, "apparatus", ID_COLUMN)
     if row is None:
         return
     identifier = row[ID_COLUMN]
