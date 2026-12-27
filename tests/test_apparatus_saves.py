@@ -865,8 +865,34 @@ def test_one_rejected_order_does_not_stop_the_others(book, save, change):
     book.plan["write", ESTATUS] = [someone_cancels]
     saved, errors = save(book, _001=change, _002=change, _003=change)
     assert saved == ["001", "003"]
-    assert len(errors) == 1 and errors[0].startswith("002: ") and "Otro usuario cambió STATUS" in errors[0]
+    assert len(errors) == 1 and errors[0].startswith("002: Otro usuario cambió STATUS" if save is pause_batch
+                                                     else "002 no se guardó: otro usuario cambió STATUS. Capturaste ")
     assert book.find("002")["STATUS"] == "CANCELO" and book.find("002")["NOMBRE DOCTOR"] == "Doctor"
+
+
+@pytest.mark.parametrize("what, why", [
+    ("cambió", "otro usuario cambió STATUS"), ("borró", "el folio desapareció o está duplicado en la hoja"),
+    ("cambió al escribir", "otro usuario lo cambió, lo movió o lo borró mientras se guardaba")])
+def test_order_rejected_halfway_gets_the_same_notice_as_before_starting(book, what, why):
+    """La tabla se vuelve a leer: hay que decir que no se guardó y qué se había capturado."""
+    def someone(rows):
+        if what == "borró":
+            rows.pop(3)
+        else:
+            rows[3][2] = "CANCELO"
+        if what == "cambió al escribir":
+            raise api_error(429)
+
+    book.plan["write", ESTATUS] = [None, someone] if what == "cambió al escribir" else [someone]
+    original = pd.DataFrame([book.find(folio) for folio in ("001", "002", "003")])
+    edited = original.assign(STATUS="EN PLANEACIÓN")
+    edited.loc[1, "NOMBRE DOCTOR"] = "$Mía"
+    saved, errors = app.save_workbench_changes(original, edited, "Jime")
+    assert saved == ["001", "003"] and len(errors) == 1
+    assert errors[0].startswith(f"002 no se guardó: {why}. Capturaste ")
+    assert "STATUS: «EN PLANEACIÓN»" in errors[0] and "NOMBRE DOCTOR: «\\$Mía»" in errors[0]
+    assert errors[0].endswith("vuelve a capturarlo.") and "Actualizar datos" not in errors[0]
+    assert all((row["STATUS"], row["NOMBRE DOCTOR"]) == ("CANCELO", "Doctor") for row in book.all("002"))
 
 
 @pytest.mark.parametrize("save, change", [(save_batch, STAGE), (save_batch, DOCTOR), (pause_batch, STAGE)])
@@ -904,7 +930,8 @@ def test_order_changed_while_waiting_for_the_quota_is_not_overwritten(book, monk
     monkeypatch.setattr(google_access.time, "sleep", wait)
     book.plan["write", ESTATUS] = [None, *[api_error(429)] * 4]
     saved, errors = save_batch(book, _001=STAGE, _002=STAGE, _003=STAGE)
-    assert saved == ["001", "003"] and "Otro usuario cambió STATUS" in errors[0] and len(errors) == 1
+    assert saved == ["001", "003"] and len(errors) == 1
+    assert "002 no se guardó: otro usuario cambió STATUS. Capturaste STATUS: «EN PLANEACIÓN»" in errors[0]
     assert book.find("002")["STATUS"] == "CANCELO" and open_stages(book, "002") == ["REVISIÓN DE ARCHIVOS"]
 
 

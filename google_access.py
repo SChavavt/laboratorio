@@ -38,6 +38,10 @@ class RowChanged(RuntimeError):
     """El renglón ya no es el mismo que se leyó: no se escribió el cambio."""
 
 
+class ChangeRejected(RowChanged):
+    """Alguien cambió, movió o borró el pedido a media escritura y de lo nuevo no quedó nada en la hoja."""
+
+
 class UnconfirmedWrite(RuntimeError):
     """Google no contestó y no se pudo comprobar si el cambio quedó guardado."""
 
@@ -359,10 +363,10 @@ def write_row(
         values = worksheet.get_all_values()
         rows = _rows_with_key(values, key, first_row)
         if len(rows) != 1:
-            raise RowChanged(f"{name} ya no está una sola vez en la hoja. Actualiza los datos antes de guardar.")
+            raise ChangeRejected(f"{name} ya no está una sola vez en la hoja. Actualiza los datos antes de guardar.")
         current = values[rows[0] - 1]
         if any(_cell_text(current, position) != _cell_text(original, position) for position in cells):
-            raise RowChanged(f"Otra persona cambió {name} mientras se guardaba. Actualiza los datos antes de guardar.")
+            raise ChangeRejected(f"Otra persona cambió {name} mientras se guardaba. Actualiza los datos antes de guardar.")
         return rows[0]
 
     def saved_after_all() -> bool:
@@ -402,7 +406,7 @@ def write_row(
         warning = (f"Alguien movió renglones en la hoja mientras se guardaba {name}. "
                    f"El cambio cayó un momento en {other or 'un renglón vacío'} y se le devolvió lo que tenía "
                    "antes; revisa los dos.")
-    raise RowChanged(f"Los renglones de la hoja se están moviendo y {name} no se guardó. Vuelve a intentar.")
+    raise ChangeRejected(f"Los renglones de la hoja se están moviendo y {name} no se guardó. Vuelve a intentar.")
 
 
 def give_back(worksheet, row_number: int, cells: dict[int, Any], landed: dict[int, str],

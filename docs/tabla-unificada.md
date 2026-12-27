@@ -428,11 +428,11 @@ la próxima fecha y la entrega estimada junto al semáforo.
   guardado se detiene y pide quitarlo y volver a elegirlo.
 - Se vuelven a leer los datos antes de guardar y se actualizan sólo las celdas
   modificadas, identificadas por folio. En un lote, un pedido que otra persona
-  cambió o que tiene un dato que no se acepta no se guarda, y los demás sí. La
-  tabla se vuelve a leer: el aviso dice cuál pedido faltó, por qué y qué se había
-  capturado, para revisarlo y capturarlo otra vez. Si ninguno se puede guardar, los
-  cambios siguen en la tabla: pulsa **Descartar cambios**, revisa el pedido y vuelve
-  a capturarlo.
+  cambió (antes de guardar o mientras se guarda) o que tiene un dato que no se
+  acepta no se guarda, y los demás sí. La tabla se vuelve a leer: el aviso dice cuál
+  pedido faltó, por qué y qué se había capturado, para revisarlo y capturarlo otra
+  vez. Si ninguno se puede guardar, los cambios siguen en la tabla: pulsa
+  **Descartar cambios**, revisa el pedido y vuelve a capturarlo.
 - Un pedido sólo avanza desde la etapa que se ve en pantalla. Con una pantalla
   vieja se avisa qué columna cambió, en vez de regresar la etapa.
 - Una fecha, un aparato, una lista o un comentario ya elegidos cuentan aunque se
